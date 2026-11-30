@@ -4,7 +4,7 @@
 
 ## 比較を実行する
 
-1. v0.8.0の配布ZIPを用意します。CLIはZIPのSHA-256を既知の値と照合し、試験の出力先にある `legacy-0.8.0/` へ展開します。旧ワーカーはWindows PowerShell 5.1で起動します。[0.8.0の配布物](https://github.com/kitsune-udon/ChatPalette/releases/tag/v0.8.0)
+1. v0.8.0の配布ZIPを用意します。CLIはZIPのSHA-256を既知の値と照合し、試験の出力先にある `legacy-0.8.0/` へ展開します。v0.8.0当時の実行基準を保つため、旧ワーカーはWindows PowerShell 5.1で起動します（開発側のコマンド実行はPowerShell 7.7で行えます）。[0.8.0の配布物](https://github.com/kitsune-udon/ChatPalette/releases/tag/v0.8.0)
 2. リポジトリ直下で次を実行します。試験用ブラウザーで比較するページを開き、一覧から該当する `WindowHandle` を控えます。
 
 ```powershell

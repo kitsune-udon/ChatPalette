@@ -1,6 +1,8 @@
 const std = @import("std");
-const transport = @import("worker_client.zig");
+const transport = @import("worker_client");
 const shortcuts = @import("shortcuts.zig");
+const frame = @import("worker_frame");
+const browser_domain = @import("domain").browser;
 
 pub const Distribution = enum {
     matching,
@@ -18,7 +20,7 @@ pub const Distribution = enum {
     }
 };
 
-pub const Browser = @import("../worker/rules.zig").Browser;
+pub const Browser = browser_domain.Browser;
 
 pub const State = enum {
     ok,
@@ -52,11 +54,34 @@ pub const State = enum {
         return std.meta.stringToEnum(State, code) orelse .unknown;
     }
 
-    pub fn fromWorker(code: []const u8) State {
-        return switch (fromCode(code)) {
-            .cleared, .enter_sent, .inserted, .registered, .save_failed, .sync_failed => .unknown,
-            else => |state| state,
+    pub fn fromFrameState(state: frame.State) State {
+        return switch (state) {
+            .ok => .ok,
+            .focused => .focused,
+            .hovered => .hovered,
+            .operated => .operated,
+            .ready => .ready,
+            .captured => .captured,
+            .configured => .configured,
+            .unavailable => .unavailable,
+            .changed => .changed,
+            .cancelled => .cancelled,
+            .wrong_input => .wrong_input,
+            .invalid_text => .invalid_text,
+            .wrong_window => .wrong_window,
+            .chat_missing => .chat_missing,
+            .chat_ambiguous => .chat_ambiguous,
+            .focus_failed => .focus_failed,
+            .menu_closed => .menu_closed,
+            .not_registered => .not_registered,
+            .unsupported => .unsupported,
+            .unknown, .cleared, .enter_sent, .inserted => .unknown,
         };
+    }
+
+    pub fn fromWorker(code: []const u8) State {
+        const parsed = frame.State.parse(code) orelse return .unknown;
+        return fromFrameState(parsed);
     }
 
     pub fn label(self: State) []const u8 {
@@ -103,9 +128,9 @@ fn operationLabel(mode: transport.Mode) []const u8 {
         .reaction_capture => "リアクションボタンの登録",
         .reaction_check => "リアクションの検出確認",
         .reaction_send => "リアクションボタンの操作",
-        .chat_enter => "Enterでメッセージ送信",
-        .chat_clear => "チャット欄のクリア",
-        .input_insert => "弾幕の入力",
+        .chat_enter, .verify_and_enter => "Enterでメッセージ送信",
+        .chat_clear, .chat_focus_and_clear => "チャット欄のクリア",
+        .input_insert, .verify_and_insert => "弾幕の入力",
     };
 }
 
@@ -196,20 +221,13 @@ pub const ResolveFailure = enum {
     automation,
 
     pub fn fromWorker(detail: []const u8) ?ResolveFailure {
-        const reasons = std.StaticStringMap(ResolveFailure).initComptime(.{
-            .{ "ResolveDeadlineExceeded", .deadline },
-            .{ "HttpOpenFailed", .network },
-            .{ "HttpSetupFailed", .network },
-            .{ "HttpConnectionFailed", .network },
-            .{ "HttpRequestFailed", .network },
-            .{ "HttpResponseFailed", .network },
-            .{ "HttpReadFailed", .network },
-            .{ "MetadataTooLarge", .metadata },
-            .{ "MissingAuthor", .metadata },
-            .{ "InvalidChannel", .metadata },
-            .{ "AutomationUnavailable", .automation },
-        });
-        return reasons.get(detail);
+        const kind = frame.resolveFailureFromDetail(detail) orelse return null;
+        return switch (kind) {
+            .deadline => .deadline,
+            .network => .network,
+            .metadata => .metadata,
+            .automation => .automation,
+        };
     }
 
     pub fn message(self: ResolveFailure) []const u8 {
@@ -311,15 +329,22 @@ pub const Snapshot = struct {
 };
 
 test "resolve diagnostics classify known failures without preserving reply text" {
+    try @import("test_mode.zig").requireHeadless();
     try std.testing.expectEqual(ResolveFailure.network, ResolveFailure.fromWorker("HttpResponseFailed").?);
     try std.testing.expectEqual(ResolveFailure.deadline, ResolveFailure.fromWorker("ResolveDeadlineExceeded").?);
     try std.testing.expectEqual(ResolveFailure.metadata, ResolveFailure.fromWorker("MissingAuthor").?);
     try std.testing.expectEqual(ResolveFailure.automation, ResolveFailure.fromWorker("AutomationUnavailable").?);
+    try std.testing.expectEqual(ResolveFailure.metadata, ResolveFailure.fromWorker("InvalidMetadata").?);
+    try std.testing.expectEqual(ResolveFailure.automation, ResolveFailure.fromWorker("ElementNotAvailable").?);
+    try std.testing.expectEqual(ResolveFailure.automation, ResolveFailure.fromWorker("AutomationTimeout").?);
+    try std.testing.expectEqual(ResolveFailure.automation, ResolveFailure.fromWorker("AccessDenied").?);
+    try std.testing.expectEqual(ResolveFailure.automation, ResolveFailure.fromWorker("AutomationDisconnected").?);
     try std.testing.expect(ResolveFailure.fromWorker("HttpResponseFailed C:/private/data") == null);
     try std.testing.expect(ResolveFailure.fromWorker("https://www.youtube.com/watch?v=ZigTest0001") == null);
 }
 
 test "empty settings diagnostic explanations preserve the contiguous page and worker codes" {
+    try @import("test_mode.zig").requireHeadless();
     const expect = std.testing.expect;
     var snapshot: Snapshot = .{
         .distribution = .matching,

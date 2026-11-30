@@ -1,13 +1,16 @@
 const std = @import("std");
-const windows = @import("chatpalette").windows;
+const product = @import("chatpalette");
+const windows = product.windows;
 const win = windows.api;
-const transport = @import("chatpalette").worker_client;
-const automation = @import("chatpalette").worker.win_api;
+const transport = product.worker_client;
+const automation = product.worker.win_api;
 const files = @import("tool_support").files;
 const process = @import("tool_support").process;
-const storage = @import("chatpalette").storage;
+const storage = product.storage;
+const harness = @import("harness.zig");
 const tracing = @import("clean_install_trace.zig");
 const Owned = tracing.Owned;
+const ManagementId = product.management.Id;
 
 const toolhelp = @cImport({
     @cDefine("WIN32_LEAN_AND_MEAN", "1");
@@ -21,11 +24,11 @@ const JobPids = extern struct {
     pids: [16]usize,
 };
 
-const allocator = std.heap.page_allocator;
+const allocator = windows.heap;
 const executable = "ChatPalette.exe";
 const item_name = "クリーン展開の合成弾幕🎉";
 const item_text = "最初の保存と再起動後の再読を確認";
-const wait_ms: u32 = 8000;
+const wait_ms: u32 = harness.wait_ms;
 
 const Observation = struct {
     role: []const u8,
@@ -85,7 +88,7 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
     if (!std.mem.eql(u8, &actual_sha, expected_sha)) return error.UnexpectedExecutableHash;
     const exe = try std.fs.path.join(scratch, &.{ installed, executable });
     const exe_w = try std.unicode.utf8ToUtf16LeAllocZ(scratch, exe);
-    const title = try hostTitle(scratch, installed);
+    const title = try harness.hostTitle(scratch, installed);
     const windows_root = try windowsDirectory(scratch);
     // Measure the two real desktop launches in their own nested Job. This
     // excludes processes used by UI Automation and the verification supervisor.
@@ -99,8 +102,8 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
     };
     defer trace.deinit();
     const first = try trace.start();
-    const host = try waitWindow(windows.wide("ChatPalette.Host"), title, first.pid);
-    _ = try waitWindow(windows.wide("ChatPalette.Palette"), null, first.pid);
+    const host = try harness.waitWindow(product.instance.class_name, title, first.pid);
+    _ = try harness.waitWindow(product.palette.class, null, first.pid);
     const first_slot = try observe(scratch, observations, report, "first-desktop", first, desktop_job, exe, windows_root);
     const db_path = try std.fs.path.join(scratch, &.{ installed, "data", "settings.db" });
     const created = try directory.statFile("data/settings.db");
@@ -108,13 +111,13 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
     try requireItems(db_path, false);
     report.initial_database_created = true;
 
-    const manager = try management(host, first.pid);
-    try click(manager, 227);
-    const editor = try waitWindow(windows.wide("ChatPalette.LibraryEditor"), null, first.pid);
-    try setText(try control(editor, 220), item_name);
-    try setText(try control(editor, 221), item_text);
-    try click(editor, win.IDOK);
-    try waitClosed(editor, first.pid);
+    const manager = try harness.management(host, first.pid);
+    try harness.click(manager, @intFromEnum(ManagementId.add));
+    const editor = try harness.waitWindow(product.management.editor_class, null, first.pid);
+    try harness.setText(try harness.control(editor, @intFromEnum(ManagementId.name)), item_name);
+    try harness.setText(try harness.control(editor, @intFromEnum(ManagementId.body)), item_text);
+    try harness.click(editor, win.IDOK);
+    try harness.waitClosed(editor, first.pid);
     try countManagementRows(manager, 1);
     try requireItems(db_path, true);
     report.saved_using_management = true;
@@ -127,14 +130,14 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
     observations.items[first_slot].exit_code = try exitCode(first.handle, 0);
     observations.items[after_diag].exit_code = observations.items[first_slot].exit_code;
 
-    const replacement = try waitWindow(windows.wide("ChatPalette.Host"), title, null);
+    const replacement = try harness.waitWindow(product.instance.class_name, title, null);
     const restarted = try openProcess(replacement);
     defer _ = win.CloseHandle(restarted.handle);
     if (first.pid == restarted.pid) return error.RestartReusedOriginalProcess;
-    _ = try waitWindow(windows.wide("ChatPalette.Palette"), null, restarted.pid);
+    _ = try harness.waitWindow(product.palette.class, null, restarted.pid);
     const restarted_slot = try observe(scratch, observations, report, "restarted-desktop", restarted, desktop_job, exe, windows_root);
     report.restart_used_same_executable = true;
-    const reopened = try management(replacement, restarted.pid);
+    const reopened = try harness.management(replacement, restarted.pid);
     try countManagementRows(reopened, 1);
     try requireItems(db_path, true);
     try menuExit(replacement, restarted, "終了");
@@ -195,18 +198,18 @@ fn requireItems(db_path: []const u8, expected: bool) !void {
 }
 
 fn openProcess(window: win.HWND) !Owned {
-    const pid = windowPid(window);
+    const pid = harness.windowPid(window);
     if (pid == 0) return error.MissingWindowProcess;
     const handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION | win.SYNCHRONIZE, 0, pid) orelse return error.CannotOpenProductProcess;
     errdefer _ = win.CloseHandle(handle);
-    if (windowPid(window) != pid) return error.ProductWindowOwnerChanged;
+    if (harness.windowPid(window) != pid) return error.ProductWindowOwnerChanged;
     return .{ .handle = handle, .pid = pid };
 }
 
 fn observe(scratch: std.mem.Allocator, observations: *std.ArrayList(Observation), report: *Report, role: []const u8, owned: Owned, job: win.HANDLE, path: []const u8, windows_root: []const u8) !usize {
     const pids = try jobPids(job);
     if (std.mem.indexOfScalar(usize, pids.pids[0..pids.len], owned.pid) == null) return error.ForeignProductProcess;
-    const image = try processImage(scratch, owned.handle);
+    const image = try harness.processImage(scratch, owned.handle);
     if (!std.ascii.eqlIgnoreCase(image, path)) return error.UnexpectedProductImage;
     const dlls = modules(scratch, owned, report) catch |failure| {
         report.module_observation_failed_role = role;
@@ -222,6 +225,7 @@ fn observe(scratch: std.mem.Allocator, observations: *std.ArrayList(Observation)
         if (!std.ascii.startsWithIgnoreCase(module, windows_root) or
             !std.ascii.eqlIgnoreCase(std.fs.path.extension(module), ".dll") or
             std.ascii.indexOfIgnoreCase(module, "powershell") != null or
+            std.ascii.indexOfIgnoreCase(module, "pwsh") != null or
             std.ascii.indexOfIgnoreCase(module, "autohotkey") != null)
         {
             report.unexpected_module = module;
@@ -229,13 +233,6 @@ fn observe(scratch: std.mem.Allocator, observations: *std.ArrayList(Observation)
         }
     }
     return observations.items.len - 1;
-}
-
-pub fn processImage(scratch: std.mem.Allocator, handle: win.HANDLE) ![]const u8 {
-    var buffer: [32768]u16 = undefined;
-    var length: win.DWORD = buffer.len;
-    if (win.QueryFullProcessImageNameW(handle, 0, &buffer, &length) == 0) return error.ProductImagePathUnavailable;
-    return std.fs.cwd().realpathAlloc(scratch, try std.unicode.utf16LeToUtf8Alloc(scratch, buffer[0..length]));
 }
 
 fn jobPids(job: win.HANDLE) !JobPids {
@@ -253,7 +250,7 @@ fn additionalJobProcesses(scratch: std.mem.Allocator) ![]const []const u8 {
         if (pid == self_pid) continue;
         const handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, 0, @intCast(pid)) orelse return error.CannotReadAdditionalJobProcess;
         defer _ = win.CloseHandle(handle);
-        try result.append(scratch, try processImage(scratch, handle));
+        try result.append(scratch, try harness.processImage(scratch, handle));
     }
     return result.items;
 }
@@ -324,8 +321,9 @@ fn modules(scratch: std.mem.Allocator, owned: Owned, report: *Report) ![]const [
 }
 
 fn windowsDirectory(scratch: std.mem.Allocator) ![]const u8 {
-    var buffer: [32768]u16 = undefined;
-    const length = win.GetWindowsDirectoryW(&buffer, buffer.len);
+    const buffer = try scratch.alloc(u16, 32768);
+    defer scratch.free(buffer);
+    const length = win.GetWindowsDirectoryW(buffer.ptr, @intCast(buffer.len));
     if (length == 0 or length >= buffer.len) return error.WindowsDirectoryUnavailable;
     const path = try std.unicode.utf16LeToUtf8Alloc(scratch, buffer[0..length]);
     return try std.fmt.allocPrint(scratch, "{s}\\", .{path});
@@ -344,7 +342,7 @@ fn probeWorker(scratch: std.mem.Allocator, observations: *std.ArrayList(Observat
     defer client.stop() catch {};
     const response = try client.request(scratch, exe_w, .browser_context, 0, "", &.{}, waitPipe);
     defer response.deinit();
-    if (!response.is("unavailable") or response.field("Video").len != 0) return error.UnexpectedWorkerResponse;
+    if (!response.is("unavailable") or response.field(product.worker_frame.FieldName.video).len != 0) return error.UnexpectedWorkerResponse;
     report.named_pipe_reply_state = "unavailable";
     const pid = win.GetProcessId(client.process);
     const retained = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION | win.SYNCHRONIZE, 0, pid) orelse return error.CannotObserveWorkerProcess;
@@ -358,20 +356,8 @@ fn waitPipe(event: win.HANDLE, timeout: u32) !void {
     if (win.WaitForSingleObject(event, timeout) == win.WAIT_FAILED) return error.WaitForPipeWorker;
 }
 
-pub fn hostTitle(scratch: std.mem.Allocator, directory: []const u8) ![:0]u16 {
-    const lower = try std.ascii.allocLowerString(scratch, directory);
-    const title = try std.fmt.allocPrint(scratch, "ChatPalette.{s}", .{files.hex(files.digest(lower))});
-    return std.unicode.utf8ToUtf16LeAllocZ(scratch, title);
-}
-
-pub fn management(host: win.HWND, pid: u32) !win.HWND {
-    if (windowPid(host) != pid) return error.ProductWindowOwnerChanged;
-    _ = try message(host, win.WM_APP + 12, 0, 0);
-    return waitWindow(windows.wide("ChatPalette.Management"), null, pid);
-}
-
 fn countManagementRows(manager: win.HWND, expected: win.LRESULT) !void {
-    if ((try message(try control(manager, 224), win.LVM_GETITEMCOUNT, 0, 0)) != expected) return error.UnexpectedManagementRowCount;
+    if ((try harness.message(try harness.control(manager, @intFromEnum(ManagementId.list)), win.LVM_GETITEMCOUNT, 0, 0)) != expected) return error.UnexpectedManagementRowCount;
 }
 
 const MenuAction = struct {
@@ -385,10 +371,10 @@ const MenuAction = struct {
     }
 
     fn invoke(self: MenuAction) !void {
-        if (windowPid(self.host) != self.pid or win.PostMessageW(self.host, win.WM_APP + 13, 0, 0) == 0)
+        if (harness.windowPid(self.host) != self.pid or win.PostMessageW(self.host, product.palette.wm_support, 0, 0) == 0)
             return error.CannotOpenProductMenu;
-        const popup = try waitWindow(windows.wide("#32768"), null, self.pid);
-        errdefer if (windowPid(popup) == self.pid) {
+        const popup = try harness.waitWindow(windows.wide("#32768"), null, self.pid);
+        errdefer if (harness.windowPid(popup) == self.pid) {
             _ = win.PostMessageW(popup, win.WM_CANCELMODE, 0, 0);
         };
         const uia = try automation.acquire();
@@ -417,9 +403,9 @@ fn displayDiagnostics(scratch: std.mem.Allocator, host: win.HWND, pid: u32, outp
 
 fn readDiagnostics(scratch: std.mem.Allocator, pid: u32, output: []const u8, version: []const u8, installed: []const u8, clipboard: bool) !?files.HexDigest {
     const title = windows.wide("診断情報");
-    const dialog = try waitWindow(windows.wide("ChatPalette.Support"), title, pid);
+    const dialog = try harness.waitWindow(product.support.document_class_name, title, pid);
     errdefer _ = win.PostMessageW(dialog, win.WM_CLOSE, 0, 0);
-    const text = try readText(scratch, try control(dialog, 100));
+    const text = try harness.readText(scratch, try harness.control(dialog, product.support.document_id));
     const version_label = try std.fmt.allocPrint(scratch, "ChatPalette {s}\r\n", .{version});
     if (!std.mem.startsWith(u8, text, version_label) or
         std.mem.indexOf(u8, text, "起動時の配布物と一致") == null or
@@ -432,14 +418,14 @@ fn readDiagnostics(scratch: std.mem.Allocator, pid: u32, output: []const u8, ver
     if (clipboard) clipboard_digest = try copyDiagnostics(scratch, dialog, text);
     const path = try std.fs.path.join(scratch, &.{ output, "diagnostics.txt" });
     try files.writeNew(std.fs.cwd(), path, text);
-    try click(dialog, win.IDCANCEL);
-    try waitClosed(dialog, pid);
+    try harness.click(dialog, win.IDCANCEL);
+    try harness.waitClosed(dialog, pid);
     return clipboard_digest;
 }
 
 fn copyDiagnostics(scratch: std.mem.Allocator, dialog: win.HWND, text: []const u8) !files.HexDigest {
     const sequence = toolhelp.GetClipboardSequenceNumber();
-    try click(dialog, 3);
+    try harness.click(dialog, product.support.copy_id);
     if (toolhelp.GetClipboardSequenceNumber() == sequence) return error.DiagnosticClipboardUnchanged;
     const started = win.GetTickCount64();
     while (toolhelp.OpenClipboard(null) == 0) {
@@ -466,66 +452,4 @@ fn menuExit(host: win.HWND, instance: Owned, label: []const u8) !void {
     thread.join();
     try action.result;
     if (waited != win.WAIT_OBJECT_0) return error.MenuDidNotExitProduct;
-}
-
-pub fn windowPid(window: win.HWND) u32 {
-    var pid: win.DWORD = 0;
-    _ = win.GetWindowThreadProcessId(window, &pid);
-    return pid;
-}
-
-pub fn waitWindow(class: [:0]const u16, name: ?[:0]const u16, pid: ?u32) !win.HWND {
-    const started = win.GetTickCount64();
-    const hidden_host = std.mem.eql(u16, class, windows.wide("ChatPalette.Host"));
-    while (win.GetTickCount64() - started < wait_ms) {
-        var previous: win.HWND = null;
-        while (win.FindWindowExW(null, previous, class, if (name) |text| text.ptr else null)) |window| {
-            if ((pid == null or windowPid(window) == pid.?) and (hidden_host or win.IsWindowVisible(window) != 0)) return window;
-            previous = window;
-        }
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-    }
-    return error.ProductWindowNotFound;
-}
-
-pub fn waitClosed(window: win.HWND, pid: u32) !void {
-    const started = win.GetTickCount64();
-    while (win.GetTickCount64() - started < wait_ms) {
-        if (windowPid(window) != pid or win.IsWindowVisible(window) == 0) return;
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-    }
-    return error.ProductDialogDidNotClose;
-}
-
-pub fn control(parent: win.HWND, id: c_int) !win.HWND {
-    const window = win.GetDlgItem(parent, id) orelse return error.ProductControlNotFound;
-    if (windowPid(window) != windowPid(parent)) return error.ForeignProductControl;
-    return window;
-}
-
-pub fn click(parent: win.HWND, id: u16) !void {
-    const window = try control(parent, id);
-    _ = try message(parent, win.WM_COMMAND, id, @bitCast(windows.number(window)));
-}
-
-pub fn setText(window: win.HWND, value: []const u8) !void {
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, value);
-    defer allocator.free(wide);
-    if ((try message(window, win.WM_SETTEXT, 0, @bitCast(@intFromPtr(wide.ptr)))) == 0) return error.ProductEditRejectedText;
-}
-
-pub fn readText(scratch: std.mem.Allocator, edit: win.HWND) ![]const u8 {
-    const length = try message(edit, win.WM_GETTEXTLENGTH, 0, 0);
-    if (length <= 0 or length > 65536) return error.ProductDiagnosticTextUnavailable;
-    const buffer = try scratch.alloc(u16, @as(usize, @intCast(length)) + 1);
-    const read = try message(edit, win.WM_GETTEXT, buffer.len, @bitCast(@intFromPtr(buffer.ptr)));
-    if (read <= 0 or read > length) return error.ProductDiagnosticTextUnavailable;
-    return std.unicode.utf16LeToUtf8Alloc(scratch, buffer[0..@intCast(read)]);
-}
-
-pub fn message(window: win.HWND, id: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) !win.LRESULT {
-    var result: win.DWORD_PTR = 0;
-    if (win.SendMessageTimeoutW(window, id, wparam, lparam, win.SMTO_ABORTIFHUNG | win.SMTO_BLOCK, 3000, &result) == 0)
-        return error.ProductUiMessageFailed;
-    return @bitCast(result);
 }

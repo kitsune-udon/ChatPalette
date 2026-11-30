@@ -1,12 +1,15 @@
 const std = @import("std");
 const files = @import("files.zig");
+const manifest = @import("manifest.zig");
 const process = @import("process.zig");
+const reports = @import("reports.zig");
 const sandbox = @import("sandbox.zig");
+const sandbox_common = @import("sandbox_common.zig");
 
 const Allocator = std.mem.Allocator;
 const archive_name = "Candidate.zip";
 const harness_name = "ChatPaletteCleanInstall.exe";
-const guest_timeout_ms = 120_000;
+const guest_timeout_ms = manifest.sandbox_package_guest_timeout_ms;
 const max_report_bytes = 4 * 1024 * 1024;
 const scenario_logs = .{ "stdout.txt", "stderr.txt", "diagnostics.txt" };
 
@@ -35,57 +38,18 @@ const Report = struct {
     collection_failures: []const CollectionFailure = &.{},
 };
 
-const InstallReport = struct {
-    passed: bool,
-    archive_sha256: ?[]const u8,
-    executable_sha256: ?[]const u8,
-};
-
-const ScenarioReport = struct {
-    passed: bool,
-    checks: struct { diagnostic_clipboard_sha256: ?files.HexDigest },
-};
+const InstallReport = reports.CleanInstallReport;
+const ScenarioReport = reports.CleanInstallScenarioSummary;
 
 fn digestArgument(text: []const u8) !files.Digest {
-    if (text.len != 64) return error.InvalidPackageDigest;
-    var digest: files.Digest = undefined;
-    _ = std.fmt.hexToBytes(&digest, text) catch return error.InvalidPackageDigest;
-    return digest;
+    return files.parseHexDigest(text) catch error.InvalidPackageDigest;
 }
 
-const Sealed = struct {
-    path: []const u8,
-    handle: std.fs.File,
-    digest: files.Digest,
+const Sealed = files.SealedFile;
 
-    fn open(alloc: Allocator, path: []const u8) !Sealed {
-        const absolute = try std.fs.cwd().realpathAlloc(alloc, path);
-        const handle = try files.openImmutable(alloc, absolute);
-        errdefer handle.close();
-        return .{ .path = absolute, .handle = handle, .digest = try files.fileDigest(handle) };
-    }
-
-    fn require(self: Sealed, expected: files.Digest, mismatch: anyerror) !void {
-        if (!std.mem.eql(u8, &self.digest, &expected)) return mismatch;
-    }
-
-    fn copy(self: Sealed, dir: std.fs.Dir, name: []const u8) !void {
-        {
-            const target = try dir.createFile(name, .{ .exclusive = true });
-            defer target.close();
-            try self.handle.seekTo(0);
-            var buffer: [64 * 1024]u8 = undefined;
-            while (true) {
-                const n = try self.handle.read(&buffer);
-                if (n == 0) break;
-                try target.writeAll(buffer[0..n]);
-            }
-            try target.sync();
-        }
-        const copied = try files.readDigest(dir, name);
-        if (!std.mem.eql(u8, &copied, &self.digest)) return error.SandboxPackageCopyChanged;
-    }
-};
+fn requireDigest(file: Sealed, expected: files.Digest, mismatch: anyerror) !void {
+    if (!std.mem.eql(u8, &file.digest, &expected)) return mismatch;
+}
 
 pub fn host(
     allocator: Allocator,
@@ -100,30 +64,27 @@ pub fn host(
     const alloc = arena.allocator();
     const expected = try digestArgument(expected_archive);
     const archive = try Sealed.open(alloc, archive_path);
-    defer archive.handle.close();
-    try archive.require(expected, error.SandboxPackageArchiveDigestMismatch);
+    defer archive.close();
+    try requireDigest(archive, expected, error.SandboxPackageArchiveDigestMismatch);
     const harness = try Sealed.open(alloc, harness_path);
-    defer harness.handle.close();
+    defer harness.close();
     if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(harness.path), ".exe")) return error.ExpectedExecutable;
-    const controller = try Sealed.open(alloc, try std.fs.selfExePathAlloc(alloc));
-    defer controller.handle.close();
+    const controller = try sandbox_common.openSealedSelf(alloc);
+    defer controller.close();
     const pins: sandbox.PackagePins = .{ .archive = expected, .harness = harness.digest, .controller = controller.digest };
 
-    const session = try sandbox.Host.open(alloc, prepare_only);
+    const session = try sandbox.Host.openOwned(alloc, prepare_only);
     defer session.close();
-    const layout = try sandbox.Layout.create(alloc, output);
+    const prepared = try files.prepareNewOutputPath(alloc, output);
+    const layout = try sandbox.Layout.create(alloc, prepared.absolute);
     var input = try std.fs.cwd().openDir(layout.input, .{ .no_follow = true });
     defer input.close();
-    try archive.copy(input, archive_name);
-    try harness.copy(input, harness_name);
-    try controller.copy(input, sandbox.tool_name);
-
-    const mounted_archive = try openMember(alloc, layout.input, archive_name, pins.archive, error.SandboxPackageArchiveDigestMismatch);
-    defer mounted_archive.handle.close();
-    const mounted_harness = try openMember(alloc, layout.input, harness_name, pins.harness, error.SandboxPackageHarnessDigestMismatch);
-    defer mounted_harness.handle.close();
-    const mounted_tool = try openMember(alloc, layout.input, sandbox.tool_name, pins.controller, error.SandboxPackageControllerDigestMismatch);
-    defer mounted_tool.handle.close();
+    const mounted_archive = try archive.copyVerifiedSealedOr(alloc, input, layout.input, archive_name, error.SandboxPackageArchiveDigestMismatch);
+    defer mounted_archive.close();
+    const mounted_harness = try harness.copyVerifiedSealedOr(alloc, input, layout.input, harness_name, error.SandboxPackageHarnessDigestMismatch);
+    defer mounted_harness.close();
+    const mounted_tool = try controller.copyVerifiedSealedOr(alloc, input, layout.input, sandbox.tool_name, error.SandboxPackageControllerDigestMismatch);
+    defer mounted_tool.close();
 
     const receipt = try std.json.Stringify.valueAlloc(alloc, .{
         .archive_sha256 = files.hex(pins.archive),
@@ -134,9 +95,13 @@ pub fn host(
     try files.writeNew(std.fs.cwd(), try std.fs.path.join(alloc, &.{ layout.root, "package-inputs.json" }), receipt);
     try layout.configure(alloc, .{ .package = pins });
     if (try session.run(Report, alloc, layout, guest_timeout_ms)) |report| {
+        try mounted_archive.verifyUnchangedOr(error.SandboxPackageArchiveDigestMismatch);
+        try mounted_harness.verifyUnchangedOr(error.SandboxPackageHarnessDigestMismatch);
+        try mounted_tool.verifyUnchangedOr(error.SandboxPackageControllerDigestMismatch);
         try requirePassed(report, pins);
         var evidence = try std.fs.cwd().openDir(layout.evidence, .{ .no_follow = true });
         defer evidence.close();
+        _ = try sandbox.verifyAudioMuted(alloc, evidence);
         const observed_install = try files.readDigest(evidence, "clean-install/result.json");
         const scenario_text = try evidence.readFileAlloc(alloc, "clean-install/scenario/result.json", max_report_bytes);
         const observed_scenario = files.digest(scenario_text);
@@ -150,8 +115,8 @@ pub fn host(
 
 fn openMember(alloc: Allocator, root: []const u8, name: []const u8, expected: files.Digest, mismatch: anyerror) !Sealed {
     const file = try Sealed.open(alloc, try std.fs.path.join(alloc, &.{ root, name }));
-    errdefer file.handle.close();
-    try file.require(expected, mismatch);
+    errdefer file.close();
+    try requireDigest(file, expected, mismatch);
     return file;
 }
 
@@ -164,7 +129,7 @@ fn requirePassed(report: Report, pins: sandbox.PackagePins) !void {
     const result = report.result orelse return error.SandboxPackageTestsFailed;
     if (!report.passed or report.failure != null or report.failure_stage != null or
         report.child_cleanup_failure != null or report.collection_failure != null or report.collection_failures.len != 0 or
-        result.exit_code != 0 or result.timed_out)
+        !result.passed())
         return error.SandboxPackageTestsFailed;
     if (!agrees(report.archive_sha256, pins.archive)) return error.SandboxPackageArchiveDigestMismatch;
     if (!agrees(report.harness_sha256, pins.harness)) return error.SandboxPackageHarnessDigestMismatch;
@@ -172,17 +137,17 @@ fn requirePassed(report: Report, pins: sandbox.PackagePins) !void {
     _ = try digestArgument(&(report.executable_sha256 orelse return error.SandboxPackageTestsFailed));
 }
 
-fn noteCollectionFailure(failures: *CollectionFailures, member: []const u8, operation: CollectionOperation, err: anyerror) void {
-    failures.appendAssumeCapacity(.{ .member = member, .operation = operation, .cause = @errorName(err) });
+fn noteCollectionFailure(alloc: Allocator, failures: *CollectionFailures, member: []const u8, operation: CollectionOperation, err: anyerror) void {
+    failures.append(alloc, .{ .member = member, .operation = operation, .cause = @errorName(err) }) catch {};
 }
 
 fn collectFile(alloc: Allocator, source: std.fs.Dir, output: std.fs.Dir, name: []const u8, member: []const u8, failures: *CollectionFailures) ?[]const u8 {
     const text = source.readFileAlloc(alloc, name, max_report_bytes) catch |err| {
-        noteCollectionFailure(failures, member, .read_file, err);
+        noteCollectionFailure(alloc, failures, member, .read_file, err);
         return null;
     };
     files.writeNew(output, name, text) catch |err| {
-        noteCollectionFailure(failures, member, .write_file, err);
+        noteCollectionFailure(alloc, failures, member, .write_file, err);
         return null;
     };
     return text;
@@ -196,31 +161,31 @@ const Evidence = struct {
 fn harvest(alloc: Allocator, work_path: []const u8, output: std.fs.Dir, expect_output: bool, failures: *CollectionFailures) Evidence {
     var evidence: Evidence = .{};
     var work = std.fs.cwd().openDir(work_path, .{ .no_follow = true }) catch |err| {
-        if (err != error.FileNotFound or expect_output) noteCollectionFailure(failures, "clean-install", .open_source, err);
+        if (err != error.FileNotFound or expect_output) noteCollectionFailure(alloc, failures, "clean-install", .open_source, err);
         return evidence;
     };
     defer work.close();
     output.makeDir("clean-install") catch |err| {
-        noteCollectionFailure(failures, "clean-install", .create_destination, err);
+        noteCollectionFailure(alloc, failures, "clean-install", .create_destination, err);
         return evidence;
     };
     var destination = output.openDir("clean-install", .{ .no_follow = true }) catch |err| {
-        noteCollectionFailure(failures, "clean-install", .open_destination, err);
+        noteCollectionFailure(alloc, failures, "clean-install", .open_destination, err);
         return evidence;
     };
     defer destination.close();
     evidence.install = collectFile(alloc, work, destination, "result.json", "clean-install/result.json", failures);
     var scenario = work.openDir("scenario", .{ .no_follow = true }) catch |err| {
-        noteCollectionFailure(failures, "clean-install/scenario", .open_source, err);
+        noteCollectionFailure(alloc, failures, "clean-install/scenario", .open_source, err);
         return evidence;
     };
     defer scenario.close();
     destination.makeDir("scenario") catch |err| {
-        noteCollectionFailure(failures, "clean-install/scenario", .create_destination, err);
+        noteCollectionFailure(alloc, failures, "clean-install/scenario", .create_destination, err);
         return evidence;
     };
     var scenario_evidence = destination.openDir("scenario", .{ .no_follow = true }) catch |err| {
-        noteCollectionFailure(failures, "clean-install/scenario", .open_destination, err);
+        noteCollectionFailure(alloc, failures, "clean-install/scenario", .open_destination, err);
         return evidence;
     };
     defer scenario_evidence.close();
@@ -231,17 +196,26 @@ fn harvest(alloc: Allocator, work_path: []const u8, output: std.fs.Dir, expect_o
     return evidence;
 }
 
-fn runStagedHarness(alloc: Allocator, work_path: []const u8, install_output: []const u8, output: std.fs.Dir, pins: sandbox.PackagePins, archive: Sealed, harness: Sealed) !process.Observation {
+const StagedRun = struct {
+    observed: process.Observation,
+    post_check_failure: ?anyerror = null,
+};
+
+fn runStagedHarness(alloc: Allocator, work_path: []const u8, install_output: []const u8, output: std.fs.Dir, pins: sandbox.PackagePins, archive: Sealed, harness: Sealed) !StagedRun {
     var work = try std.fs.cwd().openDir(work_path, .{ .no_follow = true });
     defer work.close();
-    try archive.copy(work, archive_name);
-    try harness.copy(work, harness_name);
-    const local_archive = try openMember(alloc, work_path, archive_name, pins.archive, error.SandboxPackageArchiveDigestMismatch);
-    defer local_archive.handle.close();
-    const local_harness = try openMember(alloc, work_path, harness_name, pins.harness, error.SandboxPackageHarnessDigestMismatch);
-    defer local_harness.handle.close();
+    const local_archive = try archive.copyVerifiedSealedOr(alloc, work, work_path, archive_name, error.SandboxPackageArchiveDigestMismatch);
+    defer local_archive.close();
+    const local_harness = try harness.copyVerifiedSealedOr(alloc, work, work_path, harness_name, error.SandboxPackageHarnessDigestMismatch);
+    defer local_harness.close();
     const archive_sha = files.hex(pins.archive);
-    return process.observe(alloc, &.{ local_harness.path, local_archive.path, &archive_sha, install_output, "--sandbox-clipboard" }, work_path, output, guest_timeout_ms);
+    const observed = process.observe(alloc, &.{ local_harness.path, local_archive.path, &archive_sha, install_output, "--sandbox-clipboard" }, work_path, output, guest_timeout_ms);
+    const post_check_failure: ?anyerror = check: {
+        local_archive.verifyUnchangedOr(error.SandboxPackageArchiveDigestMismatch) catch |err| break :check err;
+        local_harness.verifyUnchangedOr(error.SandboxPackageHarnessDigestMismatch) catch |err| break :check err;
+        break :check null;
+    };
+    return .{ .observed = observed, .post_check_failure = post_check_failure };
 }
 
 fn rememberChild(report: *Report, observed: process.Observation) void {
@@ -252,6 +226,7 @@ fn rememberChild(report: *Report, observed: process.Observation) void {
         if (observed.result) |child| {
             if (child.timed_out) break :failure "SandboxPackageHarnessDeadlineExpired";
             if (child.exit_code != 0) break :failure "SandboxPackageHarnessFailed";
+            if (child.stderr_bytes != 0) break :failure "UnexpectedTestStderr";
         }
         break :failure report.child_cleanup_failure;
     };
@@ -262,30 +237,32 @@ const MappedPaths = struct { input: []const u8, output: []const u8 };
 
 fn runGuest(alloc: Allocator, input: []const u8, mapped: MappedPaths, output: std.fs.Dir, pins: sandbox.PackagePins, report: *Report) !void {
     report.failure_stage = .prepare;
-    // Each report and log can contribute one failure. A directory failure prevents those member reads.
-    var failures = try CollectionFailures.initCapacity(alloc, 2 + scenario_logs.len);
+    var failures: CollectionFailures = .empty;
     const archive = try openMember(alloc, input, archive_name, pins.archive, error.SandboxPackageArchiveDigestMismatch);
-    defer archive.handle.close();
+    defer archive.close();
     report.archive_sha256 = files.hex(archive.digest);
     const harness = try openMember(alloc, input, harness_name, pins.harness, error.SandboxPackageHarnessDigestMismatch);
-    defer harness.handle.close();
+    defer harness.close();
     report.harness_sha256 = files.hex(harness.digest);
-    const controller = try Sealed.open(alloc, try std.fs.selfExePathAlloc(alloc));
-    defer controller.handle.close();
-    try controller.require(pins.controller, error.SandboxPackageControllerDigestMismatch);
+    const controller = try sandbox_common.openSealedSelf(alloc);
+    defer controller.close();
+    try requireDigest(controller, pins.controller, error.SandboxPackageControllerDigestMismatch);
     report.controller_sha256 = files.hex(controller.digest);
 
-    const temporary = try std.process.getEnvVarOwned(alloc, "TEMP");
-    const work_path = try files.newDirectory(alloc, temporary, "ChatPalettePackage-");
+    const work_path = try sandbox_common.createGuestWorkDir(alloc, "ChatPalettePackage-");
     const install_output = try std.fs.path.join(alloc, &.{ work_path, "clean-install" });
+    var startup = try std.time.Timer.start();
+    _ = sandbox_common.waitGuestStartup(&startup, sandbox_common.guest_startup_ms);
     // The guest guard checks the configured mappings, before path resolution changes their spelling.
     try sandbox.silenceGuest(alloc, mapped.input, mapped.output, output);
-    if (runStagedHarness(alloc, work_path, install_output, output, pins, archive, harness)) |observed| {
-        rememberChild(report, observed);
+    var post_check_failure: ?anyerror = null;
+    if (runStagedHarness(alloc, work_path, install_output, output, pins, archive, harness)) |staged| {
+        rememberChild(report, staged.observed);
+        post_check_failure = staged.post_check_failure;
     } else |err| {
         report.failure = @errorName(err);
     }
-    const evidence = harvest(alloc, install_output, output, report.failure == null, &failures);
+    const evidence = harvest(alloc, install_output, output, report.failure == null and post_check_failure == null, &failures);
     report.collection_failures = failures.items;
     if (failures.items.len != 0) report.collection_failure = failures.items[0];
     if (evidence.install) |text| report.clean_install_report_sha256 = files.hex(files.digest(text));
@@ -300,15 +277,19 @@ fn runGuest(alloc: Allocator, input: []const u8, mapped: MappedPaths, output: st
         return;
     }
     report.failure_stage = .validate;
-    const archive_sha = files.hex(pins.archive);
+    if (post_check_failure) |err| return err;
+    try archive.verifyUnchangedOr(error.SandboxPackageArchiveDigestMismatch);
+    try harness.verifyUnchangedOr(error.SandboxPackageHarnessDigestMismatch);
+    try controller.verifyUnchangedOr(error.SandboxPackageControllerDigestMismatch);
     const text = evidence.install orelse return error.SandboxPackageResultMissing;
     const scenario_result = evidence.scenario orelse return error.SandboxPackageScenarioMissing;
     const install = try std.json.parseFromSliceLeaky(InstallReport, alloc, text, .{ .ignore_unknown_fields = true });
     if (!install.passed) return error.SandboxPackageTestsFailed;
-    if (!std.mem.eql(u8, install.archive_sha256 orelse "", &archive_sha)) return error.SandboxPackageArchiveDigestMismatch;
+    if (!agrees(install.archive_sha256, pins.archive)) return error.SandboxPackageArchiveDigestMismatch;
     const scenario = try std.json.parseFromSliceLeaky(ScenarioReport, alloc, scenario_result, .{ .ignore_unknown_fields = true });
     if (!scenario.passed or scenario.checks.diagnostic_clipboard_sha256 == null) return error.SandboxPackageTestsFailed;
-    const installed_digest = try digestArgument(install.executable_sha256 orelse "");
+    const installed_hex = install.executable_sha256 orelse return error.SandboxPackageTestsFailed;
+    const installed_digest = try digestArgument(&installed_hex);
     report.executable_sha256 = files.hex(installed_digest);
     report.failure_stage = null;
     report.passed = true;
@@ -335,15 +316,13 @@ pub fn guest(
         .harness = try digestArgument(harness_pin),
         .controller = try digestArgument(controller_pin),
     };
-    for ([_][]const u8{ "result.json", "result.pending.json", "stdout.txt", "stderr.txt", "clean-install" }) |existing| {
-        if (evidence.access(existing, .{})) |_| {
-            return error.SandboxPackageEvidenceExists;
-        } else |err| if (err != error.FileNotFound) {
-            return err;
-        }
-    }
     // A second invocation must not race the logs or publish its failure over the first guest.
-    try files.writeNew(evidence, "package-guest.started", "");
+    try sandbox_common.claimGuestEvidenceDir(
+        evidence,
+        "package-guest.started",
+        &.{ "result.json", "result.pending.json", "stdout.txt", "stderr.txt", "clean-install" },
+        error.SandboxPackageEvidenceExists,
+    );
     var report: Report = .{};
     runGuest(alloc, input_path, .{ .input = input, .output = output }, evidence, pins, &report) catch |err| {
         report.failure = @errorName(err);
@@ -426,6 +405,16 @@ test "package success requires the expected inventory of executed input bytes" {
     report.result.?.exit_code = 1;
     try std.testing.expectError(error.SandboxPackageTestsFailed, requirePassed(report, pins));
     report.result.?.exit_code = 0;
+    report.result.?.stderr_bytes = 1;
+    try std.testing.expectError(error.SandboxPackageTestsFailed, requirePassed(report, pins));
+    report.result.?.stderr_bytes = 0;
+    var stderr_report: Report = .{};
+    rememberChild(&stderr_report, .{
+        .result = .{ .exit_code = 0, .timed_out = false, .elapsed_ms = 5, .stderr_bytes = 12 },
+    });
+    try std.testing.expectEqual(@as(?FailureStage, .execute), stderr_report.failure_stage);
+    try std.testing.expectEqualStrings("UnexpectedTestStderr", stderr_report.failure.?);
+    try std.testing.expect(!stderr_report.passed);
     report.collection_failure = .{ .member = "clean-install/scenario/stderr.txt", .cause = "FileTooBig" };
     try std.testing.expectError(error.SandboxPackageTestsFailed, requirePassed(report, pins));
     report.collection_failures = &.{report.collection_failure.?};

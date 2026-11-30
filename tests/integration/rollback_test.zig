@@ -1,19 +1,19 @@
 const std = @import("std");
-const windows = @import("chatpalette").windows;
+const windows = @import("desktop_win");
 const win = windows.api;
-const storage = @import("chatpalette").storage;
-const max_file_bytes = @import("chatpalette").max_file_bytes;
+const storage = @import("storage");
 const process = @import("tool_support").process;
 const files = @import("tool_support").files;
+const harness = @import("harness.zig");
 
-const fixed_zip_sha = "7e071f90a371964fe8cdf244d4730eaae9473430caad2392024dded5afd56b19";
-const app_name = "ChatPalette.exe";
+const fixed_zip_sha = @import("tool_support").manifest.legacy_080_zip_sha256;
+const app_name = @import("tool_support").manifest.app_name;
 const old_fixture = "rollback-fixture.ahk";
 const changed_name = "更新後の弾幕🎉";
 const changed_body = "更新後も残る本文📝";
 const added_profile_name = "候補版で追加した配信者";
 const limit_ms = 30000;
-const allocator = std.heap.page_allocator;
+const allocator = windows.heap;
 
 const Trial = struct { name: []const u8, result: process.Result };
 const Entry = struct { path: []const u8, sha256: files.HexDigest, size: u64 };
@@ -67,7 +67,7 @@ pub fn main() !void {
         std.debug.print("更新・切り戻し試験に失敗しました。{s}\n", .{failure});
         std.process.exit(1);
     }
-    std.debug.print("更新・切り戻しの互換試験に合格しました。\n", .{});
+    try std.fs.File.stdout().writeAll("更新・切り戻しの互換試験に合格しました。\n");
 }
 
 fn verify(scratch: std.mem.Allocator, legacy_zip: []const u8, ahk: []const u8, candidate: []const u8, output: []const u8, dest: std.fs.Dir, report: *Report, trials: *std.ArrayList(Trial)) !void {
@@ -78,14 +78,13 @@ fn verify(scratch: std.mem.Allocator, legacy_zip: []const u8, ahk: []const u8, c
     const ahk_file = try files.openImmutable(scratch, ahk);
     defer ahk_file.close();
     report.legacy_ahk_sha256 = files.hex(try files.fileDigest(ahk_file));
-    const candidate_file = try files.openImmutable(scratch, candidate);
-    defer candidate_file.close();
-    const candidate_bytes = try candidate_file.readToEndAlloc(scratch, 64 * 1024 * 1024);
-    report.candidate_sha256 = files.hex(files.digest(candidate_bytes));
+    const candidate_sealed = try files.SealedFile.open(scratch, candidate);
+    defer candidate_sealed.close();
+    report.candidate_sha256 = files.hex(candidate_sealed.digest);
 
     var logs = try makeDir(dest, "logs");
     defer logs.close();
-    var original = try Folder.open(scratch, dest, output, "original");
+    var original = try Folder.create(scratch, dest, output, "original");
     defer original.dir.close();
     try unpackLegacy(zip_file, original.dir);
     try assertAbsent(original.dir, "data");
@@ -95,13 +94,12 @@ fn verify(scratch: std.mem.Allocator, legacy_zip: []const u8, ahk: []const u8, c
     defer before.deinit();
     try verifySeed(before.data);
 
-    var changed = try Folder.open(scratch, dest, output, "changed");
+    var changed = try Folder.create(scratch, dest, output, "changed");
     defer changed.dir.close();
-    var unchanged = try Folder.open(scratch, dest, output, "unchanged");
+    var unchanged = try Folder.create(scratch, dest, output, "unchanged");
     defer unchanged.dir.close();
     for ([_]Folder{ changed, unchanged }) |folder| {
-        try files.writeNew(folder.dir, app_name, candidate_bytes);
-        if (!std.mem.eql(u8, &report.candidate_sha256.?, &files.hex(try files.readDigest(folder.dir, app_name)))) return error.ExecutablesDiffer;
+        try candidate_sealed.copyVerifiedOr(folder.dir, app_name, error.ExecutablesDiffer);
     }
     var original_data = try original.dir.openDir("data", .{ .iterate = true, .no_follow = true });
     defer original_data.close();
@@ -109,20 +107,26 @@ fn verify(scratch: std.mem.Allocator, legacy_zip: []const u8, ahk: []const u8, c
     defer changed_data.close();
     var unchanged_data = try makeDir(unchanged.dir, "data");
     defer unchanged_data.close();
-    report.original_data = try manifest(scratch, original_data, changed_data, unchanged_data);
-    if (!entriesEqual(report.original_data.?, try manifest(scratch, changed_data, null, null)) or
-        !entriesEqual(report.original_data.?, try manifest(scratch, unchanged_data, null, null))) return error.DataCopyMismatch;
+    const orig_snap = try snapshotWithSettingsDb(scratch, original_data, changed_data);
+    const unchanged_copy = try snapshotWithSettingsDb(scratch, original_data, unchanged_data);
+    if (!harness.equalSnapshots(orig_snap, unchanged_copy) or
+        !harness.equalSnapshots(orig_snap, try snapshotWithSettingsDb(scratch, changed_data, null)) or
+        !harness.equalSnapshots(orig_snap, try snapshotWithSettingsDb(scratch, unchanged_data, null)))
+        return error.DataCopyMismatch;
+    report.original_data = try toReportEntries(scratch, orig_snap);
 
     const unchanged_exe = try join(scratch, unchanged.path, app_name);
     try run(scratch, logs, trials, "02-zig-unchanged", unchanged, &.{ unchanged_exe, "--smoke" });
-    report.unchanged_data = try manifest(scratch, unchanged_data, null, null);
-    if (!entriesEqual(report.original_data.?, report.unchanged_data.?)) return error.UnchangedDataWasWritten;
+    const unchanged_snap = try snapshotWithSettingsDb(scratch, unchanged_data, null);
+    report.unchanged_data = try toReportEntries(scratch, unchanged_snap);
+    if (!harness.equalSnapshots(orig_snap, unchanged_snap)) return error.UnchangedDataWasWritten;
 
     try driveCandidate(scratch, logs, trials, changed);
-    report.changed_data = try manifest(scratch, changed_data, null, null);
-    if (entriesEqual(report.original_data.?, report.changed_data.?)) return error.CandidateDidNotSave;
+    const changed_snap = try snapshotWithSettingsDb(scratch, changed_data, null);
+    report.changed_data = try toReportEntries(scratch, changed_snap);
+    if (harness.equalSnapshots(orig_snap, changed_snap)) return error.CandidateDidNotSave;
     report.candidate_ui_saved = true;
-    report.original_data_preserved = entriesEqual(report.original_data.?, try manifest(scratch, original_data, null, null));
+    report.original_data_preserved = harness.equalSnapshots(orig_snap, try snapshotWithSettingsDb(scratch, original_data, null));
     if (!report.original_data_preserved) return error.OriginalDataWasWritten;
 
     // Open the exact directories written by the candidate with the unmodified legacy entry.
@@ -143,9 +147,10 @@ fn verify(scratch: std.mem.Allocator, legacy_zip: []const u8, ahk: []const u8, c
     report.changed_values_read_by_legacy = true;
     if (!before.data.eql(still.data)) return error.UnchangedValuesDiffer;
     report.unchanged_values_read_by_legacy = true;
-    report.rolled_back_data = try manifest(scratch, changed_data, null, null);
-    if (!entriesEqual(report.changed_data.?, report.rolled_back_data.?) or
-        !entriesEqual(report.unchanged_data.?, try manifest(scratch, unchanged_data, null, null))) return error.LegacyReadChangedDatabase;
+    const rolled_back_snap = try snapshotWithSettingsDb(scratch, changed_data, null);
+    report.rolled_back_data = try toReportEntries(scratch, rolled_back_snap);
+    if (!harness.equalSnapshots(changed_snap, rolled_back_snap) or
+        !harness.equalSnapshots(unchanged_snap, try snapshotWithSettingsDb(scratch, unchanged_data, null))) return error.LegacyReadChangedDatabase;
 }
 
 fn verifySeed(data: storage.Data) !void {
@@ -188,68 +193,38 @@ fn equal(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn entriesEqual(a: []const Entry, b: []const Entry) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |first, second| {
-        if (!equal(first.path, second.path) or first.size != second.size or !equal(&first.sha256, &second.sha256)) return false;
-    }
-    return true;
-}
-
-fn manifest(scratch: std.mem.Allocator, origin: std.fs.Dir, first: ?std.fs.Dir, second: ?std.fs.Dir) ![]const Entry {
-    var walk = try origin.walk(scratch);
-    defer walk.deinit();
-    var entries: std.ArrayList(Entry) = .empty;
-    while (try walk.next()) |entry| {
-        if (entry.kind == .directory) {
-            if (first) |dir| try dir.makeDir(entry.path);
-            if (second) |dir| try dir.makeDir(entry.path);
-            continue;
-        }
-        if (entry.kind != .file) return error.UnexpectedDataEntry;
-        const path = try scratch.dupe(u8, entry.path);
-        const bytes = try origin.readFileAlloc(scratch, path, max_file_bytes);
-        defer scratch.free(bytes);
-        if (first) |dir| try files.writeNew(dir, path, bytes);
-        if (second) |dir| try files.writeNew(dir, path, bytes);
-        try entries.append(scratch, .{ .path = path, .sha256 = files.hex(files.digest(bytes)), .size = bytes.len });
-    }
-    std.mem.sort(Entry, entries.items, {}, struct {
-        fn less(_: void, a: Entry, b: Entry) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
-        }
-    }.less);
-    for (entries.items) |entry| if (equal(entry.path, "settings.db")) return entries.items;
+fn snapshotWithSettingsDb(scratch: std.mem.Allocator, origin: std.fs.Dir, copy: ?std.fs.Dir) ![]harness.DirEntry {
+    const entries = harness.snapshotDirectory(scratch, origin, copy) catch |err|
+        return if (err == error.UnexpectedBackupEntry) error.UnexpectedDataEntry else err;
+    for (entries) |entry| if (equal(entry.path, "settings.db")) return entries;
     return error.SettingsDatabaseMissing;
 }
 
-const Folder = struct {
-    dir: std.fs.Dir,
-    path: []const u8,
+fn toReportEntries(scratch: std.mem.Allocator, entries: []const harness.DirEntry) ![]const Entry {
+    const out = try scratch.alloc(Entry, entries.len);
+    for (entries, out) |entry, *dst| dst.* = .{
+        .path = entry.path,
+        .sha256 = files.hex(entry.digest),
+        .size = entry.size,
+    };
+    return out;
+}
 
-    fn open(scratch: std.mem.Allocator, parent: std.fs.Dir, output: []const u8, name: []const u8) !Folder {
-        const path = try join(scratch, output, name);
-        return .{ .dir = try makeDir(parent, name), .path = path };
-    }
-};
+const Folder = harness.TestFolder;
 
 fn join(scratch: std.mem.Allocator, directory: []const u8, name: []const u8) ![]const u8 {
     return std.fs.path.join(scratch, &.{ directory, name });
 }
 
-fn makeDir(parent: std.fs.Dir, name: []const u8) !std.fs.Dir {
-    try parent.makeDir(name);
-    return parent.openDir(name, .{ .iterate = true, .no_follow = true });
-}
+const makeDir = files.createSubdir;
 
 fn assertAbsent(dir: std.fs.Dir, name: []const u8) !void {
-    dir.access(name, .{}) catch |failure| if (failure == error.FileNotFound) return else return failure;
-    return error.SyntheticDirectoryNotEmpty;
+    if (!try files.isAbsent(dir, name)) return error.SyntheticDirectoryNotEmpty;
 }
 
 fn unpackLegacy(archive: std.fs.File, dest: std.fs.Dir) !void {
     try archive.seekTo(0);
-    var scratch: [64 * 1024]u8 = undefined;
+    var scratch: [16 * 1024]u8 = undefined;
     var reader = archive.reader(&scratch);
     // The pinned Windows release archive contains backslashes in entry names.
     try std.zip.extract(dest, &reader, .{ .allow_backslashes = true });
@@ -271,138 +246,36 @@ fn run(scratch: std.mem.Allocator, logs: std.fs.Dir, trials: *std.ArrayList(Tria
     if (!result.passed()) return error.ProcessTrialFailed;
 }
 
-const UiTrial = struct {
-    path: []const u8,
-    exe: []const u8,
-    log: std.fs.Dir,
-    result: anyerror!process.Result = error.NotStarted,
-
-    fn runApp(self: *UiTrial) void {
-        self.result = process.run(allocator, &.{ self.exe, "--quiet" }, self.path, self.log, limit_ms);
-    }
-};
-
 fn driveCandidate(scratch: std.mem.Allocator, logs: std.fs.Dir, trials: *std.ArrayList(Trial), folder: Folder) !void {
     const name = "03-zig-editor";
     var log = try makeDir(logs, name);
     defer log.close();
-    var trial: UiTrial = .{ .path = folder.path, .exe = try join(scratch, folder.path, app_name), .log = log };
-    const thread = try std.Thread.spawn(.{}, UiTrial.runApp, .{&trial});
-    const edited = editCandidate(scratch, trial.exe, folder.path);
-    thread.join();
-    const result = try trial.result;
+    const exe = try join(scratch, folder.path, app_name);
+    var trial = try harness.AppTrial.start(exe, folder.path, log);
+    const edited = editCandidate(scratch, exe, folder.path);
+    if (edited) |_| {} else |_| trial.abort();
+    const finish_result = trial.finish();
+    const result = finish_result catch |finish_err| {
+        try edited;
+        return finish_err;
+    };
     try trials.append(scratch, .{ .name = name, .result = result });
     try edited;
     if (!result.passed()) return error.CandidateEditorExitFailed;
 }
 
 fn editCandidate(scratch: std.mem.Allocator, exe: []const u8, directory: []const u8) !void {
-    const lower_directory = try std.ascii.allocLowerString(scratch, directory);
-    const host_name = try std.fmt.allocPrint(scratch, "ChatPalette.{s}", .{files.hex(files.digest(lower_directory))});
-    const title = try std.unicode.utf8ToUtf16LeAllocZ(scratch, host_name);
-    const host = try waitWindow(windows.wide("ChatPalette.Host"), title, 0, false);
-    const owner = try matchProcessImage(host, exe);
-    defer _ = win.CloseHandle(owner.process);
-    errdefer if (windowPid(host) == owner.pid) {
-        _ = win.PostMessageW(host, win.WM_CLOSE, 0, 0);
-    };
+    const app = try harness.OwnedProduct.wait(scratch, directory, exe);
+    defer _ = win.CloseHandle(app.handle);
+    errdefer app.abort();
 
-    _ = try send(host, win.WM_APP + 12, 0, 0);
-    const management = try waitWindow(windows.wide("ChatPalette.Management"), null, owner.pid, true);
-    const scope_id = 223;
-    const scope = try control(management, scope_id);
-    if (try send(scope, win.CB_SETCURSEL, 0, 0) != 0) return error.CannotSelectSharedLibrary;
-    _ = try send(management, win.WM_COMMAND, scope_id | (@as(win.WPARAM, win.CBN_SELCHANGE) << 16), childParameter(scope));
-    const list = try control(management, 224);
-    if (try send(list, win.LVM_GETITEMCOUNT, 0, 0) != 2) return error.CandidateSharedLibraryMissing;
-    _ = try send(list, win.WM_KEYDOWN, win.VK_HOME, 0);
-    _ = try send(list, win.WM_KEYUP, win.VK_HOME, 0);
-    if ((try send(list, win.LVM_GETNEXTITEM, std.math.maxInt(win.WPARAM), win.LVNI_SELECTED)) != 0)
-        return error.CannotSelectFirstLegacyItem;
-    _ = try send(management, win.WM_COMMAND, 228, childParameter(try control(management, 228)));
-    const details = try waitWindow(windows.wide("ChatPalette.LibraryEditor"), null, owner.pid, true);
-    try setText(try control(details, 220), changed_name);
-    try setText(try control(details, 221), changed_body);
-    _ = try send(details, win.WM_COMMAND, win.IDOK, childParameter(try control(details, win.IDOK)));
-    try waitClosed(details, owner.pid);
+    const management = try harness.management(app.host, app.pid);
+    try harness.selectManagementScope(management, 0);
+    const details = try harness.openManagementEditor(app, management, 2, false);
+    try harness.saveManagementItem(app, details, changed_name, changed_body);
+    try harness.addManagementProfile(app, management, added_profile_name);
 
-    _ = try send(management, win.WM_COMMAND, 225, childParameter(try control(management, 225)));
-    const profile = try waitWindow(windows.wide("ChatPalette.LibraryEditor"), null, owner.pid, true);
-    try setText(try control(profile, 220), added_profile_name);
-    _ = try send(profile, win.WM_COMMAND, win.IDOK, childParameter(try control(profile, win.IDOK)));
-    try waitClosed(profile, owner.pid);
-
-    if (windowPid(host) != owner.pid or win.PostMessageW(host, win.WM_CLOSE, 0, 0) == 0) return error.OwnerWindowChanged;
-}
-
-const ProcessIdentity = struct { process: win.HANDLE, pid: win.DWORD };
-
-fn matchProcessImage(hwnd: win.HWND, expected: []const u8) !ProcessIdentity {
-    const pid = windowPid(hwnd);
-    if (pid == 0) return error.WindowHasNoProcess;
-    const owner = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION | win.SYNCHRONIZE, 0, pid) orelse return error.CannotOpenTestProcess;
-    errdefer _ = win.CloseHandle(owner);
-    var path: [32768]u16 = undefined;
-    var length: win.DWORD = path.len;
-    if (win.QueryFullProcessImageNameW(owner, 0, &path, &length) == 0) return error.CannotVerifyTestProcessImage;
-    const bytes = try std.unicode.utf16LeToUtf8Alloc(allocator, path[0..length]);
-    defer allocator.free(bytes);
-    const actual = try std.fs.cwd().realpathAlloc(allocator, bytes);
-    defer allocator.free(actual);
-    if (!std.ascii.eqlIgnoreCase(expected, actual) or windowPid(hwnd) != pid or win.WaitForSingleObject(owner, 0) != win.WAIT_TIMEOUT)
-        return error.WindowNotOwnedByCandidate;
-    return .{ .process = owner, .pid = pid };
-}
-
-fn windowPid(hwnd: win.HWND) win.DWORD {
-    var pid: win.DWORD = 0;
-    _ = win.GetWindowThreadProcessId(hwnd, &pid);
-    return pid;
-}
-
-fn waitWindow(class: [:0]const u16, name: ?[:0]const u16, pid: win.DWORD, visible: bool) !win.HWND {
-    const started = win.GetTickCount64();
-    while (win.GetTickCount64() - started < 5000) {
-        var previous: win.HWND = null;
-        while (win.FindWindowExW(null, previous, class, if (name) |value| value.ptr else null)) |hwnd| {
-            if ((pid == 0 or windowPid(hwnd) == pid) and (!visible or win.IsWindowVisible(hwnd) != 0)) return hwnd;
-            previous = hwnd;
-        }
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-    }
-    return error.CandidateWindowNotFound;
-}
-
-fn waitClosed(hwnd: win.HWND, pid: win.DWORD) !void {
-    const started = win.GetTickCount64();
-    while (win.GetTickCount64() - started < 5000) {
-        if (windowPid(hwnd) != pid or win.IsWindowVisible(hwnd) == 0) return;
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-    }
-    return error.CandidateEditorDidNotClose;
-}
-
-fn control(parent: win.HWND, id: c_int) !win.HWND {
-    const hwnd = win.GetDlgItem(parent, id) orelse return error.CandidateControlNotFound;
-    if (windowPid(hwnd) != windowPid(parent)) return error.ForeignCandidateControl;
-    return hwnd;
-}
-
-fn childParameter(hwnd: win.HWND) win.LPARAM {
-    return @bitCast(windows.number(hwnd));
-}
-
-fn setText(hwnd: win.HWND, value: []const u8) !void {
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, value);
-    defer allocator.free(wide);
-    if ((try send(hwnd, win.WM_SETTEXT, 0, @bitCast(@intFromPtr(wide.ptr)))) == 0) return error.CandidateCannotSetText;
-}
-
-fn send(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) !win.LRESULT {
-    var result: win.DWORD_PTR = 0;
-    if (win.SendMessageTimeoutW(hwnd, message, wparam, lparam, win.SMTO_ABORTIFHUNG | win.SMTO_BLOCK, 3000, &result) == 0)
-        return error.CandidateUiMessageFailed;
-    return @bitCast(result);
+    try app.requestClose();
 }
 
 // This fixture runs only against the pinned AHK distribution. The Zig product,

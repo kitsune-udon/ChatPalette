@@ -2,14 +2,14 @@
 
 ## Zig版を検証する
 
-以下の例は、リポジトリ直下のPowerShellで実行します。実行結果を保存するコマンドには、試験ごとに新しい出力先を指定します。[開発環境と初回ビルド](guide.md#作業を始める)
+以下の例は、リポジトリ直下のPowerShell（PowerShell 7.7基準、Windows PowerShell 5.1・PowerShell 7系互換）で実行します。実行結果を保存するコマンドには、試験ごとに新しい出力先を指定します。[開発環境と初回ビルド](guide.md#作業を始める)
 
 ### 試験環境を選ぶ
 
 | 変更・目的 | 試験と環境 |
 |---|---|
-| 本体のロジック・設定DB、キー割当、検証ツール | `app-unit`、`shortcut-unit`、`tools-unit`。3群まとめて実行するには `zig build test` |
-| ワーカー通信、タイムアウト、故障後の再開 | [`worker-lifecycle` の実行例](#修正箇所に絞って検証する)。ヘッドレスで製品EXEと名前付きパイプを使う |
+| 本体のロジック・設定DB、キー割当、検証ツール・統合補助単体試験 | `app-unit`（非対話）、`app-desktop-unit`（対話）、`shortcut-unit`、`tools-unit`、`integration-unit`。まとめて実行するには `zig build test` |
+| ワーカー通信、タイムアウト、故障後の再開 | [`worker-lifecycle` の実行例](#修正箇所に絞って検証する)。ヘッドレスで製品EXEと名前付きパイプを使う（PR CIでも実行） |
 | 二重起動時の画面表示、別フォルダーからの起動拒否、再起動 | [`startup` の実行例](#起動とデータ移行を確認する)。試験用の対話デスクトップを使う |
 | 管理画面でのJSON入出力、取込後の復元 | [`transfer` の実行例](#起動とデータ移行を確認する)。試験用の対話デスクトップを使う |
 | 公開版からの更新、保存と再起動、バックアップからの切り戻し | [`upgrade-rollback`](#zig版の更新と切り戻しを確認する)。公開版と候補のZIPを使い、試験用の対話デスクトップで実行する |
@@ -18,21 +18,19 @@
 | 配布ZIPの初回起動、保存、再起動 | `sandbox-package`。開発ツールのないオフラインのWindows Sandboxで候補ZIPを展開する |
 | 実YouTubeでの動画・チャットの判定、oEmbed、リアクションの表示 | 試験用プロファイルを用意したオンラインのWindows環境で、対象ブラウザーの通常ページと別窓チャットを確認する |
 
-`test-run` の「ヘッドレス」は、対話試験を明示的に選ばなくても実行できるグループです。`app-unit` の一部はWin32の画面と前面ウィンドウを使います。前面の切り替わりに関わる失敗は、該当のテスト名と直前のログを保存し、配布試験と同じWindows Sandboxでも確認できます。[配布試験の手順](guide.md#リリース手順)
+`test-run` の「ヘッドレス」は、対話試験を明示的に選ばなくても実行できるグループです（`app-unit` は `CHATPALETTE_TEST_SESSION=headless` で非対話試験のみを実行します）。Win32の画面と前面ウィンドウを使う本体単体試験は `app-desktop-unit`（`chatpalette-app-desktop-tests.exe` / `CHATPALETTE_TEST_SESSION=desktop`）として、`--test-filter "desktop: "` で対話試験のみをコンパイルして対話デスクトップで実行します。前面の切り替わりに関わる失敗は、該当のテスト名と直前のログを保存し、配布試験と同じWindows Sandboxでも確認できます。[配布試験の手順](guide.md#リリース手順)
 
 ## PRのWindows CI
 
-`main` 向けのPRと `main` への反映時に、GitHub ActionsでWindows CIが実行されます。PRの **Checks** タブで、ビルド・ソース検査・単体試験の結果とログを確認できます。Windows上で同じ検査を実行するコマンドは次のとおりです。
+`main` 向けのPRと `main` への反映時に、GitHub ActionsでWindows CIが実行されます。PRの **Checks** タブで、ビルド・ソース検査・単体試験・ワーカーライフサイクル試験の結果とログを確認できます。Windows上で同じ検査を実行するコマンドは次のとおりです。
 
 ```powershell
-zig build install tools --summary all
+zig build install tools test-shortcuts test-tools test-app-headless --summary all
 .\zig-out\bin\chatpalette-tools.exe source-check .
-zig build test-shortcuts --summary all
-zig build test-tools --summary all
-zig build test-app-headless --summary all
+.\zig-out\bin\chatpalette-tools.exe test-run . .\zig-out\bin .\zig-out\ci-worker-lifecycle --session headless --name worker-lifecycle --skip-source-check
 ```
 
-本体のうち、Win32のウィンドウを作成したり入力フックを試したりする単体試験は、対話可能なWindowsデスクトップから `zig build test-app-desktop --summary all` で実行します。`test-app-headless` の集計では、これらの試験がスキップとして表示されます。すべての単体試験を一度に実行するには、対話デスクトップから `zig build test --summary all` を使います。
+本体の単体試験は `chatpalette-app-tests.exe`（全件・実行時の `CHATPALETTE_TEST_SESSION` で非対話実行を切替）と `chatpalette-app-desktop-tests.exe`（`--test-filter "desktop: "` による対話試験および参照用無名 `test_0` のみ、`test-app-desktop` / `test-artifacts` / `check -Dtest-case=app-desktop-unit` で配置）に分かれています。Win32のウィンドウを作成したり入力フックを試したりする単体試験だけを実行する場合は、対話可能なWindowsデスクトップから `zig build test-app-desktop --summary all`（または `test-run --session desktop --name app-desktop-unit`）を使います。`test-app-headless` の集計では、これらの試験がスキップとして表示されます。すべての単体試験を一度に実行するには、対話デスクトップから `zig build test --summary all` を使います（`CHATPALETTE_TEST_SESSION=desktop` が明示設定されます）。また、配布候補固定に必要な最小ツール・試験群だけをビルドする `zig build freeze-tools freeze-test-artifacts` や、ローカルで最小CIツールだけを素早くビルドする `zig build ci-tools` も用意しています。
 
 対話デスクトップを使う試験を追加する場合は、試験名を `desktop: ` で始め、冒頭で `requireDesktop()` を呼び出します。
 
@@ -46,7 +44,7 @@ zig build test-app-headless --summary all
 zig build check -Dtest-case=worker-lifecycle -Dtest-results=zig-out/check-worker-01
 ```
 
-終了コードが0で、指定先の `result.json` の `passed` が `true` なら合格です。失敗した場合は同じファイルで止まった試験を確認し、その試験の `stderr.txt` と `stdout.txt` を開きます。`result.json` が生成されていなければ、PowerShellに表示されたビルドや引数のエラーを確認します。
+終了コードが0で、指定先の `result.json`（既定のWindows Sandbox版 `browser-fixture` では `results/result.json`）の `passed` が `true` なら合格です。失敗した場合は同じファイルで止まった試験を確認し、その試験の `stderr.txt` と `stdout.txt` を開きます。`result.json` が生成されていなければ、PowerShellに表示されたビルドや引数のエラーを確認します。
 
 `-Dtest-results` の親フォルダーは先に用意します。別のビルドと並行する場合は `--prefix` も分けます。対話デスクトップの試験には `-Dtest-session=desktop` を付けます。次の例では、試験中に専用の入力欄で日本語IMEを操作します。
 
@@ -116,7 +114,7 @@ Sandboxの試験は一度に1セッションだけ実行します。使用中な
 
 ```powershell
 zig build tools
-$baseline = '.\dist\baseline\ChatPalette-0.9.1.zip'
+$baseline = '.\dist\baseline\ChatPalette-0.9.2.zip'
 $version = (Get-Content -Raw VERSION).Trim()
 $candidate = ".\dist\candidate-$version\ChatPalette-$version.zip"
 .\zig-out\bin\chatpalette-tools.exe upgrade-rollback $baseline $candidate .\zig-out\upgrade-rollback-01 --session desktop

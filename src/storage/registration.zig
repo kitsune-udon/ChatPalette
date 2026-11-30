@@ -1,132 +1,135 @@
+//! Level 2 DB5 reaction registration persistence and DOM-free semantic JSON verification.
 const std = @import("std");
-const model = @import("model.zig");
+const types = @import("types.zig");
 const sqlite = @import("sqlite.zig");
+const domain = @import("domain");
+const reaction_domain = domain.reaction;
 
-pub fn read(allocator: std.mem.Allocator, db: *sqlite.Connection) ![]const model.Registration {
-    var out: std.ArrayList(model.Registration) = .empty;
+pub fn read(scratch: std.mem.Allocator, owned: std.mem.Allocator, db: *sqlite.Connection) ![]const types.Registration {
+    var out: std.ArrayList(types.Registration) = .empty;
+    var row_arena = std.heap.ArenaAllocator.init(scratch);
+    defer row_arena.deinit();
     var bytes: usize = 0;
-    var rows = try db.prepare(
-        \\SELECT browser,json_set(payload,'$.browser',browser),json_type(payload,'$.browser') IS NULL
-        \\FROM reaction_registrations ORDER BY browser
-    );
+    var rows = try db.acquireById(.reg_read_all);
     defer rows.close();
     while (try rows.next()) {
-        if (try rows.int(2) != 1) return error.InvalidRegistration;
-        const browser = try rows.text(0);
-        const payload = try rows.text(1);
-        bytes += payload.len;
-        if (bytes > model.max_registrations_bytes) return error.RegistrationsTooLarge;
-        const validated = try validate(allocator, payload);
-        defer allocator.free(validated);
-        if (!std.mem.eql(u8, browser, validated)) return error.InvalidRegistration;
-        try out.append(allocator, .{
-            .browser = try allocator.dupe(u8, browser),
-            .payload_json = try allocator.dupe(u8, payload),
+        _ = row_arena.reset(.retain_capacity);
+        const browser = try rows.rawText(0);
+        if (out.items.len != 0 and std.mem.eql(u8, out.items[out.items.len - 1].browser, browser))
+            return error.DuplicateRegistration;
+        const stored_payload = try rows.rawText(1);
+        const hydrated = try reaction_domain.streamHydrateStored(row_arena.allocator(), stored_payload, browser);
+        bytes += hydrated.len;
+        if (bytes > types.max_registrations_bytes) return error.RegistrationsTooLarge;
+        try out.append(owned, .{
+            .browser = try owned.dupe(u8, browser),
+            .payload_json = try owned.dupe(u8, hydrated),
         });
     }
-    return out.toOwnedSlice(allocator);
+    return out.toOwnedSlice(owned);
 }
 
-pub fn validateJsonTree(allocator: std.mem.Allocator, value: std.json.Value) !void {
-    switch (value) {
-        .object => |object| {
-            const FoldedString = struct {
-                pub fn hash(_: @This(), key: []const u8) u64 {
-                    var hasher = std.hash.Wyhash.init(0);
-                    for (key) |byte| {
-                        const lowered = [1]u8{std.ascii.toLower(byte)};
-                        hasher.update(&lowered);
-                    }
-                    return hasher.final();
-                }
+/// Streams `{"version":1,"profiles":[...]}` directly from SQLite into `out` using a single reusable
+/// scratch arena per row (eliminating intermediate `Registration` array and 3x string copies).
+pub fn writeSnapshotJson(scratch: std.mem.Allocator, db: *sqlite.Connection, out: *std.Io.Writer) !void {
+    var row_arena = std.heap.ArenaAllocator.init(scratch);
+    defer row_arena.deinit();
+    var prev_browser: [64]u8 = undefined;
+    var prev_browser_len: usize = 0;
+    var has_prev = false;
+    var bytes: usize = 0;
 
-                pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
-                    return std.ascii.eqlIgnoreCase(a, b);
-                }
-            };
-            var keys = std.HashMap([]const u8, void, FoldedString, 80).init(allocator);
-            defer keys.deinit();
-            var iterator = object.iterator();
-            while (iterator.next()) |member| {
-                const key = member.key_ptr.*;
-                if (std.mem.indexOfScalar(u8, key, 0) != null) return error.InvalidJson;
-                if ((try keys.getOrPut(key)).found_existing) return error.DuplicateJsonField;
-                try validateJsonTree(allocator, member.value_ptr.*);
-            }
-        },
-        .array => |array| for (array.items) |element| {
-            try validateJsonTree(allocator, element);
-        },
-        .string => |value_string| if (std.mem.indexOfScalar(u8, value_string, 0) != null) return error.InvalidJson,
-        else => {},
+    var rows = try db.acquireById(.reg_read_all);
+    defer rows.close();
+    try out.writeAll("{\"version\":1,\"profiles\":[");
+    var index: usize = 0;
+    while (try rows.next()) {
+        _ = row_arena.reset(.retain_capacity);
+        const browser = try rows.rawText(0);
+        if (has_prev and std.mem.eql(u8, prev_browser[0..prev_browser_len], browser))
+            return error.DuplicateRegistration;
+        const stored_payload = try rows.rawText(1);
+        const hydrated = try reaction_domain.streamHydrateStored(row_arena.allocator(), stored_payload, browser);
+        bytes += hydrated.len;
+        if (bytes > types.max_registrations_bytes) return error.RegistrationsTooLarge;
+        if (index != 0) try out.writeByte(',');
+        try out.writeAll(hydrated);
+        // `streamHydrateStored` verified `browser.len <= 64` via `validateBrowserName`.
+        @memcpy(prev_browser[0..browser.len], browser);
+        prev_browser_len = browser.len;
+        has_prev = true;
+        index += 1;
     }
+    try out.writeAll("]}");
 }
 
-fn field(value: std.json.Value, name: []const u8) !std.json.Value {
-    if (value != .object) return error.InvalidRegistration;
-    return value.object.get(name) orelse error.InvalidRegistration;
-}
+pub const ValidatedPayload = struct {
+    browser: []const u8,
+    /// Canonical JSON object with top-level `"browser"` key removed for direct SQLite storage.
+    stored_payload_json: []const u8,
+    hydrated_len: usize,
 
-const Token = struct {
-    name: []const u8,
-    id: []const u8,
-    class: []const u8,
-    control_type: i64,
-
-    fn eql(a: Token, b: Token) bool {
-        return a.control_type == b.control_type and std.mem.eql(u8, a.name, b.name) and
-            std.mem.eql(u8, a.id, b.id) and std.mem.eql(u8, a.class, b.class);
+    pub fn deinitOwned(self: ValidatedPayload, allocator: std.mem.Allocator) void {
+        allocator.free(self.browser);
+        allocator.free(self.stored_payload_json);
     }
 };
 
-pub fn validate(allocator: std.mem.Allocator, payload_json: []const u8) ![]u8 {
-    if (payload_json.len >= model.max_registration_bytes) return error.RegistrationTooLarge;
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{});
-    defer parsed.deinit();
-    try validateJsonTree(allocator, parsed.value);
-
-    const name_field = try field(parsed.value, "browser");
-    if (name_field != .string) return error.InvalidRegistration;
-    const name = name_field.string;
-    if (name.len == 0 or name.len > 64 or !std.ascii.isAlphabetic(name[0]))
-        return error.InvalidRegistration;
-    for (name[1..]) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') return error.InvalidRegistration;
-    }
-
-    const tokens = try field(parsed.value, "tokens");
-    if (tokens != .array or tokens.array.items.len != 5) return error.InvalidRegistration;
-    var unique: [5]Token = undefined;
-    for (tokens.array.items, 0..) |token, i| {
-        const label = try field(token, "name");
-        const id = try field(token, "id");
-        const class = try field(token, "class");
-        const control_type = try field(token, "type");
-        if (label != .string or id != .string or class != .string or control_type != .integer or
-            control_type.integer < 50000 or control_type.integer > 50040) return error.InvalidRegistration;
-        unique[i] = .{ .name = label.string, .id = id.string, .class = class.string, .control_type = control_type.integer };
-        for (unique[0..i]) |previous| if (unique[i].eql(previous)) return error.DuplicateReactionToken;
-    }
-    return std.ascii.allocLowerString(allocator, name);
+pub fn validateAndCanonicalize(allocator: std.mem.Allocator, payload_json: []const u8) !ValidatedPayload {
+    const canonical = try reaction_domain.canonicalizeRegistrationWithoutBrowser(allocator, payload_json);
+    return .{
+        .browser = canonical.browser,
+        .stored_payload_json = canonical.stored_payload_json,
+        .hydrated_len = canonical.hydrated_len,
+    };
 }
 
-pub fn save(allocator: std.mem.Allocator, db: *sqlite.Connection, payload: []const u8, expected_browser: ?[]const u8) !void {
-    const browser = try validate(allocator, payload);
-    defer allocator.free(browser);
-    if (expected_browser) |expected| {
-        if (!std.mem.eql(u8, expected, browser))
-            return error.InvalidRegistration;
-        const encoded_browser = try db.scalarText(allocator, "SELECT json_extract(?, '$.browser')", &.{.{ .text = payload }});
-        defer allocator.free(encoded_browser);
-        if (!std.mem.eql(u8, expected, encoded_browser)) return error.InvalidRegistration;
+pub fn semanticJsonEql(allocator: std.mem.Allocator, left_json: []const u8, right_json: []const u8) !bool {
+    return reaction_domain.canonicalJsonEql(allocator, left_json, right_json);
+}
+
+pub fn hasBrowser(allocator: std.mem.Allocator, db: *sqlite.Connection, browser: []const u8) !bool {
+    var rows = try db.acquireById(.reg_has_browser);
+    defer rows.close();
+    try rows.bind(&.{.{ .text = browser }});
+    if (!try rows.next()) return false;
+    const stored_payload = try rows.rawText(0);
+    try reaction_domain.validateStoredRegistrationSlice(allocator, stored_payload, browser);
+    if (try rows.next()) return error.DuplicateRegistration;
+    return true;
+}
+
+/// Checks combined registration budget by summing exact canonical hydrated byte lengths
+/// across all stored rows using a single reused scratch arena (immune to SQLite `json_set`
+/// numeric normalization shrinking exact lexemes like `1.0000...` below the true hydrated size).
+pub fn checkTotalSize(scratch: std.mem.Allocator, db: *sqlite.Connection) !void {
+    var stack = std.heap.stackFallback(8192, scratch);
+    var arena = std.heap.ArenaAllocator.init(stack.get());
+    defer arena.deinit();
+    var rows = try db.acquireById(.reg_read_all);
+    defer rows.close();
+    var total_canonical: usize = 0;
+    while (try rows.next()) {
+        _ = arena.reset(.{ .retain_with_limit = 16 * 1024 });
+        const browser = try rows.rawText(0);
+        const stored_payload = try rows.rawText(1);
+        total_canonical += try reaction_domain.validateStoredRegistrationLen(arena.allocator(), stored_payload, browser);
+        if (total_canonical > types.max_registrations_bytes) return error.RegistrationsTooLarge;
     }
-    try db.run(
-        \\INSERT INTO reaction_registrations VALUES(?,json_remove(?,'$.browser'))
-        \\ON CONFLICT(browser) DO UPDATE SET payload=excluded.payload
-        \\WHERE payload IS NOT excluded.payload
-    , &.{ .{ .text = browser }, .{ .text = payload } });
-    if (try db.scalarInt(
-        "SELECT COALESCE(SUM(length(CAST(json_set(payload,'$.browser',browser) AS BLOB))),0) FROM reaction_registrations",
-        &.{},
-    ) > model.max_registrations_bytes) return error.RegistrationsTooLarge;
+}
+
+pub fn saveStored(scratch: std.mem.Allocator, db: *sqlite.Connection, browser: []const u8, stored_payload_json: []const u8, verify_total: bool) !void {
+    try db.runId(.reg_upsert, &.{ .{ .text = browser }, .{ .text = stored_payload_json } });
+    if (verify_total) try checkTotalSize(scratch, db);
+}
+
+test "semanticJsonEql ignores object key ordering, preserves exact numeric strings, and enforces depth/case-insensitive duplicates" {
+    const alloc = std.testing.allocator;
+    const a = "{\"browser\":\"edge\",\"extra\":1.2500,\"nested\":{\"b\":2,\"a\":1}}";
+    const b = "{\"nested\":{\"a\":1,\"b\":2},\"extra\":1.2500,\"browser\":\"edge\"}";
+    const c = "{\"nested\":{\"a\":1,\"b\":2},\"extra\":1.25,\"browser\":\"edge\"}";
+    const dup = "{\"browser\":\"edge\",\"Browser\":\"edge\"}";
+    try std.testing.expect(try semanticJsonEql(alloc, a, b));
+    try std.testing.expect(!try semanticJsonEql(alloc, a, c));
+    try std.testing.expect(!try semanticJsonEql(alloc, dup, dup));
 }

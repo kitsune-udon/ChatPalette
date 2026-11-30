@@ -1,6 +1,6 @@
 const std = @import("std");
-const domain = @import("shortcut_domain");
-const win = @import("win.zig").api;
+const domain = @import("domain").shortcuts;
+const win = @import("desktop_win").api;
 
 pub const Action = domain.Action;
 pub const action_count = domain.action_count;
@@ -11,8 +11,11 @@ pub const shift = domain.shift;
 pub const windows: u8 = 8;
 pub const Chord = domain.Chord;
 pub const Bindings = domain.Bindings;
+pub const Parsed = domain.Parsed;
+pub const Inspection = domain.Inspection;
 pub const parse = domain.parse;
 pub const validate = domain.validate;
+pub const inspect = domain.inspect;
 
 pub fn virtualKey(key: domain.Key) u8 {
     return switch (key) {
@@ -41,6 +44,16 @@ pub fn label(chord: ?Chord, buffer: []u8) []const u8 {
     return writer.buffered();
 }
 
+pub fn slotText(out: []u8, shortcut_keys: [action_count][]const u8, profile: bool, slot: u8) []const u8 {
+    if (slot == 0 or slot > 2) return "";
+    const first: Action = if (profile) .profile1 else .shared1;
+    const key = shortcut_keys[@intFromEnum(first) + slot - 1];
+    if (key.len == 0) return "無効";
+    const chord = (parse(key) catch return key).?;
+    if (chord.key == .escape) return key;
+    return label(chord, out);
+}
+
 pub const Event = struct {
     action: Action,
     window: usize,
@@ -49,48 +62,105 @@ pub const Decision = struct {
     consume: bool = false,
     event: ?Event = null,
 };
-const Held = struct {
-    captured: bool = false,
-    event: ?Event = null,
+const HeldEntry = struct {
+    vk: u8,
+    event: Event,
 };
 
 /// The main key owns its release even if modifiers are released first.
+/// Uses 256-bit sets plus a small active-chord array (~500 B vs 8.5 KiB sparse `[256]Held`).
 pub const Tracker = struct {
+    const max_pending_events = 16;
+
     bindings: Bindings = @splat(null),
-    held: [256]Held = @splat(.{}),
+    bound_vks: std.StaticBitSet(256) = std.StaticBitSet(256).initEmpty(),
+    captured_vks: std.StaticBitSet(256) = std.StaticBitSet(256).initEmpty(),
+    held_events: [max_pending_events]HeldEntry = undefined,
+    held_len: u8 = 0,
+
+    pub fn init(bindings: Bindings) Tracker {
+        var tracker: Tracker = .{ .bindings = bindings };
+        tracker.rebuildBoundVks();
+        return tracker;
+    }
+
+    fn rebuildBoundVks(self: *Tracker) void {
+        self.bound_vks = std.StaticBitSet(256).initEmpty();
+        for (self.bindings) |binding| {
+            if (binding) |chord| self.bound_vks.set(virtualKey(chord.key));
+        }
+    }
 
     pub fn replace(self: *Tracker, bindings: Bindings) void {
         self.bindings = bindings;
-        for (&self.held) |*held| held.event = null;
+        self.rebuildBoundVks();
+        self.held_len = 0;
+    }
+
+    pub fn isBoundVk(self: *const Tracker, vk: u8) bool {
+        return self.bound_vks.isSet(vk);
+    }
+
+    pub fn isCaptured(self: *const Tracker, vk: u8) bool {
+        return self.captured_vks.isSet(vk);
+    }
+
+    fn takeHeldEvent(self: *Tracker, vk: u8) ?Event {
+        for (self.held_events[0..self.held_len], 0..) |entry, i| {
+            if (entry.vk == vk) {
+                const last = self.held_len - 1;
+                if (i != last) self.held_events[i] = self.held_events[last];
+                self.held_len = last;
+                return entry.event;
+            }
+        }
+        return null;
+    }
+
+    fn putHeldEvent(self: *Tracker, vk: u8, event: Event) void {
+        for (self.held_events[0..self.held_len]) |*entry| {
+            if (entry.vk == vk) {
+                entry.event = event;
+                return;
+            }
+        }
+        if (self.held_len < max_pending_events) {
+            self.held_events[self.held_len] = .{ .vk = vk, .event = event };
+            self.held_len += 1;
+        }
     }
 
     pub fn key(self: *Tracker, vk: u8, released: bool, modifiers: u8, window: usize, browser: bool, stoppable: bool) Decision {
-        const held = &self.held[vk];
+        const matched: ?Action = if (released) null else for (self.bindings, 0..) |binding, i| {
+            if (binding) |chord| if (matches(chord, vk, modifiers)) break @enumFromInt(i);
+        } else null;
+        return self.keyMatched(vk, released, matched, window, browser, stoppable);
+    }
+
+    pub fn keyMatched(self: *Tracker, vk: u8, released: bool, matched_action: ?Action, window: usize, browser: bool, stoppable: bool) Decision {
         if (released) {
-            const result = Decision{ .consume = held.captured, .event = held.event };
-            held.* = .{};
-            return result;
+            const was_captured = self.captured_vks.isSet(vk);
+            if (!was_captured) return .{};
+            self.captured_vks.unset(vk);
+            return .{ .consume = true, .event = self.takeHeldEvent(vk) };
         }
-        if (held.captured) return .{ .consume = true };
-        for (self.bindings, 0..) |binding, i| {
-            const chord = binding orelse continue;
-            if (!matches(chord, vk, modifiers)) continue;
-            const action: Action = @enumFromInt(i);
-            if (action == .stop) {
-                if (!stoppable) return .{};
-                held.captured = true;
-                return .{ .consume = true, .event = .{ .action = action, .window = window } };
-            }
-            if (action != .palette and !browser) return .{};
-            held.* = .{ .captured = true, .event = .{ .action = action, .window = window } };
-            return .{ .consume = true };
+        if (self.captured_vks.isSet(vk)) return .{ .consume = true };
+        const action = matched_action orelse return .{};
+        if (action == .stop) {
+            if (!stoppable) return .{};
+            self.captured_vks.set(vk);
+            return .{ .consume = true, .event = .{ .action = action, .window = window } };
         }
-        return .{};
+        if (action != .palette and !browser) return .{};
+        self.captured_vks.set(vk);
+        self.putHeldEvent(vk, .{ .action = action, .window = window });
+        return .{ .consume = true };
     }
 };
 
 test "keys run in release order, repeats are swallowed, and stop fires on press" {
-    var tracker = Tracker{ .bindings = try validate(default_keys) };
+    try @import("test_mode.zig").requireHeadless();
+    var tracker = Tracker.init(try validate(default_keys));
     const mods = ctrl | alt;
     try std.testing.expect(!tracker.key('F', false, mods, 10, false, false).consume);
     try std.testing.expect(tracker.key('F', false, mods, 20, true, false).consume);
@@ -104,9 +174,24 @@ test "keys run in release order, repeats are swallowed, and stop fires on press"
 }
 
 test "remapping does not leak the release of a swallowed key" {
-    var tracker = Tracker{ .bindings = try validate(default_keys) };
+    try @import("test_mode.zig").requireHeadless();
+    var tracker = Tracker.init(try validate(default_keys));
     _ = tracker.key('F', false, ctrl | alt, 20, true, false);
     tracker.replace(try validate(default_keys));
     const release = tracker.key('F', true, ctrl | alt, 20, true, false);
     try std.testing.expect(release.consume and release.event == null);
+}
+
+test "bound_vks tracks active bindings across init and replace" {
+    try @import("test_mode.zig").requireHeadless();
+    var tracker = Tracker.init(try validate(default_keys));
+    try std.testing.expect(tracker.isBoundVk('F'));
+    try std.testing.expect(tracker.isBoundVk(win.VK_ESCAPE));
+    try std.testing.expect(!tracker.isBoundVk('Z'));
+    var updated = default_keys;
+    updated[@intFromEnum(Action.chat_focus)] = "^!z";
+    tracker.replace(try validate(updated));
+    try std.testing.expect(!tracker.isBoundVk('F'));
+    try std.testing.expect(tracker.isBoundVk('Z'));
+    try std.testing.expect(@sizeOf(Tracker) < 1024);
 }

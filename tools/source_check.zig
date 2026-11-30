@@ -1,229 +1,129 @@
+//! Repository static source gate orchestrator delegating to modular `tools/source_check/*.zig` checks (v13).
 const std = @import("std");
-const release = @import("release.zig");
+const manifest = @import("manifest.zig");
+const common = @import("source_check/common.zig");
+const ast_analysis = @import("source_check/ast_analysis.zig");
+pub const doc_check = @import("source_check/doc_check.zig");
+pub const layer_check = @import("source_check/layer_check.zig");
+pub const ui_check = @import("source_check/ui_check.zig");
+pub const legacy_check = @import("source_check/legacy_check.zig");
 
-fn utf8(bytes: []const u8) !void {
-    if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.startsWith(u8, bytes, "\xef\xbb\xbf") or
-        std.mem.indexOfScalar(u8, bytes, '\r') != null) return error.ExpectedUtf8LfWithoutBom;
-}
+const Ast = common.Ast;
+const Diag = common.Diag;
+const TokenSpan = common.TokenSpan;
+const ModuleKind = layer_check.ModuleKind;
+pub const DesktopImportGraph = layer_check.DesktopImportGraph;
+pub const WorkerImportGraph = layer_check.WorkerImportGraph;
+pub const StorageImportGraph = layer_check.StorageImportGraph;
+pub const TestReachabilityGraph = legacy_check.TestReachabilityGraph;
+const UiScreenFlags = ui_check.UiScreenFlags;
 
-fn knownLink(path: []const u8) bool {
-    if (std.mem.eql(u8, path, "ChatPalette.exe")) return true;
-    for (release.packaged_files) |item| {
-        if (std.mem.eql(u8, path, item)) return true;
-    }
-    return false;
-}
-
-fn scheme(target: []const u8) bool {
-    return std.mem.startsWith(u8, target, "https://") or std.mem.startsWith(u8, target, "http://");
-}
-
-fn nextProseLine(lines: *std.mem.SplitIterator(u8, .scalar), fenced: *bool) ?[]const u8 {
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "\x60\x60\x60")) {
-            fenced.* = !fenced.*;
-        } else if (!fenced.*) return line;
-    }
-    return null;
-}
-
-fn hasHeading(markdown: []const u8, fragment: []const u8) bool {
-    var lines = std.mem.splitScalar(u8, markdown, '\n');
-    var fenced = false;
-    while (nextProseLine(&lines, &fenced)) |line| {
-        const text = std.mem.trimStart(u8, line, "#");
-        const markers = line.len - text.len;
-        if (markers == 0 or markers > 6 or text.len == 0 or !std.ascii.isWhitespace(text[0])) continue;
-        var index: usize = 0;
-        for (std.mem.trim(u8, text, " \t")) |byte| {
-            const slug = if (std.ascii.isWhitespace(byte)) '-' else std.ascii.toLower(byte);
-            if (!std.ascii.isAlphanumeric(slug) and std.ascii.isAscii(slug) and slug != '-' and slug != '_') continue;
-            if (index == fragment.len or slug != fragment[index]) break;
-            index += 1;
-        } else if (index == fragment.len) return true;
-    }
-    return false;
-}
-
-fn links(alloc: std.mem.Allocator, project: std.fs.Dir, path: []const u8, markdown: []const u8) !void {
-    const directory = std.fs.path.dirname(path) orelse ".";
-    var lines = std.mem.splitScalar(u8, markdown, '\n');
-    var fenced = false;
-    while (nextProseLine(&lines, &fenced)) |line| {
-        var rest = line;
-        while (std.mem.indexOf(u8, rest, "](")) |start| {
-            const target_and_tail = rest[start + 2 ..];
-            const end = std.mem.indexOfScalar(u8, target_and_tail, ')') orelse break;
-            const target = std.mem.trim(u8, target_and_tail[0..end], "<>");
-            rest = target_and_tail[end + 1 ..];
-            if (target.len == 0 or scheme(target)) continue;
-            var parts = std.mem.splitScalar(u8, target, '#');
-            const relative = try alloc.dupe(u8, parts.first());
-            defer alloc.free(relative);
-            const normalized = if (relative.len == 0)
-                try alloc.dupe(u8, path)
-            else
-                try std.fs.path.resolve(alloc, &.{ directory, std.Uri.percentDecodeInPlace(relative) });
-            defer alloc.free(normalized);
-            std.mem.replaceScalar(u8, normalized, '\\', '/');
-            if (!knownLink(normalized)) {
-                std.debug.print("{s} は同梱されない文書を参照しています {s}\n", .{ path, target });
-                return error.DocumentLinkOutsideCandidate;
-            }
-            const anchor = parts.rest();
-            if (anchor.len == 0 or !std.mem.endsWith(u8, normalized, ".md")) continue;
-            const fragment = try alloc.dupe(u8, anchor);
-            defer alloc.free(fragment);
-            const same_document = std.mem.eql(u8, path, normalized);
-            const headings = if (same_document) markdown else try project.readFileAlloc(alloc, normalized, 4 * 1024 * 1024);
-            defer if (!same_document) alloc.free(headings);
-            if (!hasHeading(headings, std.Uri.percentDecodeInPlace(fragment))) {
-                std.debug.print("{s} の参照先に見出しがありません {s}\n", .{ path, target });
-                return error.DocumentHeadingMissing;
-            }
-        }
-    }
-}
-
-fn legacyExtension(extension: []const u8) bool {
-    for ([_][]const u8{ ".ahk", ".ps1", ".psm1", ".cmd", ".bat", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp" }) |legacy| {
-        if (std.ascii.eqlIgnoreCase(extension, legacy)) return true;
-    }
-    return false;
-}
-
-fn legacyInterpreter(path: []const u8) bool {
-    const name = std.fs.path.basename(path);
-    const extension = std.fs.path.extension(name);
-    if (extension.len != 0 and !std.ascii.eqlIgnoreCase(extension, ".exe")) return false;
-    for ([_][]const u8{ "powershell", "pwsh", "autohotkey", "autohotkey32", "autohotkey64", "autohotkeyux" }) |command| {
-        if (std.ascii.eqlIgnoreCase(std.fs.path.stem(name), command)) return true;
-    }
-    return false;
-}
-
-fn legacyBuildInput(path: []const u8) bool {
-    if (legacyExtension(std.fs.path.extension(path)) or legacyInterpreter(path)) return true;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    const top = parts.first();
-    if (std.ascii.eqlIgnoreCase(top, "tests")) {
-        return !std.ascii.eqlIgnoreCase(parts.next() orelse "", "integration");
-    }
-    for ([_][]const u8{ "legacy", "native", "scripts", "prototype" }) |directory| {
-        if (std.ascii.eqlIgnoreCase(top, directory)) return true;
-    }
-    return false;
-}
-
-fn snapshottedInput(path: []const u8) bool {
-    if (std.mem.eql(u8, path, "build.zig") or std.mem.eql(u8, path, "build.zig.zon")) return true;
-    inline for (release.source_roots) |root| {
-        if (std.mem.startsWith(u8, path, root ++ "/") and release.isSourceFile(root, std.fs.path.basename(path))) return true;
-    }
-    for (release.packaged_files) |name| if (std.mem.eql(u8, path, name)) return true;
-    return false;
-}
-
-fn checkInput(alloc: std.mem.Allocator, directory: []const u8, input: []const u8, build_graph: bool, comptime kind: enum { import, embed, graph }) !void {
-    const path = try std.fs.path.resolve(alloc, &.{ directory, input });
-    defer alloc.free(path);
-    std.mem.replaceScalar(u8, path, '\\', '/');
-    if (build_graph and legacyBuildInput(path)) return error.LegacyBuildDependency;
-    switch (kind) {
-        .graph => {
-            const ext = std.fs.path.extension(path);
-            if (!std.ascii.eqlIgnoreCase(ext, ".zig") and !std.ascii.eqlIgnoreCase(ext, ".rc") and !std.ascii.eqlIgnoreCase(ext, ".manifest")) return;
-        },
-        .import => if (std.mem.indexOfAny(u8, input, "/\\") == null and std.fs.path.extension(input).len == 0) return,
-        .embed => {},
-    }
-    if (!snapshottedInput(path)) return error.SourceInputOutsideSnapshot;
-}
-
-fn reportAt(tree: std.zig.Ast, path: []const u8, token: std.zig.Ast.TokenIndex, message: []const u8) void {
-    const location = tree.tokenLocation(0, token);
-    std.debug.print("{s}:{d}:{d} {s} {s}\n", .{ path, location.line + 1, location.column + 1, message, tree.tokenSlice(token) });
-}
-
-const Ast = std.zig.Ast;
-
-fn isLiteralString(tree: Ast, node: Ast.Node.Index) bool {
-    return switch (tree.nodeTag(node)) {
-        .string_literal => true,
-        .grouped_expression => isLiteralString(tree, tree.nodeData(node).node_and_token[0]),
-        .array_cat => both: {
-            const operands = tree.nodeData(node).node_and_node;
-            break :both isLiteralString(tree, operands[0]) and isLiteralString(tree, operands[1]);
-        },
-        else => false,
+fn testDeclName(alloc: std.mem.Allocator, tree: Ast, node: Ast.Node.Index) !?[]u8 {
+    const name_token = tree.nodeData(node).opt_token_and_node[0].unwrap() orelse return null;
+    if (tree.tokenTag(name_token) != .string_literal) return null;
+    return std.zig.string_literal.parseAlloc(alloc, tree.tokenSlice(name_token)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidZigSource,
     };
 }
 
-fn literalString(alloc: std.mem.Allocator, tree: Ast, node: Ast.Node.Index) !?[]u8 {
-    return switch (tree.nodeTag(node)) {
-        .string_literal => try std.zig.string_literal.parseAlloc(alloc, tree.tokenSlice(tree.nodeMainToken(node))),
-        .grouped_expression => literalString(alloc, tree, tree.nodeData(node).node_and_token[0]),
-        .array_cat => combined: {
-            const operands = tree.nodeData(node).node_and_node;
-            const left = (try literalString(alloc, tree, operands[0])) orelse break :combined null;
-            defer alloc.free(left);
-            const right = (try literalString(alloc, tree, operands[1])) orelse break :combined null;
-            defer alloc.free(right);
-            break :combined try std.mem.concat(alloc, u8, &.{ left, right });
-        },
-        else => null,
-    };
+pub fn checkZig(alloc: std.mem.Allocator, path: []const u8, content: [:0]const u8, mode: Ast.Mode) !void {
+    return checkZigDiag(alloc, path, content, mode, .{}, null, null, null, null, null);
 }
 
-fn firstArgument(tree: Ast, initial: Ast.Node.Index) ?Ast.Node.Index {
-    const argv = if (tree.nodeTag(initial) == .address_of) tree.nodeData(initial).node else initial;
-    var buffer: [2]Ast.Node.Index = undefined;
-    const list = tree.fullArrayInit(&buffer, argv) orelse return null;
-    return if (list.ast.elements.len != 0) list.ast.elements[0] else null;
-}
-
-// Detect a PATH lookup when a standard child launch has a literal argument list.
-// Ordinary string values such as the clean-install module audit remain allowed.
-fn literalChildImage(tree: Ast, node: Ast.Node.Index) ?Ast.Node.Index {
-    var call_buffer: [1]Ast.Node.Index = undefined;
-    const call = tree.fullCall(&call_buffer, node) orelse return null;
-    if (call.ast.params.len == 0 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
-    const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-    const child = switch (tree.nodeTag(method[0])) {
-        .identifier => tree.nodeMainToken(method[0]),
-        .field_access => tree.nodeData(method[0]).node_and_token[1],
-        else => return null,
-    };
-    if (!std.mem.eql(u8, tree.tokenSlice(child), "Child")) return null;
-    const operation = tree.tokenSlice(method[1]);
-    if (std.mem.eql(u8, operation, "init")) return firstArgument(tree, call.ast.params[0]);
-    if (!std.mem.eql(u8, operation, "run")) return null;
-    var field_buffer: [2]Ast.Node.Index = undefined;
-    const options = tree.fullStructInit(&field_buffer, call.ast.params[0]) orelse return null;
-    for (options.ast.fields) |field| {
-        const value = tree.firstToken(field);
-        if (tree.tokenTag(value - 1) == .equal and std.mem.eql(u8, tree.tokenSlice(value - 2), "argv"))
-            return firstArgument(tree, field);
-    }
-    return null;
-}
-
-fn checkZig(alloc: std.mem.Allocator, path: []const u8, content: [:0]const u8, mode: std.zig.Ast.Mode) !void {
-    try utf8(content);
-    var tree = try std.zig.Ast.parse(alloc, content, mode);
+pub fn checkZigDiag(
+    alloc: std.mem.Allocator,
+    path: []const u8,
+    content: [:0]const u8,
+    mode: Ast.Mode,
+    diag: Diag,
+    desktop_graph: ?*DesktopImportGraph,
+    worker_graph: ?*WorkerImportGraph,
+    storage_graph: ?*StorageImportGraph,
+    reachability: ?*TestReachabilityGraph,
+    graph_alloc: ?std.mem.Allocator,
+) !void {
+    try common.checkUtf8(diag, path, content);
+    var tree = try Ast.parse(alloc, content, mode);
     defer tree.deinit(alloc);
     if (tree.errors.len != 0) {
         var message = std.Io.Writer.Allocating.init(alloc);
         defer message.deinit();
         try tree.renderError(tree.errors[0], &message.writer);
-        reportAt(tree, path, tree.errors[0].token, message.written());
+        common.reportAt(diag, tree, path, tree.errors[0].token, message.written());
         return error.InvalidZigSource;
     }
+    return checkZigTree(alloc, path, tree, mode, diag, desktop_graph, worker_graph, storage_graph, reachability, graph_alloc);
+}
+
+fn checkZigTree(
+    alloc: std.mem.Allocator,
+    path: []const u8,
+    tree: Ast,
+    mode: Ast.Mode,
+    diag: Diag,
+    desktop_graph: ?*DesktopImportGraph,
+    worker_graph: ?*WorkerImportGraph,
+    storage_graph: ?*StorageImportGraph,
+    reachability: ?*TestReachabilityGraph,
+    graph_alloc: ?std.mem.Allocator,
+) !void {
     const directory = std.fs.path.dirname(path) orelse ".";
-    const build_graph = std.fs.path.dirname(path) == null;
+    const kind = ModuleKind.fromPath(path, mode);
+    const check_child_siblings = kind.desktop and !std.mem.eql(u8, path, "src/desktop/win_abi.zig");
+    var ui_flags: UiScreenFlags = .{};
+    var file_has_cimport = false;
+    var ast_index = try ast_analysis.AstIndex.init(alloc, tree);
+    defer ast_index.deinit(alloc);
+    const check_pure = kind.domain or kind.root_pure;
+    const pure_err: anyerror = if (kind.domain) error.DomainLayerViolation else error.LayerBoundaryViolation;
+    var pure_std_aliases = if (check_pure) try layer_check.collectStdAliases(alloc, tree, &ast_index) else layer_check.PureStdAliases{};
+    defer pure_std_aliases.deinit(alloc);
+    if (check_pure) {
+        try layer_check.checkPureStdEscapes(alloc, tree, &ast_index, path, &pure_std_aliases, pure_err, diag);
+        try layer_check.checkResolveDeadlineWinAbiCore(alloc, tree, &ast_index, path, diag);
+    }
+    var worker_win_aliases = if (kind.worker) try layer_check.collectModuleAliases(alloc, tree, &ast_index, "src/worker/windows.zig", directory, null) else std.StringHashMapUnmanaged(void).empty;
+    defer layer_check.deinitOwnedSet(alloc, &worker_win_aliases);
+    var process_aliases = if (kind.tools or kind.integration)
+        try layer_check.collectModuleAliases(alloc, tree, &ast_index, "tools/process.zig", directory, "process")
+    else
+        std.StringHashMapUnmanaged(void).empty;
+    defer layer_check.deinitOwnedSet(alloc, &process_aliases);
+    var test_spans: std.ArrayList(TokenSpan) = .empty;
+    defer test_spans.deinit(alloc);
+    var desktop_guard = if (kind.check_desktop_test_guard)
+        try ui_check.DesktopGuardContext.init(alloc, tree, &ast_index)
+    else
+        ui_check.DesktopGuardContext{};
+    defer if (kind.check_desktop_test_guard) desktop_guard.deinit(alloc);
+    const has_any_test = ast_index.test_decls.len != 0;
+    if (kind.track_tests or kind.check_desktop_test_guard) {
+        for (ast_index.test_decls) |node| {
+            try test_spans.append(alloc, .{ .first = tree.firstToken(node), .last = tree.lastToken(node) });
+        }
+        common.normalizeTokenSpans(&test_spans);
+    }
+    if (kind.check_desktop_test_guard) {
+        try ui_check.checkTestModeEscapes(alloc, tree, &ast_index, path, directory, test_spans.items, diag);
+        for (ast_index.test_decls) |node| {
+            const test_name = try testDeclName(alloc, tree, node);
+            defer if (test_name) |n| alloc.free(n);
+            const has_prefix = if (test_name) |n| std.mem.startsWith(u8, n, "desktop: ") else false;
+            if (!try desktop_guard.checkTestDecl(alloc, tree, node, has_prefix)) {
+                common.reportAt(diag, tree, path, tree.nodeMainToken(node), @errorName(error.DesktopTestGuardMismatch));
+                return error.DesktopTestGuardMismatch;
+            }
+        }
+    }
+    if (kind.worker) {
+        try layer_check.checkWorkerWinEscapes(alloc, tree, &ast_index, path, directory, &worker_win_aliases, test_spans.items, diag);
+    }
+    if (has_any_test) {
+        if (reachability) |graph| try graph.noteTestFile(graph_alloc.?, path);
+    }
     const explicit_legacy_test = std.mem.eql(u8, path, "tools/compare.zig") or
         std.mem.eql(u8, path, "tests/integration/rollback_test.zig");
-    // Check a complete static path once. A path fragment need not be a valid path.
     var fragments = try std.DynamicBitSetUnmanaged.initEmpty(alloc, tree.nodes.len);
     defer fragments.deinit(alloc);
     for (0..tree.nodes.len) |index| {
@@ -231,47 +131,75 @@ fn checkZig(alloc: std.mem.Allocator, path: []const u8, content: [:0]const u8, m
         switch (tree.nodeTag(node)) {
             .array_cat => {
                 const pair = tree.nodeData(node).node_and_node;
-                if (isLiteralString(tree, pair[0]) and isLiteralString(tree, pair[1])) {
+                if (common.isLiteralString(tree, pair[0]) and common.isLiteralString(tree, pair[1])) {
                     fragments.set(@intFromEnum(pair[0]));
                     fragments.set(@intFromEnum(pair[1]));
                 }
             },
-            .grouped_expression => if (isLiteralString(tree, node)) {
+            .grouped_expression => if (common.isLiteralString(tree, node)) {
                 fragments.set(@intFromEnum(tree.nodeData(node).node_and_token[0]));
             },
             else => {},
         }
     }
+    if (check_child_siblings) {
+        try ui_check.checkChildClipSiblings(alloc, tree, &ast_index, path, test_spans.items, diag);
+    }
     for (0..tree.nodes.len) |index| {
-        const node: std.zig.Ast.Node.Index = @enumFromInt(index);
+        const node: Ast.Node.Index = @enumFromInt(index);
         const token = tree.nodeMainToken(node);
-        if (build_graph and tree.nodeTag(node) == .field_access) {
-            const method = tree.nodeData(node).node_and_token[1];
-            const name = tree.tokenSlice(method);
-            if (std.mem.eql(u8, name, "addCSourceFile") or std.mem.eql(u8, name, "addCSourceFiles")) {
-                reportAt(tree, path, method, @errorName(error.LegacyBuildDependency));
-                return error.LegacyBuildDependency;
+        const in_test = kind.track_tests and common.inTokenSpans(test_spans.items, token);
+        const tag = tree.nodeTag(node);
+        if (check_pure and tree.tokenTag(token) == .keyword_asm) {
+            common.reportAt(diag, tree, path, token, @errorName(pure_err));
+            return pure_err;
+        }
+        if (kind.desktop) try ui_check.checkDesktopForbiddenApi(alloc, tree, path, node, tag, token, in_test, diag);
+        if (!in_test and kind.check_ui_screen) {
+            if (tag == .identifier) {
+                ui_flags.recordIdentifier(tree.tokenSlice(token), true);
+            } else if (tag == .call or tag == .call_one or tag == .call_comma or tag == .call_one_comma) {
+                ui_flags.recordCall(tree, node, true);
+            } else if (tag == .fn_proto or tag == .fn_proto_simple or tag == .fn_proto_one or tag == .fn_proto_multi) {
+                ui_flags.recordFnDecl(tree, node, true);
             }
         }
+        if (tag == .field_access) {
+            const pair = tree.nodeData(node).node_and_token;
+            const method = pair[1];
+            const name = tree.tokenSlice(method);
+            if (kind.build_graph and (std.mem.eql(u8, name, "addCSourceFile") or std.mem.eql(u8, name, "addCSourceFiles"))) {
+                common.reportAt(diag, tree, path, method, @errorName(error.LegacyBuildDependency));
+                return error.LegacyBuildDependency;
+            }
+            if (check_pure) try layer_check.checkPureStdAccess(alloc, tree, path, node, &pure_std_aliases, in_test, pure_err, diag);
+            if (kind.worker) try layer_check.checkWorkerRawRelease(alloc, tree, path, directory, node, &worker_win_aliases, in_test, diag);
+            if (!in_test) ui_flags.recordField(name, kind.check_ui_screen);
+        }
         if (!explicit_legacy_test) {
-            if (!fragments.isSet(index)) if (try literalString(alloc, tree, node)) |input| {
+            const raw_tok = if (tag == .string_literal) tree.tokenSlice(token) else "";
+            const check_literal = !fragments.isSet(index) and (kind.build_graph or kind.desktop or tag != .string_literal or
+                std.ascii.indexOfIgnoreCase(raw_tok, ".exe") != null or std.mem.indexOfScalar(u8, raw_tok, '\\') != null);
+            if (check_literal) if (try common.literalString(alloc, tree, node)) |input| {
                 defer alloc.free(input);
-                if (build_graph) {
-                    checkInput(alloc, directory, input, true, .graph) catch |err| {
-                        reportAt(tree, path, token, @errorName(err));
+                if (kind.desktop) try ui_check.checkDesktopWindowClassLiteral(tree, path, token, input, in_test, diag);
+                if (kind.build_graph) {
+                    legacy_check.checkInput(alloc, directory, input, true, .graph) catch |err| {
+                        common.reportAt(diag, tree, path, token, @errorName(err));
                         return err;
                     };
-                } else if (std.ascii.eqlIgnoreCase(std.fs.path.extension(input), ".exe") and legacyInterpreter(input)) {
-                    reportAt(tree, path, token, @errorName(error.LegacyRuntimeDependency));
+                } else if (std.ascii.eqlIgnoreCase(std.fs.path.extension(input), ".exe") and legacy_check.legacyInterpreter(input)) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.LegacyRuntimeDependency));
                     return error.LegacyRuntimeDependency;
                 }
             };
-            if (!build_graph) {
-                if (literalChildImage(tree, node)) |image| {
-                    const input = (try literalString(alloc, tree, image)) orelse continue;
+            if (!kind.build_graph) {
+                const alias_ptr: ?*const std.StringHashMapUnmanaged(void) = if (kind.tools or kind.integration) &process_aliases else null;
+                if (legacy_check.literalChildImageWithAliases(tree, node, alias_ptr)) |image| {
+                    const input = (try common.literalString(alloc, tree, image)) orelse continue;
                     defer alloc.free(input);
-                    if (legacyInterpreter(input)) {
-                        reportAt(tree, path, tree.firstToken(image), @errorName(error.LegacyRuntimeDependency));
+                    if (legacy_check.legacyInterpreter(input)) {
+                        common.reportAt(diag, tree, path, tree.firstToken(image), @errorName(error.LegacyRuntimeDependency));
                         return error.LegacyRuntimeDependency;
                     }
                 }
@@ -279,190 +207,242 @@ fn checkZig(alloc: std.mem.Allocator, path: []const u8, content: [:0]const u8, m
         }
         if (tree.tokenTag(token) == .builtin) {
             const builtin = tree.tokenSlice(token);
+            if (check_pure and (std.mem.eql(u8, builtin, "@extern") or std.mem.eql(u8, builtin, "@field"))) {
+                common.reportAt(diag, tree, path, token, @errorName(pure_err));
+                return pure_err;
+            }
+            // v11: Confine `@extern(...)` across ALL `src/` files strictly to the 3 ABI files,
+            // matching `.keyword_extern` confinement (desktop non-test calls outside win_only are
+            // already caught above with the more specific `DirectModalApiOutsideWin`).
+            if (kind.src_module and !layer_check.isAllowedSrcExternFile(path) and std.mem.eql(u8, builtin, "@extern")) {
+                common.reportAt(diag, tree, path, token, @errorName(error.LayerBoundaryViolation));
+                return error.LayerBoundaryViolation;
+            }
+            if (kind.check_ui_screen and !in_test and std.mem.eql(u8, builtin, "@field")) {
+                var fbuf: [2]Ast.Node.Index = undefined;
+                if (tree.builtinCallParams(&fbuf, node)) |fargs| {
+                    if (fargs.len == 2) {
+                        if (try common.literalString(alloc, tree, fargs[1])) |fname| {
+                            defer alloc.free(fname);
+                            ui_flags.recordField(fname, true);
+                        }
+                    }
+                }
+            }
+            if (kind.worker and std.mem.eql(u8, builtin, "@field")) {
+                try layer_check.checkWorkerFieldRelease(alloc, tree, path, node, token, in_test, diag);
+            }
+            if (std.mem.eql(u8, builtin, "@cImport")) {
+                if (kind.domain) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.DomainLayerViolation));
+                    return error.DomainLayerViolation;
+                }
+                if (kind.desktop) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.DesktopCImportForbidden));
+                    return error.DesktopCImportForbidden;
+                }
+                if (kind.worker) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.WorkerCImportForbidden));
+                    return error.WorkerCImportForbidden;
+                }
+                if (kind.storage) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.StorageCImportForbidden));
+                    return error.StorageCImportForbidden;
+                }
+                if (kind.src_module) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.LayerBoundaryViolation));
+                    return error.LayerBoundaryViolation;
+                }
+                if (kind.tools) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.ToolsCImportForbidden));
+                    return error.ToolsCImportForbidden;
+                }
+                if (kind.integration and !layer_check.isAllowedIntegrationCImport(path)) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.IntegrationCImportForbidden));
+                    return error.IntegrationCImportForbidden;
+                }
+                try layer_check.checkCImportHygiene(alloc, tree, path, node, token, kind, diag);
+                if (file_has_cimport) {
+                    common.reportAt(diag, tree, path, token, @errorName(error.MultipleCImportsInLayer));
+                    return error.MultipleCImportsInLayer;
+                }
+                file_has_cimport = true;
+                continue;
+            }
             const embeds = std.mem.eql(u8, builtin, "@embedFile");
             if (!embeds and !std.mem.eql(u8, builtin, "@import")) continue;
-            var buffer: [2]std.zig.Ast.Node.Index = undefined;
+            var buffer: [2]Ast.Node.Index = undefined;
             const args = tree.builtinCallParams(&buffer, node) orelse continue;
             if (args.len != 1) continue;
             const input_token = tree.firstToken(args[0]);
-            const input = (try literalString(alloc, tree, args[0])) orelse continue;
+            const input = (try common.literalString(alloc, tree, args[0])) orelse {
+                common.reportAt(diag, tree, path, input_token, @errorName(error.DynamicSourceInputForbidden));
+                return error.DynamicSourceInputForbidden;
+            };
             defer alloc.free(input);
+            if (!embeds) {
+                if (reachability) |graph| try graph.addImportEdge(graph_alloc.?, path, directory, input);
+                try layer_check.checkImportBoundaries(alloc, tree, path, directory, input, input_token, kind, in_test, diag, desktop_graph, worker_graph, storage_graph, graph_alloc);
+            }
+            if (kind.check_ui_screen and !in_test and !embeds) {
+                const resolved_ui = try std.fs.path.resolve(alloc, &.{ directory, input });
+                defer alloc.free(resolved_ui);
+                std.mem.replaceScalar(u8, resolved_ui, '\\', '/');
+                if (std.mem.eql(u8, resolved_ui, "src/desktop/layout.zig")) ui_flags.has_layout_import = true;
+                if (std.mem.eql(u8, resolved_ui, "src/desktop/window_shell.zig")) ui_flags.has_window_shell_import = true;
+            }
             const checked = if (embeds)
-                checkInput(alloc, directory, input, build_graph, .embed)
+                legacy_check.checkInput(alloc, directory, input, kind.build_graph, .embed)
             else
-                checkInput(alloc, directory, input, build_graph, .import);
+                legacy_check.checkInput(alloc, directory, input, kind.build_graph, .import);
             checked catch |err| {
-                reportAt(tree, path, input_token, @errorName(err));
+                common.reportAt(diag, tree, path, input_token, @errorName(err));
                 return err;
             };
         }
     }
-}
-
-fn checkZigFile(alloc: std.mem.Allocator, dir: std.fs.Dir, name: []const u8, path: []const u8, mode: std.zig.Ast.Mode) !void {
-    const content = try dir.readFileAllocOptions(alloc, name, 16 * 1024 * 1024, null, .of(u8), 0);
-    defer alloc.free(content);
-    try checkZig(alloc, path, content, mode);
-}
-
-pub fn run(alloc: std.mem.Allocator, root: []const u8) !void {
-    var project = try std.fs.cwd().openDir(root, .{});
-    defer project.close();
-    try checkPackagedDocuments(alloc, project);
-    try checkBuildGraph(alloc, project);
-    for (release.source_roots) |source_root| try checkSourceTree(alloc, project, source_root);
-}
-
-fn checkPackagedDocuments(alloc: std.mem.Allocator, project: std.fs.Dir) !void {
-    const version = try project.readFileAlloc(alloc, "VERSION", 1024);
-    defer alloc.free(version);
-    try utf8(version);
-    if (!release.validVersion(std.mem.trim(u8, version, " \t\n"))) return error.InvalidReleaseVersion;
-
-    for (release.packaged_files) |path| {
-        const bytes = try project.readFileAlloc(alloc, path, 4 * 1024 * 1024);
-        defer alloc.free(bytes);
-        try utf8(bytes);
-        if (std.mem.endsWith(u8, path, ".md")) try links(alloc, project, path, bytes);
-    }
-}
-
-fn checkBuildGraph(alloc: std.mem.Allocator, project: std.fs.Dir) !void {
-    try checkZigFile(alloc, project, "build.zig", "build.zig", .zig);
-    checkZigFile(alloc, project, "build.zig.zon", "build.zig.zon", .zon) catch |err| {
-        if (err != error.FileNotFound) return err;
-    };
-}
-
-fn checkSourceTree(alloc: std.mem.Allocator, project: std.fs.Dir, source_root: []const u8) !void {
-    var dir = try project.openDir(source_root, .{ .iterate = true, .no_follow = true });
-    defer dir.close();
-    var walk = try dir.walk(alloc);
-    defer walk.deinit();
-    while (try walk.next()) |entry| {
-        if (entry.kind == .directory) continue;
-        if (entry.kind != .file) return error.UnexpectedNativeSource;
-        const extension = std.fs.path.extension(entry.basename);
-        if (std.mem.eql(u8, extension, ".zig")) {
-            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ source_root, entry.path });
-            defer alloc.free(path);
-            std.mem.replaceScalar(u8, path, '\\', '/');
-            try checkZigFile(alloc, entry.dir, entry.basename, path, .zig);
-        } else if (release.isSourceFile(source_root, entry.basename)) {
-            const bytes = try entry.dir.readFileAlloc(alloc, entry.basename, 1024 * 1024);
-            defer alloc.free(bytes);
-            try utf8(bytes);
-        } else if (legacyExtension(extension)) {
-            std.debug.print("{s}/{s}\n", .{ source_root, entry.path });
-            return error.LegacyExecutableSource;
+    try ui_flags.validate(path, kind.check_ui_screen, diag);
+    // v10: Confine ALL `extern` keywords across `src/` strictly to the 3 ABI files
+    // (`src/win32/core.zig`, `src/desktop/win_abi.zig`, `src/worker/win_abi.zig`).
+    // Placed after desktop/UI-specific checks so `DirectMoveWindowOutsideViewport` and
+    // `UiArchitectureRuleViolation` retain their more specific diagnostics.
+    if (kind.src_module and !layer_check.isAllowedSrcExternFile(path)) {
+        const extern_err: anyerror = if (check_pure) pure_err else error.LayerBoundaryViolation;
+        for (0..tree.tokens.len) |tok_idx| {
+            const tok: Ast.TokenIndex = @intCast(tok_idx);
+            if (tree.tokenTag(tok) == .keyword_extern) {
+                common.reportAt(diag, tree, path, tok, @errorName(extern_err));
+                return extern_err;
+            }
         }
     }
 }
 
-test "active Zig imports and embedded files stay inside the source snapshot" {
-    const alloc = std.testing.allocator;
-    try checkZig(alloc, "tools/smoke.zig",
-        \\const std = @import("std");
-        \\const worker = @import("worker");
-        \\const storage = @import("../src/storage/store.zig");
-        \\const data = @embedFile("../VERSION");
-        \\const version = @cImport(@cInclude("windows.h"));
-        \\const legacy_evidence = "tests/test-sandbox.ps1";
-    , .zig);
-    try std.testing.expectError(error.SourceInputOutsideSnapshot, checkZig(alloc, "tools/smoke.zig",
-        \\const old = @import("../prototype/zig-worker/main.zig");
-    , .zig));
-    try std.testing.expectError(error.SourceInputOutsideSnapshot, checkZig(alloc, "src/smoke.zig",
-        \\const script = @embedFile("../src/browser/browser_worker.ps1");
-    , .zig));
-    try std.testing.expectError(error.SourceInputOutsideSnapshot, checkZig(alloc, "src/smoke.zig",
-        \\const asset = @embedFile("fixture.html");
-    , .zig));
-    try std.testing.expectError(error.SourceInputOutsideSnapshot, checkZig(alloc, "tests/integration/probe.zig",
-        \\const stale = @import("../.tmp/main.zig");
-    , .zig));
-    try std.testing.expectError(error.LegacyRuntimeDependency, checkZig(alloc, "tools/future.zig",
-        \\const argv = .{"C:\\Windows\\System32\\powershell.exe", "-File"};
-    , .zig));
-    try checkZig(alloc, "tools/compare.zig",
-        \\const interpreter = "powershell.exe";
-    , .zig);
-    try checkZig(alloc, "tests/integration/rollback_test.zig",
-        \\const interpreter = "AutoHotkey64.exe";
-    , .zig);
+fn checkZigFile(
+    alloc: std.mem.Allocator,
+    dir: std.fs.Dir,
+    name: []const u8,
+    path: []const u8,
+    mode: Ast.Mode,
+    diag: Diag,
+    desktop_graph: ?*DesktopImportGraph,
+    worker_graph: ?*WorkerImportGraph,
+    storage_graph: ?*StorageImportGraph,
+    reachability: ?*TestReachabilityGraph,
+    graph_alloc: ?std.mem.Allocator,
+) !void {
+    const content = try dir.readFileAllocOptions(alloc, name, 16 * 1024 * 1024, null, .of(u8), 0);
+    defer alloc.free(content);
+    try checkZigDiag(alloc, path, content, mode, diag, desktop_graph, worker_graph, storage_graph, reachability, graph_alloc);
 }
 
-test "the active build and optional package manifest reject legacy source or command paths" {
-    const alloc = std.testing.allocator;
-    try checkZig(alloc, "build.zig",
-        \\const description = "Build tools";
-        \\const shape = .{ .source = "tests/integration/browser_fixture.zig" };
-        \\const resource = .{ .file = "src/desktop/app.rc" };
-        \\const version = @embedFile("VERSION");
-    , .zig);
-    try std.testing.expectError(error.LegacyBuildDependency, checkZig(alloc, "build.zig",
-        \\const bridge = b.path("prototype\\zig-worker\\uia_bridge.c");
-    , .zig));
-    try std.testing.expectError(error.LegacyBuildDependency, checkZig(alloc, "build.zig",
-        \\const child = b.addSystemCommand(&.{"PowerShell.EXE", "-File"});
-    , .zig));
-    try std.testing.expectError(error.SourceInputOutsideSnapshot, checkZig(alloc, "build.zig",
-        \\const table = .{ .source = "./experimental/main.zig" };
-    , .zig));
-    try std.testing.expectError(error.LegacyBuildDependency, checkZig(alloc, "build.zig.zon",
-        \\.{ .dependencies = .{ .old = .{ .path = "./prototype/zig-worker" } } }
-    , .zon));
-    try std.testing.expectError(error.LegacyBuildDependency, checkZig(alloc, "build.zig",
-        \\const outside = b.path("tests/integration-old/fixture.zig");
-    , .zig));
-    try std.testing.expectError(error.InvalidZigSource, checkZig(alloc, "build.zig", "const value = ;\n", .zig));
+pub fn run(allocator: std.mem.Allocator, root: []const u8) !void {
+    return runWithDiagnostics(allocator, root, null);
 }
 
-test "the source gate rejects constant legacy paths and explicit C registration" {
-    const alloc = std.testing.allocator;
-    try std.testing.expectError(error.LegacyBuildDependency, checkZig(alloc, "build.zig",
-        \\const command = b.addSystemCommand(&.{ ("power" ++ "shell") ++ ".exe", "-NoProfile" });
-    , .zig));
-    try std.testing.expectError(error.LegacyBuildDependency, checkZig(alloc, "build.zig",
-        \\const name = "bridge" ++ ".c";
-    , .zig));
-    try std.testing.expectError(error.LegacyBuildDependency, checkZig(alloc, "build.zig",
-        \\pub fn build(b: *Build) void {
-        \\    b.root_module.addCSourceFiles(.{ .files = source_names });
-        \\}
-    , .zig));
-    try std.testing.expectError(error.SourceInputOutsideSnapshot, checkZig(alloc, "src/main.zig",
-        \\const script = @embedFile(("../scripts/" ++ "probe") ++ ".ps1");
-    , .zig));
-    try checkZig(alloc, "build.zig",
-        \\const source = "src/" ++ "powershell.zig";
-        \\const version = @embedFile("VER" ++ "SION");
-    , .zig);
+pub fn runWithDiagnostics(allocator: std.mem.Allocator, root: []const u8, diag_writer: ?*std.Io.Writer) !void {
+    var doc_arena = std.heap.ArenaAllocator.init(allocator);
+    defer doc_arena.deinit();
+    const doc_alloc = doc_arena.allocator();
+    var file_arena = std.heap.ArenaAllocator.init(allocator);
+    defer file_arena.deinit();
+    const diag: Diag = .{ .writer = diag_writer };
+    var project = try std.fs.cwd().openDir(root, .{});
+    defer project.close();
+    var doc_cache: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try doc_check.checkPackagedDocuments(doc_alloc, project, &doc_cache, diag);
+    try doc_check.checkDeveloperDocuments(doc_alloc, project, &doc_cache, diag);
+    try doc_check.checkDocConstantsSsot(&doc_cache, &doc_check.constant_ssot_rules, diag);
+    try legacy_check.checkDesktopManifest(file_arena.allocator(), project, diag);
+    _ = file_arena.reset(.retain_capacity);
+    var reachability: TestReachabilityGraph = .{};
+    defer reachability.deinit(allocator);
+    try checkBuildGraph(&file_arena, project, diag, &reachability, allocator);
+    var desktop_graph: DesktopImportGraph = .{};
+    defer desktop_graph.deinit(allocator);
+    var worker_graph: WorkerImportGraph = .{};
+    defer worker_graph.deinit(allocator);
+    var storage_graph: StorageImportGraph = .{};
+    defer storage_graph.deinit(allocator);
+    for (manifest.source_roots) |source_root| try checkSourceTree(allocator, &file_arena, project, source_root, diag, &desktop_graph, &worker_graph, &storage_graph, &reachability);
+    try desktop_graph.validate(allocator, diag);
+    try worker_graph.validate(allocator, diag);
+    try storage_graph.validate(allocator, diag);
+    try reachability.validate(allocator, diag);
 }
 
-test "the source gate catches a legacy PATH lookup in a direct child launch" {
-    const alloc = std.testing.allocator;
-    try std.testing.expectError(error.LegacyRuntimeDependency, checkZig(alloc, "src/main.zig",
-        \\const child = std.process.Child.init(&.{"powershell", "-NoProfile"}, allocator);
-    , .zig));
-    try std.testing.expectError(error.LegacyRuntimeDependency, checkZig(alloc, "src/main.zig",
-        \\const child = std.process.Child.run(.{ .allocator = allocator, .argv = &.{("pw" ++ "sh"), "-NoProfile"} });
-    , .zig));
-    try checkZig(alloc, "src/main.zig",
-        \\const expected_absent = "powershell";
-        \\const child = std.process.Child.init(&.{"ChatPalette.exe", "--smoke"}, allocator);
-        \\const bound = @cImport(@cInclude("windows.h"));
-    , .zig);
+fn checkBuildGraph(
+    file_arena: *std.heap.ArenaAllocator,
+    project: std.fs.Dir,
+    diag: Diag,
+    reachability: *TestReachabilityGraph,
+    graph_alloc: std.mem.Allocator,
+) !void {
+    {
+        const alloc = file_arena.allocator();
+        const build_source = try project.readFileAllocOptions(alloc, "build.zig", 16 * 1024 * 1024, null, .of(u8), 0);
+        try common.checkUtf8(diag, "build.zig", build_source);
+        var tree = try Ast.parse(alloc, build_source, .zig);
+        defer tree.deinit(alloc);
+        if (tree.errors.len != 0) {
+            var message = std.Io.Writer.Allocating.init(alloc);
+            defer message.deinit();
+            try tree.renderError(tree.errors[0], &message.writer);
+            common.reportAt(diag, tree, "build.zig", tree.errors[0].token, message.written());
+            return error.InvalidZigSource;
+        }
+        try legacy_check.checkDesktopResourceLinkTree(alloc, tree, diag);
+        try legacy_check.checkIndependentModulesTestedTree(alloc, tree, diag, reachability, graph_alloc);
+        try checkZigTree(alloc, "build.zig", tree, .zig, diag, null, null, null, null, null);
+    }
+    _ = file_arena.reset(.retain_capacity);
+    checkZigFile(file_arena.allocator(), project, "build.zig.zon", "build.zig.zon", .zon, diag, null, null, null, null, null) catch |err| {
+        if (err != error.FileNotFound) return err;
+    };
+    _ = file_arena.reset(.retain_capacity);
 }
 
-test "release documentation links stay inside the archive" {
-    const alloc = std.testing.allocator;
-    var root = std.testing.tmpDir(.{});
-    defer root.cleanup();
-    try root.dir.makePath("docs/user");
-    try root.dir.writeFile(.{ .sub_path = "docs/user/reference.md", .data = "# Usage\n## アプリを起動する\n\x60\x60\x60\n## Hidden\n\x60\x60\x60\n" });
-    const guide = "docs/user/guide.md";
-    try links(alloc, root.dir, guide, "## 0.8.0へ戻す\n[help](reference.md#usage), [日本語](reference.md#%E3%82%A2プリを起動する), [back](#080へ戻す), [home](../../README.md), [file](../../ChatPalette.exe)");
-    try std.testing.expectError(error.DocumentHeadingMissing, links(alloc, root.dir, guide, "[bad](reference.md#hidden)"));
-    try std.testing.expectError(error.DocumentLinkOutsideCandidate, links(alloc, root.dir, guide, "[outside](../index.md)"));
+fn checkSourceTree(
+    walk_alloc: std.mem.Allocator,
+    file_arena: *std.heap.ArenaAllocator,
+    project: std.fs.Dir,
+    source_root: []const u8,
+    diag: Diag,
+    desktop_graph: ?*DesktopImportGraph,
+    worker_graph: ?*WorkerImportGraph,
+    storage_graph: ?*StorageImportGraph,
+    reachability: ?*TestReachabilityGraph,
+) !void {
+    var dir = try project.openDir(source_root, .{ .iterate = true, .no_follow = true });
+    defer dir.close();
+    var walk = try dir.walk(walk_alloc);
+    defer walk.deinit();
+    while (try walk.next()) |entry| {
+        if (entry.kind == .directory) continue;
+        if (entry.kind != .file) return error.UnexpectedNativeSource;
+        const alloc = file_arena.allocator();
+        defer _ = file_arena.reset(.retain_capacity);
+        const extension = std.fs.path.extension(entry.basename);
+        if (std.mem.eql(u8, extension, ".zig")) {
+            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ source_root, entry.path });
+            std.mem.replaceScalar(u8, path, '\\', '/');
+            try checkZigFile(alloc, entry.dir, entry.basename, path, .zig, diag, desktop_graph, worker_graph, storage_graph, reachability, walk_alloc);
+        } else if (manifest.isSourceFile(source_root, entry.basename)) {
+            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ source_root, entry.path });
+            std.mem.replaceScalar(u8, path, '\\', '/');
+            if (std.mem.eql(u8, path, "src/desktop/app.rc") or std.mem.eql(u8, path, "src/desktop/app.manifest")) continue;
+            const bytes = try entry.dir.readFileAlloc(alloc, entry.basename, 1024 * 1024);
+            try common.checkUtf8(diag, path, bytes);
+        } else if (legacy_check.legacyExtension(extension)) {
+            diag.print("{s}/{s}\n", .{ source_root, entry.path });
+            return error.LegacyExecutableSource;
+        } else {
+            diag.print("{s}/{s}\n", .{ source_root, entry.path });
+            return error.UnexpectedNativeSource;
+        }
+    }
+}
+
+test {
+    _ = @import("source_check/tests.zig");
 }

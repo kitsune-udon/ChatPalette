@@ -2,9 +2,9 @@
 
 ## 作業を始める
 
-Windows 11 x64でGitとWindows x86_64版のZig 0.15.2を用意します。ビルド先は `x86_64-windows-gnu`、既定の最適化は `ReleaseSafe` です。アプリはWindows標準のSQLiteとUI Automationを使います。
+Windows 11 x64でGit、PowerShell 7.7（`pwsh`）、Windows x86_64版のZig 0.15.2を用意します。ビルド先は `x86_64-windows-gnu`、既定の最適化は `ReleaseSafe` です。アプリはWindows標準のSQLiteとUI Automationを使い、実行時にPowerShellへ依存しません。
 
-リポジトリ直下のPowerShellで次を実行します。
+開発・検証のコマンド例はPowerShell 7.7を基準にしており、Windows PowerShell 5.1や他のPowerShell 7系でも同じ手順で実行できます。リポジトリ直下のPowerShellで次を実行します。
 
 ```powershell
 zig version
@@ -48,18 +48,19 @@ Get-FileHash -LiteralPath .\zig-out\bin\ChatPalette.exe, .\ChatPalette.exe
 |---|---|
 | 起動モード、本体とワーカーの振り分け | [src/main.zig](../../src/main.zig) |
 | 画面、常駐、キーボード入力 | [src/desktop/](../../src/desktop) |
-| キー割当の共通定義 | [src/domain/shortcuts.zig](../../src/domain/shortcuts.zig) |
+| 共有ドメイン規則（キー・ブラウザー・リアクション） | [src/domain/](../../src/domain) |
+| プロセス間入力チャネル（共有メモリ・取消イベント） | [src/ipc/](../../src/ipc) |
 | 弾幕、配信者、設定DB、JSON入出力 | [src/storage/](../../src/storage) |
 | 動画・入力欄の判定、リアクション | [src/worker/](../../src/worker) |
-| 本体とワーカーの通信 | [worker_client.zig](../../src/desktop/worker_client.zig) |
-| ビルド、検査、配布 | [build.zig](../../build.zig)、[tools/](../../tools) |
+| 本体とワーカーの通信 | [worker_client.zig](../../src/desktop/worker_client.zig)、[worker_frame.zig](../../src/worker_frame.zig) |
+| ビルド、検査、配布 | [build.zig](../../build.zig)、[tools/](../../tools)（CLI単体ビルドは `zig build tools-cli`） |
 | 統合試験と試験用ブラウザーページ | [tests/integration/](../../tests/integration) |
 
 単体試験は対象のZigモジュール内にあります。画面とワーカーにまたがる変更では、操作先をどこで確かめ、どの時点で保存するかを確認してください。[設計と状態の所有](architecture.md)
 
 ## テストを実行する
 
-`zig build test` は本体、キー割当、検証ツールの単体試験を実行します。製品EXEを介した試験は `zig build check` で選べます。たとえばワーカー通信を変えた場合は、製品と試験器をビルドしてワーカーを再起動できるところまで確かめます。
+`zig build test` は本体、キー割当、検証ツール、および統合試験内の補助単体試験を実行します。製品EXEを介した試験は `zig build check` で選べます。たとえばワーカー通信を変えた場合は、製品と試験器をビルドしてワーカーを再起動できるところまで確かめます。
 
 ```powershell
 zig build check -Dtest-case=worker-lifecycle -Dtest-results=zig-out/check-worker-01
@@ -82,7 +83,7 @@ Zig、Markdown、JSON、Git設定、`LICENSE`、`VERSION` はUTF-8（BOMなし�
 $zig = (Get-Command zig.exe).Source
 $version = (Get-Content -Raw VERSION).Trim()
 $candidate = ".\dist\candidate-$version"
-& $zig build tools
+& $zig build tools-cli
 if ($LASTEXITCODE -ne 0) { throw '検証ツールのビルドに失敗しました。' }
 .\zig-out\bin\chatpalette-tools.exe freeze . $zig $candidate
 if ($LASTEXITCODE -ne 0) { throw '配布候補の固定に失敗しました。' }
@@ -92,7 +93,7 @@ if ($LASTEXITCODE -ne 0) { throw '配布候補の固定に失敗しました。'
 4. 同じZIPでクリーン展開と更新・切り戻しを確認します。ブラウザー試験にはZIPから展開したEXEを使います。合成ページでの結果と、実際のYouTubeでの確認結果は分けて記録します。[環境ごとの検証手順](testing.md#全体を検証する) · [Zig版の更新と切り戻し試験](testing.md#zig版の更新と切り戻しを確認する)
 5. 公開直前にZIPのハッシュと、固定したソースが公開対象のコミットに対応することを照合します。公開後はタグのコミットとReleaseの添付名・サイズ・SHA-256を照合します。添付だけ失敗した場合は、同じ版へ不足分を添付します。
 
-`freeze` はビルド入力を作業コピーから採取し、そのコピーだけで本体と試験器を再ビルドします。キー割当とツールの単体試験はホストで、本体の単体試験、起動、ワーカーの故障と復旧、スモーク試験は消音したWindows Sandboxで実行します。ランナーは自分が起動したセッションIDを照合して終了します。既存の出力先は上書きしません。
+`freeze` はビルド入力を作業コピーから採取し、そのコピーだけで本体と試験器を再ビルドします。キー割当・ツール・統合補助の単体試験はホストで、本体の単体試験、起動、ワーカーの故障と復旧、スモーク試験は消音したWindows Sandboxで実行します。ランナーは自分が起動したセッションIDを照合して終了します。既存の出力先は上書きしません。
 
 `freeze` の末尾に `--prepare-only` を付けると、ホスト試験とSandboxの準備まで進み、作業記録の場所を出力します。梱包だけを予行する `release` は `.rehearsal.json` を作成します。
 
@@ -111,7 +112,7 @@ if ($LASTEXITCODE -ne 0) { throw '配布候補の固定に失敗しました。'
 リポジトリルートで実行し、固定タグの配布ZIPと検証JSONを取得します。検証JSONとZIP内の配布マニフェストをSHA-256で照合してから、検証CLIでZIPの中身を確認します。[公開版0.9.0](https://github.com/kitsune-udon/ChatPalette/releases/tag/v0.9.0)
 
 ~~~powershell
-zig build tools
+zig build tools-cli
 if ($LASTEXITCODE -ne 0) { throw '検証CLIのビルドに失敗しました' }
 $work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('ChatPalette-verify-' + [guid]::NewGuid()))
 $zip = Join-Path $work.FullName 'ChatPalette-0.9.0.zip'

@@ -1,21 +1,35 @@
 const std = @import("std");
-const storage = @import("../storage/store.zig");
+const storage = @import("storage");
+const windows = @import("desktop_win");
 
 const ProfileChoices = @This();
 
-arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(windows.heap),
 ids: []const []const u8 = &.{},
 names: []const []const u8 = &.{},
+snapshot_version: ?u64 = null,
 
 pub fn clear(self: *ProfileChoices) void {
     _ = self.arena.reset(.free_all);
     self.ids = &.{};
     self.names = &.{};
+    self.snapshot_version = null;
 }
 
-/// Publish only after all displayed labels, including the first empty choice, exist.
-pub fn publish(self: *ProfileChoices, profiles: []const storage.Profile) !void {
-    if (self.sameNames(profiles)) {
+/// Synchronize a Win32 ComboBox and cached ID mapping in O(1) when snapshot_version is unchanged.
+pub fn syncCombo(self: *ProfileChoices, box: windows.api.HWND, first_label: []const u8, profiles: []const storage.Profile, snapshot_version: ?u64, force_rebuild: bool) !void {
+    if (!force_rebuild and snapshot_version != null and self.snapshot_version == snapshot_version) return;
+    const names_match = !force_rebuild and self.sameNames(profiles);
+    if (!names_match) {
+        self.clear();
+        try windows.fillComboChoices(box, profiles, first_label);
+    }
+    try self.publishChecked(profiles, names_match);
+    self.snapshot_version = snapshot_version;
+}
+
+fn publishChecked(self: *ProfileChoices, profiles: []const storage.Profile, names_match: bool) !void {
+    if (names_match) {
         for (profiles, self.ids[1..]) |profile, id| {
             if (!std.mem.eql(u8, profile.id, id)) break;
         } else return;
@@ -34,7 +48,7 @@ pub fn publish(self: *ProfileChoices, profiles: []const storage.Profile) !void {
     self.names = names;
 }
 
-pub fn sameNames(self: *const ProfileChoices, profiles: []const storage.Profile) bool {
+fn sameNames(self: *const ProfileChoices, profiles: []const storage.Profile) bool {
     if (self.ids.len == 0 or self.names.len != profiles.len) return false;
     for (profiles, self.names) |profile, name| {
         if (!std.mem.eql(u8, profile.name, name)) return false;
@@ -49,11 +63,12 @@ pub fn resolve(self: *const ProfileChoices, data: storage.Data, index: usize) ?[
 }
 
 test "a displayed choice retains its exact ID across reorder and deletion" {
+    try @import("test_mode.zig").requireHeadless();
     var choices: ProfileChoices = .{};
     defer choices.clear();
     const first: storage.Profile = .{ .id = "scope-A", .name = "First" };
     const second: storage.Profile = .{ .id = "scope-a", .name = "Second" };
-    try choices.publish(&.{ first, second });
+    try choices.publishChecked(&.{ first, second }, false);
 
     const reordered: storage.Data = .{ .profiles = &.{ second, first } };
     try std.testing.expectEqualStrings("scope-A", choices.resolve(reordered, 1).?);

@@ -1,121 +1,15 @@
 const std = @import("std");
-const win = @cImport({
-    @cDefine("WIN32_LEAN_AND_MEAN", "1");
-    @cDefine("NONAMELESSUNION", "1");
-    @cDefine("NO_STRICT", "1");
-    @cInclude("windows.h");
-});
+const domain = @import("domain");
+const channel = @import("input_channel");
+const win = @import("win_abi_core");
 
-pub const input_marker: usize = 0x43485049;
+const input_marker = channel.input_marker;
+pub const Cancellation = channel.Cancellation;
+pub const Authorization = channel.Authorization;
+pub const Payload = channel.Payload;
+pub const PayloadView = channel.PayloadView;
+
 const modifiers = [_]u16{ win.VK_LSHIFT, win.VK_RSHIFT, win.VK_LMENU, win.VK_RMENU, win.VK_LCONTROL, win.VK_RCONTROL };
-const cancel_prefix = std.unicode.utf8ToUtf16LeStringLiteral("Local\\ChatPalette-input-");
-const payload_prefix = std.unicode.utf8ToUtf16LeStringLiteral("Local\\ChatPalette-text-");
-// DB5 permits 16 Mi UTF-16 units. A BMP character can take three UTF-8 bytes per unit.
-const max_payload_bytes = 48 * 1024 * 1024;
-
-fn objectName(comptime prefix: [:0]const u16, token: []const u8) ![prefix.len + 32:0]u16 {
-    if (token.len != 32) return error.InvalidInputCancelToken;
-    var name: [prefix.len + 32:0]u16 = undefined;
-    @memcpy(name[0..prefix.len], prefix);
-    for (token, name[prefix.len..]) |byte, *wide| {
-        if (!std.ascii.isHex(byte) or std.ascii.isUpper(byte)) return error.InvalidInputCancelToken;
-        wide.* = byte;
-    }
-    name[name.len] = 0;
-    return name;
-}
-
-pub const Cancellation = struct {
-    handle: win.HANDLE,
-    token: [32]u8,
-
-    pub fn create() !Cancellation {
-        var random: [16]u8 = undefined;
-        std.crypto.random.bytes(&random);
-        const token = std.fmt.bytesToHex(random, .lower);
-        const name = try objectName(cancel_prefix, &token);
-        win.SetLastError(0);
-        const handle = win.CreateEventW(null, win.TRUE, win.FALSE, &name) orelse return error.CreateInputCancellation;
-        errdefer _ = win.CloseHandle(handle);
-        if (win.GetLastError() == win.ERROR_ALREADY_EXISTS) return error.CreateInputCancellation;
-        return .{ .handle = handle, .token = token };
-    }
-
-    pub fn cancel(self: Cancellation) void {
-        _ = win.SetEvent(self.handle);
-    }
-
-    pub fn close(self: Cancellation) void {
-        _ = win.CloseHandle(self.handle);
-    }
-};
-
-pub const Authorization = struct {
-    cancellation: win.HANDLE,
-    pipe: win.HANDLE,
-
-    pub fn open(token: []const u8, pipe: win.HANDLE) !Authorization {
-        if (pipe == null) return error.InputCancelled;
-        const name = try objectName(cancel_prefix, token);
-        const cancellation = win.OpenEventW(win.SYNCHRONIZE, win.FALSE, &name) orelse return error.InputCancelled;
-        return .{ .cancellation = cancellation, .pipe = pipe };
-    }
-
-    pub fn close(self: Authorization) void {
-        _ = win.CloseHandle(self.cancellation);
-    }
-
-    pub fn live(self: Authorization) bool {
-        return win.PeekNamedPipe(self.pipe, null, 0, null, null, null) != 0 and
-            win.WaitForSingleObject(self.cancellation, 0) == win.WAIT_TIMEOUT;
-    }
-};
-
-pub const Payload = struct {
-    handle: win.HANDLE,
-
-    pub fn create(token: []const u8, text: []const u8) !Payload {
-        const size = try payloadSize(text.len);
-        const name = try objectName(payload_prefix, token);
-        win.SetLastError(0);
-        const invalid = std.os.windows.INVALID_HANDLE_VALUE;
-        const handle = win.CreateFileMappingW(invalid, null, win.PAGE_READWRITE, 0, size, &name) orelse return error.CreateInputPayload;
-        errdefer _ = win.CloseHandle(handle);
-        if (win.GetLastError() == win.ERROR_ALREADY_EXISTS) return error.CreateInputPayload;
-        const address = win.MapViewOfFile(handle, win.FILE_MAP_WRITE, 0, 0, size) orelse return error.MapInputPayload;
-        defer _ = win.UnmapViewOfFile(address);
-        const bytes: [*]u8 = @ptrCast(address);
-        @memcpy(bytes[0..text.len], text);
-        return .{ .handle = handle };
-    }
-
-    pub fn close(self: Payload) void {
-        _ = win.CloseHandle(self.handle);
-    }
-};
-
-pub const PayloadView = struct {
-    text: []const u8,
-
-    pub fn open(token: []const u8, length: usize) !PayloadView {
-        const size = try payloadSize(length);
-        const name = try objectName(payload_prefix, token);
-        const handle = win.OpenFileMappingW(win.FILE_MAP_READ, win.FALSE, &name) orelse return error.OpenInputPayload;
-        defer _ = win.CloseHandle(handle);
-        const address = win.MapViewOfFile(handle, win.FILE_MAP_READ, 0, 0, size) orelse return error.MapInputPayload;
-        const bytes: [*]const u8 = @ptrCast(address);
-        return .{ .text = bytes[0..length] };
-    }
-
-    pub fn close(self: PayloadView) void {
-        _ = win.UnmapViewOfFile(self.text.ptr);
-    }
-};
-
-fn payloadSize(length: usize) !u32 {
-    if (length > max_payload_bytes) return error.InvalidInputPayloadSize;
-    return @intCast(@max(1, length));
-}
 
 fn down(vk: u16) bool {
     return win.GetAsyncKeyState(vk) < 0;
@@ -151,87 +45,139 @@ fn pendingKeyRelease(events: []const win.INPUT, sent: usize) ?win.INPUT {
 }
 
 pub const Batch = struct {
-    data: std.ArrayList(win.INPUT) = .empty,
-    allocator: std.mem.Allocator,
+    effect: Effect,
+    event_count: usize,
 
-    pub fn prepare(allocator: std.mem.Allocator, effect: Effect) !Batch {
-        var batch: Batch = .{ .allocator = allocator };
-        errdefer batch.deinit();
-        // Reserve space on either side of the effects for the modifiers observed at send time.
-        try batch.data.resize(allocator, modifiers.len);
-        switch (effect) {
-            .enter => {
-                try batch.push(virtualKey(win.VK_RETURN, false));
-                try batch.push(virtualKey(win.VK_RETURN, true));
+    const max_send_chunk = 4096;
+
+    pub fn prepare(effect: Effect) !Batch {
+        const event_count: usize = switch (effect) {
+            .enter => 2,
+            .clear => 6,
+            .insert => |text| blk: {
+                const exact_units = try domain.text.validateInputTextUnits(text);
+                break :blk 2 + exact_units * 2;
             },
-            .clear => {
-                try batch.push(virtualKey(win.VK_LCONTROL, false));
-                try batch.push(virtualKey('A', false));
-                try batch.push(virtualKey('A', true));
-                try batch.push(virtualKey(win.VK_LCONTROL, true));
-                try batch.push(virtualKey(win.VK_BACK, false));
-                try batch.push(virtualKey(win.VK_BACK, true));
-            },
-            .insert => |text| {
-                if (std.mem.indexOfAny(u8, text, "\x00\x08\x09\x0A\x0D") != null) return error.TextContainsEditingKey;
-                const units = try std.unicode.utf8ToUtf16LeAlloc(allocator, text);
-                defer allocator.free(units);
-                if (units.len > 16 * 1024 * 1024) return error.InvalidInputPayloadSize;
-                try batch.data.ensureUnusedCapacity(allocator, 2 + units.len * 2 + modifiers.len);
-                try batch.appendText(units);
-            },
+        };
+        return .{ .effect = effect, .event_count = event_count };
+    }
+
+    const ChunkStream = struct {
+        effect: Effect,
+        physical: [modifiers.len]bool,
+        phase: enum { prefix, body, suffix, done } = .prefix,
+        text_pos: usize = 0,
+        ime_emitted: bool = false,
+
+        fn nextChunk(self: *ChunkStream, buf: []win.INPUT) []win.INPUT {
+            std.debug.assert(buf.len >= modifiers.len + 6);
+            var n: usize = 0;
+
+            if (self.phase == .prefix) {
+                for (modifiers, self.physical) |vk, held| {
+                    if (!held) continue;
+                    buf[n] = virtualKey(vk, true);
+                    n += 1;
+                }
+                self.phase = .body;
+            }
+
+            if (self.phase == .body) {
+                switch (self.effect) {
+                    .enter => {
+                        if (n + 2 <= buf.len) {
+                            buf[n] = virtualKey(win.VK_RETURN, false);
+                            buf[n + 1] = virtualKey(win.VK_RETURN, true);
+                            n += 2;
+                            self.phase = .suffix;
+                        }
+                    },
+                    .clear => {
+                        if (n + 6 <= buf.len) {
+                            buf[n + 0] = virtualKey(win.VK_LCONTROL, false);
+                            buf[n + 1] = virtualKey('A', false);
+                            buf[n + 2] = virtualKey('A', true);
+                            buf[n + 3] = virtualKey(win.VK_LCONTROL, true);
+                            buf[n + 4] = virtualKey(win.VK_BACK, false);
+                            buf[n + 5] = virtualKey(win.VK_BACK, true);
+                            n += 6;
+                            self.phase = .suffix;
+                        }
+                    },
+                    .insert => |text| {
+                        if (!self.ime_emitted) {
+                            if (n + 2 > buf.len) return buf[0..n];
+                            buf[n] = virtualKey(win.VK_IME_OFF, false);
+                            buf[n + 1] = virtualKey(win.VK_IME_OFF, true);
+                            n += 2;
+                            self.ime_emitted = true;
+                        }
+                        while (self.text_pos < text.len) {
+                            const b = text[self.text_pos];
+                            if (b < 0x80) {
+                                if (n + 2 > buf.len) return buf[0..n];
+                                const unit: u16 = b;
+                                buf[n] = key(0, unit, win.KEYEVENTF_UNICODE);
+                                buf[n + 1] = key(0, unit, win.KEYEVENTF_UNICODE | win.KEYEVENTF_KEYUP);
+                                n += 2;
+                                self.text_pos += 1;
+                                continue;
+                            }
+                            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch unreachable;
+                            const cp = std.unicode.utf8Decode(text[self.text_pos .. self.text_pos + seq_len]) catch unreachable;
+                            const needed: usize = if (cp <= 0xffff) 2 else 4;
+                            // Keep down/up pairs and UTF-16 high/low surrogate pairs intact in a single chunk.
+                            if (n + needed > buf.len) return buf[0..n];
+                            if (cp <= 0xffff) {
+                                const unit: u16 = @intCast(cp);
+                                buf[n] = key(0, unit, win.KEYEVENTF_UNICODE);
+                                buf[n + 1] = key(0, unit, win.KEYEVENTF_UNICODE | win.KEYEVENTF_KEYUP);
+                                n += 2;
+                            } else {
+                                const adjusted = cp - 0x10000;
+                                const high: u16 = @intCast(0xd800 + (adjusted >> 10));
+                                const low: u16 = @intCast(0xdc00 + (adjusted & 0x3ff));
+                                buf[n + 0] = key(0, high, win.KEYEVENTF_UNICODE);
+                                buf[n + 1] = key(0, high, win.KEYEVENTF_UNICODE | win.KEYEVENTF_KEYUP);
+                                buf[n + 2] = key(0, low, win.KEYEVENTF_UNICODE);
+                                buf[n + 3] = key(0, low, win.KEYEVENTF_UNICODE | win.KEYEVENTF_KEYUP);
+                                n += 4;
+                            }
+                            self.text_pos += seq_len;
+                        }
+                        self.phase = .suffix;
+                    },
+                }
+            }
+
+            if (self.phase == .suffix) {
+                var suffix_len: usize = 0;
+                for (self.physical) |held| suffix_len += @intFromBool(held);
+                if (n + suffix_len <= buf.len) {
+                    var i = modifiers.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (self.physical[i]) {
+                            buf[n] = virtualKey(modifiers[i], false);
+                            n += 1;
+                        }
+                    }
+                    self.phase = .done;
+                }
+            }
+
+            return buf[0..n];
         }
-        try batch.data.ensureUnusedCapacity(allocator, modifiers.len);
-        return batch;
+    };
+
+    fn streamWithModifiers(self: Batch, physical: [modifiers.len]bool) ChunkStream {
+        return .{ .effect = self.effect, .physical = physical };
     }
 
-    pub fn deinit(self: *Batch) void {
-        self.data.deinit(self.allocator);
-    }
-
-    fn push(self: *Batch, event: win.INPUT) !void {
-        try self.data.append(self.allocator, event);
-    }
-
-    fn appendText(self: *Batch, units: []const u16) !void {
-        try self.push(virtualKey(win.VK_IME_OFF, false));
-        try self.push(virtualKey(win.VK_IME_OFF, true));
-        for (units) |unit| {
-            try self.push(key(0, unit, win.KEYEVENTF_UNICODE));
-            try self.push(key(0, unit, win.KEYEVENTF_UNICODE | win.KEYEVENTF_KEYUP));
-        }
-    }
-
-    fn withModifiers(self: *Batch, physical: [modifiers.len]bool) []win.INPUT {
-        var start = modifiers.len;
-        for (physical) |held| start -= @intFromBool(held);
-        var release_index = start;
-        for (modifiers, physical) |vk, held| {
-            if (!held) continue;
-            self.data.items[release_index] = virtualKey(vk, true);
-            release_index += 1;
-        }
-        var i = modifiers.len;
-        while (i > 0) {
-            i -= 1;
-            if (physical[i]) self.data.appendAssumeCapacity(virtualKey(modifiers[i], false));
-        }
-        return self.data.items[start..];
-    }
-
-    pub fn send(self: *Batch, target: win.HWND, authorization: ?Authorization) !void {
-        var physical: [modifiers.len]bool = undefined;
-        for (modifiers, &physical) |vk, *was_down| was_down.* = down(vk);
-        const events = self.withModifiers(physical);
-        if (target == null or win.GetForegroundWindow() != target) return error.ForegroundChanged;
-        if (authorization) |permit| if (!permit.live()) return error.InputCancelled;
-        if (win.GetForegroundWindow() != target) return error.ForegroundChanged;
-        const sent = win.SendInput(@intCast(events.len), events.ptr, @sizeOf(win.INPUT));
-        if (sent == events.len) return;
-        // Release a key already pressed by the partial batch and restore the modifiers without replaying an effect.
+    fn restoreModifiers(physical: [modifiers.len]bool, pending_release: ?win.INPUT) void {
         var recovery: [modifiers.len + 1]win.INPUT = undefined;
         var n: usize = 0;
-        if (pendingKeyRelease(events, sent)) |release_event| {
+        if (pending_release) |release_event| {
             recovery[n] = release_event;
             n += 1;
         }
@@ -241,33 +187,102 @@ pub const Batch = struct {
             n += 1;
         }
         if (n != 0) _ = win.SendInput(@intCast(n), &recovery, @sizeOf(win.INPUT));
+    }
+
+    fn sendSlice(events: []win.INPUT, physical: [modifiers.len]bool) !void {
+        const sent = win.SendInput(@intCast(events.len), events.ptr, @sizeOf(win.INPUT));
+        if (sent == events.len) return;
+        // Release a key already pressed by the partial batch and restore the modifiers without replaying an effect.
+        restoreModifiers(physical, pendingKeyRelease(events, sent));
         return error.InputOutcomeUnknown;
+    }
+
+    pub fn send(self: Batch, allocator: std.mem.Allocator, target: win.HWND, authorization: ?Authorization) !void {
+        const Noop = struct {
+            fn call(_: void) void {}
+        };
+        return self.sendNotifying(allocator, target, authorization, {}, Noop.call);
+    }
+
+    /// Two-phase keyboard delivery: allocates buffers and verifies foreground/cancellation BEFORE
+    /// calling `beforeFirstSend(ctx)` (which transitions the caller to `.unknown`), so OOM or
+    /// pre-send cancellation never misreports an uncertain outcome.
+    pub fn sendNotifying(
+        self: Batch,
+        allocator: std.mem.Allocator,
+        target: win.HWND,
+        authorization: ?Authorization,
+        ctx: anytype,
+        comptime beforeFirstSend: fn (@TypeOf(ctx)) void,
+    ) !void {
+        if (target == null or win.GetForegroundWindow() != target) return error.ForegroundChanged;
+        if (authorization) |permit| if (!permit.live()) return error.InputCancelled;
+        var physical: [modifiers.len]bool = undefined;
+        var prefix_len: usize = 0;
+        for (modifiers, &physical) |vk, *was_down| {
+            was_down.* = down(vk);
+            prefix_len += @intFromBool(was_down.*);
+        }
+
+        const total_events = self.event_count + prefix_len * 2;
+        const buf_len = @max(modifiers.len + 6, @min(max_send_chunk, total_events));
+        var small_buf: [512]win.INPUT = undefined;
+        var heap_buf: ?[]win.INPUT = null;
+        defer if (heap_buf) |buf| allocator.free(buf);
+        const chunk_buf: []win.INPUT = if (buf_len <= small_buf.len)
+            small_buf[0..buf_len]
+        else blk: {
+            const allocated = try allocator.alloc(win.INPUT, buf_len);
+            heap_buf = allocated;
+            break :blk allocated;
+        };
+
+        var stream = self.streamWithModifiers(physical);
+        var first_chunk = true;
+        while (stream.phase != .done) {
+            const events = stream.nextChunk(chunk_buf);
+            if (events.len == 0) break;
+            if (first_chunk) {
+                if (win.GetForegroundWindow() != target) return error.ForegroundChanged;
+                if (authorization) |permit| if (!permit.live()) return error.InputCancelled;
+                beforeFirstSend(ctx);
+                first_chunk = false;
+            } else {
+                if (win.GetForegroundWindow() != target) {
+                    restoreModifiers(physical, null);
+                    return error.InputOutcomeUnknown;
+                }
+                if (authorization) |permit| if (!permit.live()) {
+                    restoreModifiers(physical, null);
+                    return error.InputOutcomeUnknown;
+                };
+            }
+            try sendSlice(events, physical);
+        }
     }
 };
 
 pub fn insert(allocator: std.mem.Allocator, target: win.HWND, value: []const u8) !void {
-    var batch = try Batch.prepare(allocator, .{ .insert = value });
-    defer batch.deinit();
-    try batch.send(target, null);
+    const batch = try Batch.prepare(.{ .insert = value });
+    try batch.send(allocator, target, null);
 }
 
-pub fn enter(allocator: std.mem.Allocator, target: win.HWND, authorization: Authorization) !void {
-    var batch = try Batch.prepare(allocator, .enter);
-    defer batch.deinit();
-    try batch.send(target, authorization);
+fn enter(allocator: std.mem.Allocator, target: win.HWND, authorization: Authorization) !void {
+    const batch = try Batch.prepare(.enter);
+    try batch.send(allocator, target, authorization);
 }
 
-pub fn clear(allocator: std.mem.Allocator, target: win.HWND) !void {
-    var batch = try Batch.prepare(allocator, .clear);
-    defer batch.deinit();
-    try batch.send(target, null);
+fn clear(allocator: std.mem.Allocator, target: win.HWND) !void {
+    const batch = try Batch.prepare(.clear);
+    try batch.send(allocator, target, null);
 }
 
 test "literal input queues IME off, UTF-16 units, and restoration of held modifiers" {
-    const allocator = std.testing.allocator;
-    var batch = try Batch.prepare(allocator, .{ .insert = "あ👏" });
-    defer batch.deinit();
-    const events = batch.withModifiers(.{ false, false, false, true, true, false });
+    const batch = try Batch.prepare(.{ .insert = "あ👏" });
+    var stream = batch.streamWithModifiers(.{ false, false, false, true, true, false });
+    var buf: [32]win.INPUT = undefined;
+    const events = stream.nextChunk(&buf);
+    try std.testing.expectEqual(.done, stream.phase);
 
     const k = win.KEYEVENTF_KEYUP;
     const u = win.KEYEVENTF_UNICODE;
@@ -299,52 +314,62 @@ test "literal input queues IME off, UTF-16 units, and restoration of held modifi
 
 test "input rejects editing characters and targets without foreground ownership before sending" {
     const allocator = std.testing.allocator;
-    for ([_][]const u8{ "a\x08b", "a\tb", "a\nb", "a\rb" }) |value|
+    for ([_][]const u8{ "a\x00b", "a\x08b", "a\tb", "a\nb", "a\rb", "a\x1Bb", "a\x7Fb", "a\u{0085}b", "a\u{009F}b" }) |value|
         try std.testing.expectError(error.TextContainsEditingKey, insert(allocator, null, value));
     try std.testing.expectError(error.ForegroundChanged, insert(allocator, null, "text"));
     try std.testing.expectError(error.ForegroundChanged, enter(allocator, null, .{ .cancellation = null, .pipe = null }));
     try std.testing.expectError(error.ForegroundChanged, clear(allocator, null));
 }
 
-test "input permission expires on cancellation and cannot select an arbitrary named event" {
-    const owner = try Cancellation.create();
-    defer owner.close();
-    const name = try objectName(cancel_prefix, &owner.token);
-    const reader = win.OpenEventW(win.SYNCHRONIZE, win.FALSE, &name) orelse return error.OpenInputCancellation;
-    defer _ = win.CloseHandle(reader);
-    try std.testing.expectEqual(@as(win.DWORD, win.WAIT_TIMEOUT), win.WaitForSingleObject(reader, 0));
-    owner.cancel();
-    try std.testing.expectEqual(@as(win.DWORD, win.WAIT_OBJECT_0), win.WaitForSingleObject(reader, 0));
-    try std.testing.expectError(error.InvalidInputCancelToken, objectName(cancel_prefix, "Global\\some-other-event"));
-}
-
-test "scoped read-only input payload roundtrips text larger than a pipe frame" {
-    const cancellation = try Cancellation.create();
-    defer cancellation.close();
-    const body = "あ👏" ** 5_000;
-    const payload = try Payload.create(&cancellation.token, body);
-    defer payload.close();
-    const view = try PayloadView.open(&cancellation.token, body.len);
-    defer view.close();
-    try std.testing.expectEqualStrings(body, view.text);
-    try std.testing.expectError(error.InvalidInputPayloadSize, PayloadView.open(&cancellation.token, max_payload_bytes + 1));
+test "input channel tests are referenced" {
+    std.testing.refAllDecls(channel);
 }
 
 test "partial keyboard batches release an unmatched effect key without replaying it" {
-    const allocator = std.testing.allocator;
-    var enter_batch = try Batch.prepare(allocator, .enter);
-    defer enter_batch.deinit();
-    const enter_events = enter_batch.withModifiers(@splat(false));
+    var buf: [32]win.INPUT = undefined;
+
+    const enter_batch = try Batch.prepare(.enter);
+    var enter_stream = enter_batch.streamWithModifiers(@splat(false));
+    const enter_events = enter_stream.nextChunk(&buf);
     try std.testing.expect(pendingKeyRelease(enter_events, 0) == null);
     try std.testing.expect(pendingKeyRelease(enter_events, enter_events.len) == null);
     try std.testing.expectEqual(@as(u16, win.VK_RETURN), pendingKeyRelease(enter_events, 1).?.u.ki.wVk);
     try std.testing.expectEqual(@as(win.DWORD, win.KEYEVENTF_KEYUP), pendingKeyRelease(enter_events, 1).?.u.ki.dwFlags);
 
-    var clear_batch = try Batch.prepare(allocator, .clear);
-    defer clear_batch.deinit();
-    const clear_events = clear_batch.withModifiers(@splat(false));
+    const clear_batch = try Batch.prepare(.clear);
+    var clear_stream = clear_batch.streamWithModifiers(@splat(false));
+    const clear_events = clear_stream.nextChunk(&buf);
     try std.testing.expect(pendingKeyRelease(clear_events, 1) == null);
     try std.testing.expectEqual(@as(u16, 'A'), pendingKeyRelease(clear_events, 2).?.u.ki.wVk);
     try std.testing.expect(pendingKeyRelease(clear_events, 3) == null);
     try std.testing.expectEqual(@as(u16, win.VK_BACK), pendingKeyRelease(clear_events, 5).?.u.ki.wVk);
+}
+
+test "streaming chunks keep down/up pairs and UTF-16 surrogate pairs intact with odd held modifiers" {
+    const allocator = std.testing.allocator;
+    // 1 held modifier + 2 IME_OFF + 2045*2 BMP = 4093 events, then "👏" needs 4 events (4093 + 4 > 4096).
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    try text.appendNTimes(allocator, 'a', 2045);
+    try text.appendSlice(allocator, "👏");
+    try text.appendNTimes(allocator, 'b', 10);
+
+    const batch = try Batch.prepare(.{ .insert = text.items });
+    const physical = [modifiers.len]bool{ true, false, false, false, false, false };
+    var stream = batch.streamWithModifiers(physical);
+
+    const chunk_buf = try allocator.alloc(win.INPUT, Batch.max_send_chunk);
+    defer allocator.free(chunk_buf);
+
+    const first = stream.nextChunk(chunk_buf);
+    try std.testing.expectEqual(@as(usize, 4093), first.len);
+    try std.testing.expect(stream.phase != .done);
+
+    const second = stream.nextChunk(chunk_buf);
+    try std.testing.expectEqual(.done, stream.phase);
+    try std.testing.expectEqual(@as(usize, 4 + 20 + 1), second.len);
+    try std.testing.expectEqual(@as(u16, 0xd83d), second[0].u.ki.wScan);
+    try std.testing.expectEqual(@as(u16, 0xdc4f), second[2].u.ki.wScan);
+    try std.testing.expectEqual(@as(u16, win.VK_LSHIFT), second[second.len - 1].u.ki.wVk);
+    try std.testing.expectEqual(@as(win.DWORD, 0), second[second.len - 1].u.ki.dwFlags);
 }

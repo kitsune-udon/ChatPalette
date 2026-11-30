@@ -5,6 +5,7 @@ const suffixes = [_][]const u8{ "", "-journal", "-wal", "-shm" };
 pub const FileMove = struct {
     source: []const u8,
     destination: []const u8,
+    moved: bool = false,
     failed_to_restore: ?anyerror = null,
 };
 
@@ -20,7 +21,7 @@ pub const Report = struct {
     }
 };
 
-fn moveNoReplace(from: []const u8, to: []const u8) anyerror!void {
+pub fn moveNoReplace(from: []const u8, to: []const u8) anyerror!void {
     const win = std.os.windows;
     const from_w = try win.sliceToPrefixedFileW(null, from);
     const to_w = try win.sliceToPrefixedFileW(null, to);
@@ -38,6 +39,61 @@ fn moveNoReplace(from: []const u8, to: []const u8) anyerror!void {
 /// When a restore fails the caller reports its source, destination and error.
 pub fn backupForReset(allocator: Allocator, path: []const u8) !Report {
     return backup(allocator, path, moveNoReplace);
+}
+
+fn backup(allocator: Allocator, path: []const u8, comptime move: fn ([]const u8, []const u8) anyerror!void) !Report {
+    var report = Report{ .arena = std.heap.ArenaAllocator.init(allocator), .files = undefined };
+    errdefer report.deinit();
+    const owned = report.arena.allocator();
+    var nonce: [16]u8 = undefined;
+    std.crypto.random.bytes(&nonce);
+    const base = try std.fmt.allocPrint(owned, "{s}.backup-{x}", .{ path, &nonce });
+    var exists: [suffixes.len]bool = undefined;
+    for (suffixes, &report.files) |suffix, *file| {
+        file.* = .{
+            .source = try std.fmt.allocPrint(owned, "{s}{s}", .{ path, suffix }),
+            .destination = try std.fmt.allocPrint(owned, "{s}{s}", .{ base, suffix }),
+        };
+    }
+    for (&report.files, &exists, 0..) |*file, *present, i| {
+        const stat = std.fs.cwd().statFile(file.source) catch |err| {
+            if (err == error.FileNotFound) {
+                present.* = false;
+                continue;
+            }
+            report.failure_index = i;
+            report.failure = err;
+            return report;
+        };
+        if (stat.kind != .file) {
+            report.failure_index = i;
+            report.failure = error.InvalidBackupSource;
+            return report;
+        }
+        present.* = true;
+    }
+    if (!exists[0]) return error.DatabaseMissing;
+    for (&report.files, exists, 0..) |*file, present, i| {
+        if (!present) continue;
+        move(file.source, file.destination) catch |err| {
+            report.failure_index = i;
+            report.failure = err;
+            var j = i;
+            while (j > 0) {
+                j -= 1;
+                if (!exists[j]) continue;
+                const prior = &report.files[j];
+                move(prior.destination, prior.source) catch |restore_err| {
+                    prior.failed_to_restore = restore_err;
+                    continue;
+                };
+                prior.moved = false;
+            }
+            return report;
+        };
+        file.moved = true;
+    }
+    return report;
 }
 
 fn lockFixtureFile(path: []const u8, share: u32) !std.os.windows.HANDLE {
@@ -170,56 +226,4 @@ test "a partial DB backup preserves the file Windows prevents from restoring" {
         const absent = if (i == 2) file.source else file.destination;
         try std.testing.expectError(error.FileNotFound, std.fs.cwd().statFile(absent));
     }
-}
-
-fn backup(allocator: Allocator, path: []const u8, comptime move: fn ([]const u8, []const u8) anyerror!void) !Report {
-    var report = Report{ .arena = std.heap.ArenaAllocator.init(allocator), .files = undefined };
-    errdefer report.deinit();
-    const owned = report.arena.allocator();
-    var nonce: [16]u8 = undefined;
-    std.crypto.random.bytes(&nonce);
-    const base = try std.fmt.allocPrint(owned, "{s}.backup-{x}", .{ path, &nonce });
-    var exists: [suffixes.len]bool = undefined;
-    for (suffixes, &report.files) |suffix, *file| {
-        file.* = .{
-            .source = try std.fmt.allocPrint(owned, "{s}{s}", .{ path, suffix }),
-            .destination = try std.fmt.allocPrint(owned, "{s}{s}", .{ base, suffix }),
-        };
-    }
-    for (&report.files, &exists, 0..) |*file, *present, i| {
-        const stat = std.fs.cwd().statFile(file.source) catch |err| {
-            if (err == error.FileNotFound) {
-                present.* = false;
-                continue;
-            }
-            report.failure_index = i;
-            report.failure = err;
-            return report;
-        };
-        if (stat.kind != .file) {
-            report.failure_index = i;
-            report.failure = error.InvalidBackupSource;
-            return report;
-        }
-        present.* = true;
-    }
-    if (!exists[0]) return error.DatabaseMissing;
-    for (&report.files, exists, 0..) |*file, present, i| {
-        if (!present) continue;
-        move(file.source, file.destination) catch |err| {
-            report.failure_index = i;
-            report.failure = err;
-            var j = i;
-            while (j > 0) {
-                j -= 1;
-                if (!exists[j]) continue;
-                const prior = &report.files[j];
-                move(prior.destination, prior.source) catch |restore_err| {
-                    prior.failed_to_restore = restore_err;
-                };
-            }
-            return report;
-        };
-    }
-    return report;
 }

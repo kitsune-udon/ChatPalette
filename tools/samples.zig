@@ -34,6 +34,22 @@ pub fn parseCounts(alloc: std.mem.Allocator, args: []const []const u8) ![]const 
     return counts;
 }
 
+pub const measurement_file = "measurements.json";
+
+pub fn formatMeasurementsJson(
+    alloc: std.mem.Allocator,
+    mode: []const u8,
+    repeats: usize,
+    measurements: []const Sample,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .mode = mode,
+        .repeats = repeats,
+        .warmups = @as(u8, 1),
+        .measurements = measurements,
+    }, .{ .whitespace = .indent_2 });
+}
+
 pub fn synthetic(comptime Store: type, alloc: std.mem.Allocator, count: usize) !Store.Data {
     const items = try alloc.alloc(Store.Item, count);
     for (items, 1..) |*item, i| {
@@ -44,4 +60,34 @@ pub fn synthetic(comptime Store: type, alloc: std.mem.Allocator, count: usize) !
         };
     }
     return .{ .shared_items = items, .preferences = .{ .auto_mode = false } };
+}
+
+test "samples summarizes odd/even medians, validates count ranges, and formats measurement JSON" {
+    const t = std.testing;
+    const odd = [_]f64{ 9.0, 1.5, 4.0 };
+    const s_odd = try summarize(t.allocator, 1000, "load", &odd);
+    try t.expectEqual(@as(f64, 4.0), s_odd.median_ms);
+    try t.expectEqual(@as(f64, 9.0), s_odd.max_ms);
+
+    const even = [_]f64{ 10.0, 2.0, 6.0, 4.0 };
+    const s_even = try summarize(t.allocator, 2000, "edit", &even);
+    try t.expectEqual(@as(f64, 5.0), s_even.median_ms);
+    try t.expectEqual(@as(f64, 10.0), s_even.max_ms);
+
+    const defaults = try parseCounts(t.allocator, &.{});
+    try t.expectEqualSlices(usize, &.{ 1_000, 10_000, 100_000 }, defaults);
+
+    const custom = try parseCounts(t.allocator, &.{ "100", "5000" });
+    defer t.allocator.free(custom);
+    try t.expectEqualSlices(usize, &.{ 100, 5000 }, custom);
+
+    try t.expectError(error.InvalidBenchmarkCount, parseCounts(t.allocator, &.{"0"}));
+    try t.expectError(error.InvalidBenchmarkCount, parseCounts(t.allocator, &.{"100001"}));
+    try t.expectError(error.InvalidBenchmarkCount, parseCounts(t.allocator, &.{ "500", "500" }));
+
+    const json = try formatMeasurementsJson(t.allocator, "storage", 5, &.{ s_odd, s_even });
+    defer t.allocator.free(json);
+    try t.expect(std.mem.indexOf(u8, json, "\"mode\": \"storage\"") != null);
+    try t.expect(std.mem.indexOf(u8, json, "\"repeats\": 5") != null);
+    try t.expect(std.mem.indexOf(u8, json, "\"warmups\": 1") != null);
 }

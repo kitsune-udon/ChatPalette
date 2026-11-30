@@ -1,19 +1,18 @@
 const std = @import("std");
-const win = @import("win.zig").api;
+const spec_constants = @import("spec_constants");
+const windows = @import("desktop_win");
+const win = windows.api;
 const shortcuts = @import("shortcuts.zig");
-const supportedBrowser = @import("../worker/rules.zig").supportedBrowser;
+const supportedBrowser = @import("domain").browser.supported;
 
-const keys = @import("../worker/keyboard.zig");
-const KeyboardProcedure = *const fn (c_int, win.WPARAM, win.LPARAM) callconv(.winapi) win.LRESULT;
-extern "user32" fn SetWindowsHookExW(c_int, KeyboardProcedure, win.HINSTANCE, win.DWORD) callconv(.winapi) win.HHOOK;
+const keys = @import("input_channel");
 
 fn down(vk: u16) bool {
     return win.GetAsyncKeyState(vk) < 0;
 }
 
-fn modifierMask() u8 {
-    var mask: u8 = 0;
-    if (down(win.VK_CONTROL)) mask |= shortcuts.ctrl;
+fn modifierMask(ctrl_down: bool) u8 {
+    var mask: u8 = if (ctrl_down) shortcuts.ctrl else 0;
     if (down(win.VK_MENU)) mask |= shortcuts.alt;
     if (down(win.VK_SHIFT)) mask |= shortcuts.shift;
     if (down(win.VK_LWIN) or down(win.VK_RWIN)) mask |= shortcuts.windows;
@@ -37,7 +36,7 @@ fn acquireKeyboardHook() HookAcquisition {
 }
 
 fn acquireKeyboardHookFor(thread: win.DWORD) HookAcquisition {
-    const handle = SetWindowsHookExW(win.WH_KEYBOARD_LL, keyboardEvent, win.GetModuleHandleW(null), thread) orelse
+    const handle = win.SetWindowsHookExW(win.WH_KEYBOARD_LL, keyboardEvent, win.GetModuleHandleW(null), thread) orelse
         return .{ .win32_error = win.GetLastError() };
     return .{ .handle = handle };
 }
@@ -46,8 +45,9 @@ pub const Hook = struct {
     handle: win.HHOOK = null,
     install_error_code: ?win.DWORD = null,
     tracker: shortcuts.Tracker = .{},
-    context: *const fn () Context,
-    enqueue: *const fn (shortcuts.Event) void,
+    user_data: ?*anyopaque = null,
+    context: *const fn (?*anyopaque, shortcuts.Action) Context,
+    enqueue: *const fn (?*anyopaque, shortcuts.Event) void,
 
     pub fn install(self: *Hook, bindings: shortcuts.Bindings) !void {
         return self.installWith(bindings, acquireKeyboardHook);
@@ -64,7 +64,7 @@ pub const Hook = struct {
             },
         };
         self.install_error_code = null;
-        self.tracker = .{ .bindings = bindings };
+        self.tracker = shortcuts.Tracker.init(bindings);
         active_hook = self;
     }
 
@@ -85,14 +85,25 @@ fn keyboardEvent(code: c_int, message: win.WPARAM, data: win.LPARAM) callconv(.w
             if (event.dwExtraInfo != keys.input_marker and event.vkCode < 256) {
                 const vk: u8 = @intCast(event.vkCode);
                 const released = message == win.WM_KEYUP or message == win.WM_SYSKEYUP;
-                const mask = if (released) 0 else modifierMask();
-                const is_chord = for (hook.tracker.bindings) |binding| {
-                    if (binding) |chord| if (shortcuts.matches(chord, vk, mask)) break true;
-                } else false;
-                const context = if (!released and is_chord) hook.context() else Context{ .window = 0, .browser = false, .stoppable = false };
-                if (!context.suspended) {
-                    const result = hook.tracker.key(vk, released, mask, context.window, context.browser, context.stoppable);
-                    if (result.event) |shortcut| hook.enqueue(shortcut);
+                if (!released) {
+                    if (hook.tracker.isCaptured(vk)) return 1;
+                    if (!hook.tracker.isBoundVk(vk)) return win.CallNextHookEx(null, code, message, data);
+                    // Domain invariant: every bound shortcut except Esc requires Ctrl.
+                    const ctrl_down = down(win.VK_CONTROL);
+                    if (vk != win.VK_ESCAPE and !ctrl_down) return win.CallNextHookEx(null, code, message, data);
+                    const mask = modifierMask(ctrl_down);
+                    const matched_action: shortcuts.Action = for (hook.tracker.bindings, 0..) |binding, i| {
+                        if (binding) |chord| if (shortcuts.matches(chord, vk, mask)) break @enumFromInt(i);
+                    } else return win.CallNextHookEx(null, code, message, data);
+                    const context = hook.context(hook.user_data, matched_action);
+                    if (!context.suspended) {
+                        const result = hook.tracker.keyMatched(vk, false, matched_action, context.window, context.browser, context.stoppable);
+                        if (result.event) |shortcut| hook.enqueue(hook.user_data, shortcut);
+                        if (result.consume) return 1;
+                    }
+                } else if (hook.tracker.isCaptured(vk)) {
+                    const result = hook.tracker.keyMatched(vk, true, null, 0, false, false);
+                    if (result.event) |shortcut| hook.enqueue(hook.user_data, shortcut);
                     if (result.consume) return 1;
                 }
             }
@@ -101,19 +112,77 @@ fn keyboardEvent(code: c_int, message: win.WPARAM, data: win.LPARAM) callconv(.w
     return win.CallNextHookEx(null, code, message, data);
 }
 
-pub fn browser(window: win.HWND) ?[]const u8 {
-    var pid: win.DWORD = 0;
-    _ = win.GetWindowThreadProcessId(window, &pid);
-    if (pid == 0) return null;
+const BrowserCacheEntry = struct {
+    hwnd: win.HWND = null,
+    pid: win.DWORD = 0,
+    result: ?[]const u8 = null,
+};
+
+pub const browser_cache_slots: usize = spec_constants.browser_cache_slots;
+
+const BrowserLruCache = struct {
+    const capacity = browser_cache_slots;
+
+    entries: [capacity]BrowserCacheEntry = undefined,
+    count: usize = 0,
+
+    fn lookup(self: *BrowserLruCache, hwnd: win.HWND, pid: win.DWORD) ?(?[]const u8) {
+        for (self.entries[0..self.count], 0..) |entry, i| {
+            if (entry.hwnd == hwnd and entry.pid == pid) {
+                if (i + 1 < self.count) {
+                    const hit = entry;
+                    std.mem.copyForwards(BrowserCacheEntry, self.entries[i .. self.count - 1], self.entries[i + 1 .. self.count]);
+                    self.entries[self.count - 1] = hit;
+                }
+                return self.entries[self.count - 1].result;
+            }
+        }
+        return null;
+    }
+
+    fn put(self: *BrowserLruCache, hwnd: win.HWND, pid: win.DWORD, result: ?[]const u8) void {
+        // Evict any stale entry for the same HWND (e.g., PID reuse after window destruction).
+        var i: usize = 0;
+        while (i < self.count) {
+            if (self.entries[i].hwnd == hwnd) {
+                self.count -= 1;
+                std.mem.copyForwards(BrowserCacheEntry, self.entries[i..self.count], self.entries[i + 1 .. self.count + 1]);
+                continue;
+            }
+            i += 1;
+        }
+        if (self.count == capacity) {
+            std.mem.copyForwards(BrowserCacheEntry, self.entries[0 .. capacity - 1], self.entries[1..capacity]);
+            self.count -= 1;
+        }
+        self.entries[self.count] = .{ .hwnd = hwnd, .pid = pid, .result = result };
+        self.count += 1;
+    }
+};
+
+threadlocal var browser_cache: BrowserLruCache = .{};
+
+fn resolveBrowserForPid(pid: win.DWORD) ?[]const u8 {
     const process = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return null;
     defer _ = win.CloseHandle(process);
-    var path: [32768]u16 = undefined;
-    var size: win.DWORD = path.len;
-    if (win.QueryFullProcessImageNameW(process, 0, &path, &size) == 0) return null;
-    const start = if (std.mem.lastIndexOfScalar(u16, path[0..size], '\\')) |index| index + 1 else 0;
+    var stack_path: [1024]u16 = undefined;
+    var size: win.DWORD = stack_path.len;
+    var path_slice: []const u16 = stack_path[0..];
+    var heap_path: ?[]u16 = null;
+    defer if (heap_path) |owned| windows.heap.free(owned);
+    if (win.QueryFullProcessImageNameW(process, 0, &stack_path, &size) == 0) {
+        if (win.GetLastError() != win.ERROR_INSUFFICIENT_BUFFER) return null;
+        const owned = windows.heap.alloc(u16, 32768) catch return null;
+        heap_path = owned;
+        size = @intCast(owned.len);
+        if (win.QueryFullProcessImageNameW(process, 0, owned.ptr, &size) == 0) return null;
+        path_slice = owned;
+    }
+    const path = path_slice[0..size];
+    const start = if (std.mem.lastIndexOfScalar(u16, path, '\\')) |index| index + 1 else 0;
     var name: [16]u8 = undefined;
     if (size - start > name.len) return null;
-    for (path[start..size], 0..) |code, i| {
+    for (path[start..], 0..) |code, i| {
         if (code > 0x7F) return null;
         name[i] = std.ascii.toLower(@intCast(code));
     }
@@ -121,21 +190,50 @@ pub fn browser(window: win.HWND) ?[]const u8 {
     return supportedBrowser(name[0 .. size - start - 4]);
 }
 
-pub fn insert(allocator: std.mem.Allocator, target: win.HWND, value: []const u8) !void {
-    try keys.insert(allocator, @ptrCast(target), value);
+pub fn browser(window: win.HWND) ?[]const u8 {
+    if (window == null) return null;
+    var pid: win.DWORD = 0;
+    _ = win.GetWindowThreadProcessId(window, &pid);
+    if (pid == 0) return null;
+    if (browser_cache.lookup(window, pid)) |cached| return cached;
+    const resolved = resolveBrowserForPid(pid);
+    browser_cache.put(window, pid, resolved);
+    return resolved;
 }
 
-pub fn clear(allocator: std.mem.Allocator, target: win.HWND) !void {
-    try keys.clear(allocator, @ptrCast(target));
+test "browser LRU cache promotes hits, evicts oldest on overflow, and invalidates PID changes" {
+    try @import("test_mode.zig").requireHeadless();
+    const t = std.testing;
+    var cache: BrowserLruCache = .{};
+    for (1..9) |i| {
+        const hwnd: win.HWND = @ptrFromInt(i * 16);
+        cache.put(hwnd, @intCast(100 + i), if (i % 2 == 0) "brave" else null);
+    }
+    try t.expectEqual(@as(usize, 8), cache.count);
+    // Touch slot 1 (oldest) so slot 2 becomes LRU.
+    const h1: win.HWND = @ptrFromInt(16);
+    const h2: win.HWND = @ptrFromInt(32);
+    try t.expectEqual(@as(?[]const u8, null), cache.lookup(h1, 101).?);
+    // Inserting a 9th window evicts h2 (LRU) while keeping promoted h1.
+    const h9: win.HWND = @ptrFromInt(144);
+    cache.put(h9, 109, "chrome");
+    try t.expect(cache.lookup(h2, 102) == null);
+    try t.expect(cache.lookup(h1, 101) != null);
+    try t.expectEqualStrings("chrome", cache.lookup(h9, 109).?.?);
+    // PID mismatch misses and replacement overwrites old entry for same HWND.
+    try t.expect(cache.lookup(h9, 999) == null);
+    cache.put(h9, 999, "firefox");
+    try t.expectEqualStrings("firefox", cache.lookup(h9, 999).?.?);
+    try t.expectEqual(@as(usize, 8), cache.count);
 }
 
 test "desktop: shared keyboard hook publishes bindings only after acquisition and retries once per owner" {
     try @import("test_mode.zig").requireDesktop();
     const Fixture = struct {
-        fn context() Context {
+        fn context(_: ?*anyopaque, _: shortcuts.Action) Context {
             return .{ .window = 0, .browser = false, .stoppable = false };
         }
-        fn enqueue(_: shortcuts.Event) void {}
+        fn enqueue(_: ?*anyopaque, _: shortcuts.Event) void {}
         fn denied() HookAcquisition {
             if (active_hook != null) @panic("the hook was published before acquisition");
             return .{ .win32_error = win.ERROR_ACCESS_DENIED };

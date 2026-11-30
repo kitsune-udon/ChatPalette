@@ -1,10 +1,12 @@
 const std = @import("std");
-const storage = @import("chatpalette").storage;
-const palette = @import("chatpalette").palette;
-const management = @import("chatpalette").management;
-const windows = @import("chatpalette").windows;
+const spec_constants = @import("spec_constants");
+const storage = @import("storage");
+const desktop = @import("desktop");
+const palette = desktop.exports.palette;
+const management = desktop.exports.management;
+const windows = @import("desktop_win");
 const samples = @import("samples.zig");
-const files = @import("files.zig");
+const files = @import("tool_support").files;
 const win = windows.api;
 
 fn repaint(hwnd: win.HWND) !void {
@@ -32,14 +34,18 @@ fn measure(
     operation: Operation,
     repeats: usize,
 ) !samples.Sample {
-    const count = snapshot.data.shared_items.len;
+    const shared = snapshot.sharedItems();
+    const count = shared.len();
     const count_expected: usize = if (operation == .palette_search) blk: {
         var num: usize = 0;
-        for (snapshot.data.shared_items) |item| {
-            if (std.mem.indexOf(u8, item.text, "body 9") != null) num += 1;
+        var it = shared.chunks();
+        while (it.next()) |chunk| {
+            for (chunk) |item| {
+                if (std.mem.indexOf(u8, item.text, "body 9") != null) num += 1;
+            }
         }
-        break :blk @min(num, 500);
-    } else @min(count, 500);
+        break :blk @min(num, spec_constants.palette_max_rows);
+    } else @min(count, spec_constants.palette_max_rows);
     const readings = try alloc.alloc(f64, repeats);
     var timer = try std.time.Timer.start();
     for (0..repeats + 1) |iteration| {
@@ -53,27 +59,40 @@ fn measure(
                 elapsed = samples.milliseconds(&timer);
             },
             .management_update => {
+                // Mutate one item outside the timed interval so manager.refresh() exercises
+                // real PublishedList rebuilding and LVM_SETITEMCOUNT rather than a pointer no-op.
+                if (count > 0) {
+                    const first = snapshot.sharedItems().at(0);
+                    const next_text = if (iteration % 2 == 0) "body 0 updated-a" else "body 0 updated-b";
+                    _ = try history.item(connection, snapshot, "", .{
+                        .edit = .{
+                            .id = first.id,
+                            .values = .{ .name = first.name, .text = next_text, .slot = first.slot },
+                        },
+                    });
+                    panel.refreshSnapshot(snapshot);
+                }
                 timer.reset();
                 manager.refresh();
-                elapsed = samples.milliseconds(&timer);
                 try repaint(manager.window);
+                elapsed = samples.milliseconds(&timer);
             },
             .palette_list, .palette_search => {
                 windows.setText(panel.search, if (operation == .palette_search) "body 9" else "");
                 timer.reset();
                 panel.refreshItems();
-                elapsed = samples.milliseconds(&timer);
                 try repaint(panel.window);
+                elapsed = samples.milliseconds(&timer);
             },
         }
         switch (operation) {
             .management_first, .management_update => {
-                const items = win.SendMessageW(manager.list, win.LVM_GETITEMCOUNT, 0, 0);
+                const items = win.SendMessageW(manager.list, windows.LVM_GETITEMCOUNT, 0, 0);
                 if (items < 0 or count != @as(usize, @intCast(items))) return error.WrongManagementCount;
             },
             .palette_list, .palette_search => {
                 if (panel.count != count_expected) return error.WrongPaletteCount;
-                const actual = win.SendMessageW(panel.list, win.LB_GETCOUNT, 0, 0);
+                const actual = win.SendMessageW(panel.list, windows.LVM_GETITEMCOUNT, 0, 0);
                 if (actual < 0 or count_expected != @as(usize, @intCast(actual))) return error.WrongPaletteCount;
             },
         }
@@ -83,7 +102,8 @@ fn measure(
 }
 
 pub fn main() !void {
-    const allocator = std.heap.page_allocator;
+    try windows.enableSystemDpi();
+    const allocator = std.heap.c_allocator;
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
     if (args.len < 3) return error.ExpectedOutputDirectoryAndRepeats;
@@ -94,10 +114,11 @@ pub fn main() !void {
     defer arena.deinit();
     const alloc = arena.allocator();
     const counts = try samples.parseCounts(alloc, args[3..]);
-    try std.fs.cwd().makeDir(args[1]);
-    var output = try std.fs.cwd().openDir(args[1], .{ .no_follow = true });
+    const prepared = try files.prepareNewOutputPath(alloc, args[1]);
+    try std.fs.cwd().makeDir(prepared.absolute);
+    var output = try std.fs.cwd().openDir(prepared.absolute, .{ .no_follow = true });
     defer output.close();
-    const path = try std.fs.cwd().realpathAlloc(alloc, args[1]);
+    const path = try std.fs.cwd().realpathAlloc(alloc, prepared.absolute);
     const db_path = try std.fs.path.join(alloc, &.{ path, "settings.db" });
     var connection = try storage.Store.open(allocator, db_path);
     defer connection.close();
@@ -120,7 +141,7 @@ pub fn main() !void {
         var snapshot = try connection.load(allocator);
         defer snapshot.deinit();
         defer panel.refresh(.{});
-        panel.refresh(snapshot.data);
+        panel.refreshSnapshot(&snapshot);
         var history = storage.LibraryHistory.init(allocator);
         defer history.deinit();
         var manager: management.Management = .{};
@@ -129,11 +150,6 @@ pub fn main() !void {
             entry.* = try measure(alloc, &panel, &manager, &connection, &snapshot, &history, operation, repeats);
         }
     }
-    const report = try std.json.Stringify.valueAlloc(alloc, .{
-        .mode = "desktop-controls",
-        .repeats = repeats,
-        .warmups = 1,
-        .measurements = result,
-    }, .{ .whitespace = .indent_2 });
-    try files.writeNew(output, "measurements.json", report);
+    const report = try samples.formatMeasurementsJson(alloc, "desktop-controls", repeats, result);
+    try files.writeNew(output, samples.measurement_file, report);
 }

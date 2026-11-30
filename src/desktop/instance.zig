@@ -1,10 +1,11 @@
 const std = @import("std");
-const windows = @import("win.zig");
+const ui_contract = @import("ui_contract");
+const windows = @import("desktop_win");
 const win = windows.api;
 
-pub const class_name = windows.wide("ChatPalette.Host");
-pub const recall = win.WM_APP + 5;
-pub const present = win.WM_APP + 6;
+pub const class_name = ui_contract.instance_class;
+pub const recall = windows.app_msg.instance_recall;
+pub const present = windows.app_msg.instance_present;
 pub const Request = enum(usize) { quiet, reveal };
 const session_name = windows.wide("Local\\ChatPalette.Desktop");
 
@@ -71,12 +72,11 @@ fn requestExisting(name: [:0]const u16, request: Request) !void {
 }
 
 pub fn restart(allocator: std.mem.Allocator, executable: [:0]const u16) !void {
-    const full_name = try std.unicode.utf16LeToUtf8Alloc(allocator, executable);
-    defer allocator.free(full_name);
-    const command = try std.fmt.allocPrint(allocator, "\"{s}\"", .{full_name});
-    defer allocator.free(command);
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, command);
+    const wide = try allocator.allocSentinel(u16, executable.len + 2, 0);
     defer allocator.free(wide);
+    wide[0] = '"';
+    @memcpy(wide[1 .. 1 + executable.len], executable);
+    wide[1 + executable.len] = '"';
     var startup = std.mem.zeroes(win.STARTUPINFOW);
     startup.cb = @sizeOf(win.STARTUPINFOW);
     var child: win.PROCESS_INFORMATION = undefined;

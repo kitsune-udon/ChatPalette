@@ -1,62 +1,16 @@
 const std = @import("std");
 const files = @import("files.zig");
+const project_manifest = @import("manifest.zig");
+const reports = @import("reports.zig");
 const zip = @import("zip.zig");
 
 const max_file_bytes = 256 * 1024 * 1024;
 const manifest_limit = 4 * 1024 * 1024;
-const app_name = "ChatPalette.exe";
-pub const source_roots = [_][]const u8{ "src", "tools", "tests/integration" };
-pub const resource_extensions = [_][]const u8{ ".rc", ".manifest" };
-
-pub fn isSourceFile(root: []const u8, basename: []const u8) bool {
-    const extension = std.fs.path.extension(basename);
-    if (std.mem.eql(u8, extension, ".zig")) return true;
-    if (std.mem.eql(u8, root, "src")) {
-        for (resource_extensions) |ext| {
-            if (std.mem.eql(u8, extension, ext)) return true;
-        }
-    }
-    return false;
-}
-pub const packaged_files = [_][]const u8{
-    "CHANGELOG.md",
-    "LICENSE",
-    "README.md",
-    "VERSION",
-    "docs/user/guide.md",
-    "docs/user/maintenance.md",
-    "docs/user/reactions.md",
-    "docs/user/reference.md",
-};
-
-fn validIdentifiers(list: []const u8, forbid_numeric_leading_zero: bool) bool {
-    var parts = std.mem.splitScalar(u8, list, '.');
-    while (parts.next()) |part| {
-        if (part.len == 0) return false;
-        var numeric = true;
-        for (part) |ch| {
-            if (!std.ascii.isAlphanumeric(ch) and ch != '-') return false;
-            numeric = numeric and std.ascii.isDigit(ch);
-        }
-        if (forbid_numeric_leading_zero and numeric and part.len > 1 and part[0] == '0') return false;
-    }
-    return true;
-}
-
-pub fn validVersion(version: []const u8) bool {
-    // Three ASCII numeric fields, optionally followed by SemVer identifiers.
-    const plus = std.mem.indexOfScalar(u8, version, '+') orelse version.len;
-    if (plus < version.len and !validIdentifiers(version[plus + 1 ..], false)) return false;
-    const dash = std.mem.indexOfScalar(u8, version[0..plus], '-') orelse plus;
-    if (dash < plus and !validIdentifiers(version[dash + 1 .. plus], true)) return false;
-    var parts = std.mem.splitScalar(u8, version[0..dash], '.');
-    for (0..3) |_| {
-        const part = parts.next() orelse return false;
-        if (part.len == 0 or (part.len > 1 and part[0] == '0')) return false;
-        for (part) |ch| if (!std.ascii.isDigit(ch)) return false;
-    }
-    return parts.next() == null and version.len <= 120;
-}
+const app_name = project_manifest.app_name;
+pub const source_roots = project_manifest.source_roots;
+pub const isSourceFile = project_manifest.isSourceFile;
+pub const packaged_files = project_manifest.packaged_files;
+pub const validVersion = project_manifest.validVersion;
 
 fn sourcePaths(alloc: std.mem.Allocator, project: std.fs.Dir) ![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
@@ -67,6 +21,7 @@ fn sourcePaths(alloc: std.mem.Allocator, project: std.fs.Dir) ![]const []const u
         return err;
     }
     for (packaged_files) |name| try paths.append(alloc, name);
+    for (project_manifest.extra_source_files) |name| try paths.append(alloc, name);
     for (source_roots) |root| {
         var dir = try project.openDir(root, .{ .iterate = true, .no_follow = true });
         defer dir.close();
@@ -87,13 +42,15 @@ fn sourcePaths(alloc: std.mem.Allocator, project: std.fs.Dir) ![]const []const u
     return paths.toOwnedSlice(alloc);
 }
 
-fn sourceManifest(alloc: std.mem.Allocator, project: std.fs.Dir, packaged: []const zip.Entry) ![]u8 {
+const NamedDigest = struct { name: []const u8, digest: files.Digest };
+
+fn sourceManifest(alloc: std.mem.Allocator, project: std.fs.Dir, precomputed: []const NamedDigest) ![]u8 {
     const paths = try sourcePaths(alloc, project);
     var result = std.Io.Writer.Allocating.init(alloc);
     for (paths) |path| {
         const sha = frozen: {
-            for (packaged) |item| {
-                if (std.mem.eql(u8, path, item.name)) break :frozen files.digest(item.bytes);
+            for (precomputed) |item| {
+                if (std.mem.eql(u8, path, item.name)) break :frozen item.digest;
             }
             break :frozen try files.readDigest(project, path);
         };
@@ -105,17 +62,22 @@ fn sourceManifest(alloc: std.mem.Allocator, project: std.fs.Dir, packaged: []con
 /// All input paths and the returned manifest belong to the caller's scratch allocator.
 pub fn captureSources(alloc: std.mem.Allocator, project: std.fs.Dir, snapshot: std.fs.Dir) ![]u8 {
     const paths = try sourcePaths(alloc, project);
+    var manifest = std.Io.Writer.Allocating.init(alloc);
     for (paths) |path| {
         if (std.fs.path.dirname(path)) |parent| try snapshot.makePath(parent);
         const bytes = try project.readFileAlloc(alloc, path, max_file_bytes);
         defer alloc.free(bytes);
+        const sha = files.digest(bytes);
         try files.writeNew(snapshot, path, bytes);
+        try manifest.writer.print("{s}  {s}\r\n", .{ files.hex(sha), path });
     }
-    return sourceManifest(alloc, snapshot, &.{});
+    return manifest.toOwnedSlice();
 }
 
 pub fn requireSources(alloc: std.mem.Allocator, project: std.fs.Dir, expected: []const u8) !void {
-    const current = try sourceManifest(alloc, project, &.{});
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const current = try sourceManifest(arena.allocator(), project, &.{});
     if (!std.mem.eql(u8, expected, current)) return error.CandidateSourcesChanged;
 }
 
@@ -130,9 +92,7 @@ pub fn makeCandidate(allocator: std.mem.Allocator, app: []const u8, expected_sha
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var expected: files.Digest = undefined;
-    if (expected_sha.len != 64) return error.InvalidTestedExecutableDigest;
-    _ = std.fmt.hexToBytes(&expected, expected_sha) catch return error.InvalidTestedExecutableDigest;
+    const expected = files.parseHexDigest(expected_sha) catch return error.InvalidTestedExecutableDigest;
     return package(alloc, app, expected, root, output, null, files.writeNew);
 }
 
@@ -165,31 +125,31 @@ fn package(
     if (!std.mem.eql(u8, &expected, &app_sha)) return error.ExecutableChangedSinceTesting;
 
     var entries: [packaged_files.len + 2]zip.Entry = undefined;
+    var packaged_digests: [packaged_files.len]NamedDigest = undefined;
     entries[0] = .{ .name = app_name, .bytes = executable };
     var version: []const u8 = "";
-    for (packaged_files, entries[1 .. 1 + packaged_files.len]) |name, *entry| {
+    for (packaged_files, entries[1 .. 1 + packaged_files.len], &packaged_digests) |name, *entry, *cached| {
         const bytes = try project.readFileAlloc(alloc, name, max_file_bytes);
         entry.* = .{ .name = name, .bytes = bytes };
+        cached.* = .{ .name = name, .digest = files.digest(bytes) };
         if (std.mem.eql(u8, name, "VERSION")) version = std.mem.trim(u8, bytes, " \t\r\n");
     }
     if (!validVersion(version)) return error.InvalidReleaseVersion;
-    const bundled = entries[0 .. entries.len - 1];
-    const manifest = try zip.makeManifest(alloc, bundled);
+    var manifest_builder = std.Io.Writer.Allocating.init(alloc);
+    try manifest_builder.writer.print("{s}  {s}\r\n", .{ files.hex(app_sha), app_name });
+    for (packaged_digests) |item| {
+        try manifest_builder.writer.print("{s}  {s}\r\n", .{ files.hex(item.digest), item.name });
+    }
+    const manifest = try manifest_builder.toOwnedSlice();
     entries[entries.len - 1] = .{ .name = zip.manifest_name, .bytes = manifest };
-    const sources = try sourceManifest(alloc, project, bundled[1..]);
+    const sources = try sourceManifest(alloc, project, &packaged_digests);
     if (verified) |evidence| {
         if (!std.mem.eql(u8, sources, evidence.source_manifest)) return error.CandidateSourcesChanged;
     }
 
-    const out_absolute = try std.fs.path.resolve(alloc, &.{ try std.process.getCwdAlloc(alloc), output });
-    const parent = std.fs.path.dirname(out_absolute) orelse return error.InvalidOutputDirectory;
-    if (std.fs.cwd().access(out_absolute, .{})) |_| {
-        return error.OutputExists;
-    } else |err| if (err != error.FileNotFound) {
-        return err;
-    }
-    try std.fs.cwd().makePath(parent);
-    const stage_path = try files.newDirectory(alloc, parent, "candidate-");
+    const out_path = try files.prepareNewOutputPath(alloc, output);
+    const out_absolute = out_path.absolute;
+    const stage_path = try files.newDirectory(alloc, out_path.parent, "candidate-");
     errdefer std.debug.print("候補の作業ファイルを保持しました {s}\n", .{stage_path});
 
     const archive_name = try std.fmt.allocPrint(alloc, "ChatPalette-{s}.zip", .{version});
@@ -202,7 +162,7 @@ fn package(
         {
             const file = try stage.createFile(archive_name, .{ .exclusive = true });
             defer file.close();
-            var buffer: [64 * 1024]u8 = undefined;
+            var buffer: [16 * 1024]u8 = undefined;
             var writer = file.writer(&buffer);
             try zip.create(alloc, &writer.interface, &entries);
             try file.sync();
@@ -224,13 +184,17 @@ fn package(
             try files.writeNew(destination, zip.manifest_name, checksums);
             break :checked files.hex(files.digest(checksums));
         };
-        const report = try std.json.Stringify.valueAlloc(alloc, .{
+        const archive_hex = files.hex(archive_sha);
+        const app_hex = files.hex(app_sha);
+        const manifest_hex = files.hex(files.digest(manifest));
+        const sources_hex = files.hex(files.digest(sources));
+        const report = try std.json.Stringify.valueAlloc(alloc, reports.ReleaseValidation{
             .Version = version,
             .Archive = archive_name,
-            .ArchiveSHA256 = files.hex(archive_sha),
-            .ExecutableSHA256 = files.hex(app_sha),
-            .ArchiveManifestSHA256 = files.hex(files.digest(manifest)),
-            .SourceManifestSHA256 = files.hex(files.digest(sources)),
+            .ArchiveSHA256 = &archive_hex,
+            .ExecutableSHA256 = &app_hex,
+            .ArchiveManifestSHA256 = &manifest_hex,
+            .SourceManifestSHA256 = &sources_hex,
             .Verification = if (verified != null) "FrozenSourceAutomatedChecks" else "Rehearsal",
             .TestEvidenceManifestSHA256 = evidence_digest,
         }, .{ .whitespace = .indent_2 });
@@ -277,10 +241,9 @@ pub fn extractCandidate(allocator: std.mem.Allocator, archive: []const u8, manif
 }
 
 fn extractVerified(alloc: std.mem.Allocator, file: std.fs.File, manifest: []const u8, output: []const u8) !void {
-    const out_absolute = try std.fs.path.resolve(alloc, &.{ try std.process.getCwdAlloc(alloc), output });
-    const parent = std.fs.path.dirname(out_absolute) orelse return error.InvalidOutputDirectory;
-    try std.fs.cwd().makePath(parent);
-    const stage_path = try files.newDirectory(alloc, parent, "extracted-");
+    const out_path = try files.prepareNewOutputPath(alloc, output);
+    const out_absolute = out_path.absolute;
+    const stage_path = try files.newDirectory(alloc, out_path.parent, "extracted-");
     errdefer std.debug.print("展開検証の作業ファイルを保持しました {s}\n", .{stage_path});
     {
         var directory = try std.fs.cwd().openDir(stage_path, .{ .iterate = true, .no_follow = true });
@@ -346,6 +309,7 @@ test "candidate packaging requires tested bytes and excludes the user's data" {
     const absolute = try temporary.dir.realpathAlloc(alloc, ".");
     defer alloc.free(absolute);
     try temporary.dir.makePath("docs/user");
+    try temporary.dir.makePath("docs/developer");
     try temporary.dir.makeDir("src");
     try temporary.dir.makeDir("tools");
     try temporary.dir.makePath("tests/integration");
@@ -363,6 +327,9 @@ test "candidate packaging requires tested bytes and excludes the user's data" {
     try files.writeNew(temporary.dir, "Fixture.exe", "fixture bytes");
     for (packaged_files) |name| {
         try files.writeNew(temporary.dir, name, if (std.mem.eql(u8, name, "VERSION")) "1.0.0-rc.1\n" else "provided");
+    }
+    for (project_manifest.extra_source_files) |name| {
+        try files.writeNew(temporary.dir, name, "# architecture spec\n");
     }
     const app = try std.fs.path.join(alloc, &.{ absolute, "Fixture.exe" });
     defer alloc.free(app);
@@ -389,6 +356,8 @@ test "candidate packaging requires tested bytes and excludes the user's data" {
     const extracted = try extractCandidate(alloc, archive, manifest, clean);
     try std.testing.expectEqual(verified, extracted);
     try std.testing.expectError(error.FileNotFound, temporary.dir.access("clean/data/settings.db", .{}));
+    // Extra source files (e.g. `docs/developer/architecture.md`) are frozen in SOURCE-SHA256SUMS, never shipped in user ZIP.
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access("clean/docs/developer/architecture.md", .{}));
     const copied = try temporary.dir.readFileAlloc(alloc, "clean/ChatPalette.exe", 100);
     defer alloc.free(copied);
     try std.testing.expectEqualStrings("fixture bytes", copied);
@@ -407,6 +376,8 @@ test "candidate packaging requires tested bytes and excludes the user's data" {
     try snapshot.access("src/app.manifest", .{});
     try snapshot.access("tools/main.zig", .{});
     try snapshot.access("tests/integration/startup_test.zig", .{});
+    try snapshot.access("docs/developer/architecture.md", .{});
+    try std.testing.expect(std.mem.indexOf(u8, source_manifest, "docs/developer/architecture.md") != null);
     try std.testing.expectError(error.FileNotFound, snapshot.access("tests/.tmp/old.zig", .{}));
     try std.testing.expectError(error.FileNotFound, snapshot.access("tests/unregistered.zig", .{}));
     const proved = try std.fs.path.join(scratch, &.{ absolute, "publication", "proved" });

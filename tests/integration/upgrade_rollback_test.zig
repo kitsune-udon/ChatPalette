@@ -1,17 +1,17 @@
 const std = @import("std");
-const product = @import("chatpalette");
-const storage = product.storage;
-const windows = product.windows;
+const ui_contract = @import("ui_contract");
+const storage = @import("storage");
+const windows = @import("desktop_win");
 const win = windows.api;
 const support = @import("tool_support");
 const files = support.files;
 const process = support.process;
+const reports = support.reports;
 const zip = support.zip;
-const transfer = @import("transfer_test.zig");
-const ui = @import("clean_install_scenario.zig");
+const ui = @import("harness.zig");
 
-const allocator = std.heap.page_allocator;
-const app_name = "ChatPalette.exe";
+const allocator = windows.heap;
+const app_name = support.manifest.app_name;
 const db_path = "data/settings.db";
 const original_name = "更新前の共通弾幕";
 const original_text = "更新前の本文👏";
@@ -22,28 +22,9 @@ const profile_item = "配信者別の合成弾幕";
 const profile_text_value = "配信者向けの本文🌙";
 const archive_limit = 64 * 1024 * 1024;
 
-const Phase = enum {
-    verify_baseline,
-    verify_candidate,
-    baseline_registration,
-    back_up_baseline,
-    candidate_save,
-    candidate_restart,
-    restore_backup,
-    restored_baseline_start,
-    verify_preservation,
-    cleanup,
-    complete,
-};
-
-const Archive = struct {
-    version: ?[]const u8 = null,
-    expected_sha256: ?files.HexDigest = null,
-    sha256: ?files.HexDigest = null,
-    executable_sha256: ?files.HexDigest = null,
-};
-
-const Trial = struct { phase: Phase, result: process.Result };
+const Phase = reports.UpgradeRollbackPhase;
+const Archive = reports.UpgradeRollbackArchive;
+const Trial = reports.UpgradeRollbackTrial;
 
 const Report = struct {
     phase: Phase = .verify_baseline,
@@ -58,12 +39,7 @@ const Report = struct {
     updated_data_preserved: bool = false,
 };
 
-const Validation = struct {
-    Version: []const u8,
-    ArchiveSHA256: []const u8,
-    ArchiveManifestSHA256: []const u8,
-    ExecutableSHA256: []const u8,
-};
+const Validation = reports.ReleaseValidation;
 
 pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -80,7 +56,7 @@ pub fn main() !void {
     verify(scratch, args[1], args[2], output, destination, &report) catch |failure| {
         report.failure = @errorName(failure);
     };
-    try process.saveResult(allocator, output, .{
+    try process.saveResult(allocator, output, reports.UpgradeRollbackReport{
         .passed = report.failure == null,
         .phase = report.phase,
         .failure = report.failure,
@@ -100,24 +76,8 @@ pub fn main() !void {
     try std.fs.File.stdout().writeAll("更新・切り戻し試験に合格しました。\n");
 }
 
-fn subdirectory(parent: std.fs.Dir, name: []const u8) !std.fs.Dir {
-    try parent.makeDir(name);
-    return parent.openDir(name, .{ .iterate = true, .no_follow = true });
-}
-
-const Folder = struct {
-    dir: std.fs.Dir,
-    path: []const u8,
-    exe: []const u8,
-    db: []const u8,
-
-    fn create(scratch: std.mem.Allocator, parent: std.fs.Dir, path: []const u8, name: []const u8) !Folder {
-        const absolute = try std.fs.path.join(scratch, &.{ path, name });
-        const exe = try std.fs.path.join(scratch, &.{ absolute, app_name });
-        const db = try std.fs.path.join(scratch, &.{ absolute, db_path });
-        return .{ .dir = try subdirectory(parent, name), .path = absolute, .exe = exe, .db = db };
-    }
-};
+const subdirectory = files.createSubdir;
+const Folder = ui.TestFolder;
 
 fn verify(scratch: std.mem.Allocator, baseline_zip: []const u8, candidate_zip: []const u8, output: []const u8, destination: std.fs.Dir, report: *Report) !void {
     var work = try subdirectory(destination, "work");
@@ -145,30 +105,17 @@ fn extract(scratch: std.mem.Allocator, path: []const u8, directory: std.fs.Dir, 
     const data = try std.fs.cwd().readFileAlloc(scratch, sidecar, 64 * 1024);
     const validation = try std.json.parseFromSliceLeaky(Validation, scratch, data, .{ .ignore_unknown_fields = true });
     report.version = validation.Version;
-    var expected: files.Digest = undefined;
-    _ = try std.fmt.hexToBytes(&expected, validation.ArchiveSHA256);
+    const expected = try files.parseHexDigest(validation.ArchiveSHA256);
+    const expected_manifest = try files.parseHexDigest(validation.ArchiveManifestSHA256);
     report.expected_sha256 = files.hex(expected);
 
     const absolute = try std.fs.cwd().realpathAlloc(scratch, path);
     const archive = try files.openImmutable(scratch, absolute);
     defer archive.close();
     if (try archive.getEndPos() > archive_limit) return error.ArchiveTooLarge;
-    const observed = try files.fileDigest(archive);
-    report.sha256 = files.hex(observed);
-    if (!std.mem.eql(u8, &expected, &observed)) return error.ArchiveDigestMismatch;
-
-    try archive.seekTo(0);
-    var buffer: [8192]u8 = undefined;
-    var reader = archive.reader(&buffer);
-    try std.zip.extract(directory, &reader, .{});
-    const manifest = try directory.readFileAlloc(scratch, zip.manifest_name, 4 * 1024 * 1024);
-    if (!std.ascii.eqlIgnoreCase(&files.hex(files.digest(manifest)), validation.ArchiveManifestSHA256))
-        return error.ArchiveManifestDigestMismatch;
-    _ = try zip.verify(scratch, archive, manifest);
-    try zip.verifyTree(scratch, directory, manifest);
-    if (directory.access("data", .{})) |_| return error.ArchiveContainsSettings else |failure| {
-        if (failure != error.FileNotFound) return failure;
-    }
+    const archive_sha = try zip.verifyAndExtract(scratch, archive, directory, expected, expected_manifest);
+    report.sha256 = files.hex(archive_sha);
+    if (!try files.isAbsent(directory, "data")) return error.ArchiveContainsSettings;
     const version = std.mem.trim(u8, try directory.readFileAlloc(scratch, "VERSION", 256), "\r\n\t ");
     if (version.len == 0 or !std.mem.eql(u8, version, validation.Version)) return error.ArchiveVersionMismatch;
     report.executable_sha256 = files.hex(try files.readDigest(directory, app_name));
@@ -226,57 +173,31 @@ fn verifyInstallations(scratch: std.mem.Allocator, destination: std.fs.Dir, work
     if (!report.original_and_backup_preserved or !report.updated_data_preserved) return error.RollbackChangedSavedData;
 }
 
-const Entry = struct { path: []const u8, digest: files.Digest };
+const snapshot = ui.snapshotDirectory;
+const equalSnapshots = ui.equalSnapshots;
 
-fn snapshot(scratch: std.mem.Allocator, origin: std.fs.Dir, copy: ?std.fs.Dir) ![]Entry {
-    var walk = try origin.walk(scratch);
-    defer walk.deinit();
-    var entries: std.ArrayList(Entry) = .empty;
-    while (try walk.next()) |entry| {
-        switch (entry.kind) {
-            .directory => if (copy) |dest| try dest.makeDir(entry.path),
-            .file => {
-                const digest = try files.readDigest(origin, entry.path);
-                if (copy) |dest| try origin.copyFile(entry.path, dest, entry.path, .{});
-                try entries.append(scratch, .{ .path = try scratch.dupe(u8, entry.path), .digest = digest });
-            },
-            else => return error.UnexpectedBackupEntry,
-        }
-    }
-    std.mem.sort(Entry, entries.items, {}, struct {
-        fn less(_: void, first: Entry, second: Entry) bool {
-            return std.mem.lessThan(u8, first.path, second.path);
-        }
-    }.less);
-    return entries.items;
-}
-
-fn equalSnapshots(first: []const Entry, second: []const Entry) bool {
-    if (first.len != second.len) return false;
-    for (first, second) |a, b|
-        if (!std.mem.eql(u8, a.path, b.path) or !std.mem.eql(u8, &a.digest, &b.digest)) return false;
-    return true;
-}
-
-fn runTrial(scratch: std.mem.Allocator, folder: Folder, logs: std.fs.Dir, keys: transfer.ShortcutKeys, report: *Report) !void {
+fn runTrial(scratch: std.mem.Allocator, folder: Folder, logs: std.fs.Dir, keys: ui.ShortcutKeys, report: *Report) !void {
     var output = try subdirectory(logs, @tagName(report.phase));
     defer output.close();
-    var trial: transfer.AppTrial = .{ .exe = folder.exe, .cwd = folder.path, .output = output };
-    const thread = try std.Thread.spawn(.{}, transfer.AppTrial.run, .{&trial});
+    var trial = try ui.AppTrial.start(folder.exe, folder.path, output);
     const seed = report.phase == .baseline_registration;
     const edit = report.phase == .candidate_save;
     const changed = report.phase == .candidate_restart;
     const scenario = verifyCompatibilityControls(scratch, folder.path, folder.exe, keys, seed, edit, changed);
-    thread.join();
-    const result = try trial.result;
+    if (scenario) |_| {} else |_| trial.abort();
+    const finish_result = trial.finish();
+    const result = finish_result catch |finish_err| {
+        try scenario;
+        return finish_err;
+    };
     try report.trials.append(scratch, .{ .phase = report.phase, .result = result });
     try scenario;
     if (!result.passed()) return error.ProductDidNotExitCleanly;
     try checkDatabase(folder.db, keys, edit or changed);
 }
 
-fn checkDatabase(db: []const u8, keys: transfer.ShortcutKeys, updated: bool) !void {
-    var saved = try transfer.readDatabase(db);
+fn checkDatabase(db: []const u8, keys: ui.ShortcutKeys, updated: bool) !void {
+    var saved = try ui.readDatabase(db);
     defer saved.deinit();
     const data = saved.data;
     if (data.profiles.len != 1 or data.shared_items.len != 1 or data.profiles[0].items.len != 1)
@@ -291,90 +212,61 @@ fn checkDatabase(db: []const u8, keys: transfer.ShortcutKeys, updated: bool) !vo
         if (!std.mem.eql(u8, want, actual)) return error.DatabaseBindingMismatch;
 }
 
-fn selectCompatibilityScope(manager: win.HWND, index: usize) !void {
-    const scope = try ui.control(manager, 223);
-    if (try ui.message(scope, win.CB_SETCURSEL, index, 0) != @as(win.LRESULT, @intCast(index)))
-        return error.CannotSelectExpectedScope;
-    _ = try ui.message(manager, win.WM_COMMAND, 223 | (@as(win.WPARAM, win.CBN_SELCHANGE) << 16), @bitCast(windows.number(scope)));
-}
-
-fn compatibilityEditor(app: transfer.OwnedProduct, manager: win.HWND, add: bool) !win.HWND {
-    if (!add) {
-        const list = try ui.control(manager, 224);
-        if (try ui.message(list, win.LVM_GETITEMCOUNT, 0, 0) != 1) return error.SavedItemCountMismatch;
-        _ = try ui.message(list, win.WM_KEYDOWN, win.VK_HOME, 0);
-        _ = try ui.message(list, win.WM_KEYUP, win.VK_HOME, 0);
-        if (try ui.message(list, win.LVM_GETNEXTITEM, std.math.maxInt(win.WPARAM), win.LVNI_SELECTED) != 0)
-            return error.CannotSelectSavedItem;
-    }
-    try ui.click(manager, if (add) 227 else 228);
-    return ui.waitWindow(windows.wide("ChatPalette.LibraryEditor"), null, app.pid);
-}
-
-fn storeCompatibilityItem(app: transfer.OwnedProduct, editor: win.HWND, name: []const u8, body: []const u8) !void {
-    try ui.setText(try ui.control(editor, 220), name);
-    try ui.setText(try ui.control(editor, 221), body);
-    try ui.click(editor, win.IDOK);
-    try ui.waitClosed(editor, app.pid);
-}
+const ManagementId = ui_contract.ManagementId;
 
 fn checkCompatibilityItem(scratch: std.mem.Allocator, editor: win.HWND, name: []const u8, body: []const u8) !void {
-    if (!std.mem.eql(u8, try ui.readText(scratch, try ui.control(editor, 220)), name) or
-        !std.mem.eql(u8, try ui.readText(scratch, try ui.control(editor, 221)), body)) return error.ProductItemTextMismatch;
+    if (!std.mem.eql(u8, try ui.readText(scratch, try ui.control(editor, @intFromEnum(ManagementId.name))), name) or
+        !std.mem.eql(u8, try ui.readText(scratch, try ui.control(editor, @intFromEnum(ManagementId.body))), body)) return error.ProductItemTextMismatch;
 }
 
-fn verifyCompatibilityControls(scratch: std.mem.Allocator, install: []const u8, executable: []const u8, expected_keys: transfer.ShortcutKeys, seed: bool, edit: bool, changed: bool) !void {
-    const app = try transfer.OwnedProduct.wait(scratch, install, executable);
+fn verifyCompatibilityControls(scratch: std.mem.Allocator, install: []const u8, executable: []const u8, expected_keys: ui.ShortcutKeys, seed: bool, edit: bool, changed: bool) !void {
+    const app = try ui.OwnedProduct.wait(scratch, install, executable);
     defer _ = win.CloseHandle(app.handle);
-    errdefer app.requestClose() catch {};
+    errdefer app.abort();
     const manager = try ui.management(app.host, app.pid);
-    try selectCompatibilityScope(manager, 0);
+    try ui.selectManagementScope(manager, 0);
     if (seed) {
-        const shared = try compatibilityEditor(app, manager, true);
-        try storeCompatibilityItem(app, shared, original_name, original_text);
-        try ui.click(manager, 225);
-        const profile = try ui.waitWindow(windows.wide("ChatPalette.LibraryEditor"), null, app.pid);
-        try ui.setText(try ui.control(profile, 220), fixture_profile);
-        try ui.click(profile, win.IDOK);
-        try ui.waitClosed(profile, app.pid);
-        try selectCompatibilityScope(manager, 1);
-        const scoped = try compatibilityEditor(app, manager, true);
-        try storeCompatibilityItem(app, scoped, profile_item, profile_text_value);
+        const shared = try ui.openManagementEditor(app, manager, null, true);
+        try ui.saveManagementItem(app, shared, original_name, original_text);
+        try ui.addManagementProfile(app, manager, fixture_profile);
+        try ui.selectManagementScope(manager, 1);
+        const scoped = try ui.openManagementEditor(app, manager, null, true);
+        try ui.saveManagementItem(app, scoped, profile_item, profile_text_value);
     } else {
-        const shared = try compatibilityEditor(app, manager, false);
+        const shared = try ui.openManagementEditor(app, manager, 1, false);
         try checkCompatibilityItem(scratch, shared, if (changed) migrated_name else original_name, if (changed) migrated_text else original_text);
         if (edit) {
-            try storeCompatibilityItem(app, shared, migrated_name, migrated_text);
+            try ui.saveManagementItem(app, shared, migrated_name, migrated_text);
         } else {
             try ui.click(shared, win.IDCANCEL);
             try ui.waitClosed(shared, app.pid);
         }
-        try selectCompatibilityScope(manager, 1);
-        const shown_profile = try ui.readText(scratch, try ui.control(manager, 223));
+        try ui.selectManagementScope(manager, 1);
+        const shown_profile = try ui.readText(scratch, try ui.control(manager, @intFromEnum(ManagementId.scope)));
         if (!std.mem.eql(u8, shown_profile, fixture_profile)) return error.ProductProfileMismatch;
-        const scoped = try compatibilityEditor(app, manager, false);
+        const scoped = try ui.openManagementEditor(app, manager, 1, false);
         try checkCompatibilityItem(scratch, scoped, profile_item, profile_text_value);
         try ui.click(scoped, win.IDCANCEL);
         try ui.waitClosed(scoped, app.pid);
     }
 
-    const key_editor = try transfer.openShortcutEditor(app, manager);
-    errdefer transfer.cleanupShortcutEditor(app, key_editor);
+    const key_editor = try ui.openShortcutEditor(app, manager);
+    errdefer ui.cleanupShortcutEditor(app, key_editor);
     if (seed) {
-        try ui.setText(try transfer.shortcutField(key_editor, .palette), expected_keys[@intFromEnum(storage.Action.palette)]);
-        try ui.setText(try transfer.shortcutField(key_editor, .profile2), "");
-        try transfer.postDialogCommand(key_editor, app.pid, win.IDOK);
-        try transfer.synchronizeHost(app.host, app.pid);
+        try ui.setText(try ui.shortcutField(key_editor, .palette), expected_keys[@intFromEnum(storage.Action.palette)]);
+        try ui.setText(try ui.shortcutField(key_editor, .profile2), "");
+        try ui.postDialogCommand(key_editor, app.pid, win.IDOK);
+        try ui.synchronizeHost(app.host, app.pid);
         if (win.IsWindowVisible(key_editor) != 0) {
-            try transfer.waitShortcutStatus(scratch, key_editor, transfer.shortcut_key_status_id, "キー設定を保存し");
-            try transfer.expectShortcutFields(scratch, key_editor, expected_keys);
+            try ui.waitShortcutStatus(key_editor, ui.shortcut_key_status_id, "キー設定を保存し");
+            try ui.expectShortcutFields(scratch, key_editor, expected_keys);
         }
     } else {
-        try transfer.expectShortcutFields(scratch, key_editor, expected_keys);
+        try ui.expectShortcutFields(scratch, key_editor, expected_keys);
     }
     if (win.IsWindowVisible(key_editor) != 0) {
-        try transfer.postDialogCommand(key_editor, app.pid, win.IDCANCEL);
-        try transfer.expectShortcutEditorClosed(app, manager, key_editor);
+        try ui.postDialogCommand(key_editor, app.pid, win.IDCANCEL);
+        try ui.expectShortcutEditorClosed(app, manager, key_editor);
     }
     try app.quit();
 }

@@ -45,6 +45,61 @@ pub const Chord = struct {
 };
 
 pub const Bindings = [action_count]?Chord;
+pub const ValidationError = error{ InvalidShortcut, RequiredShortcut, DuplicateShortcut };
+
+pub const Parsed = union(enum) {
+    invalid,
+    empty,
+    chord: Chord,
+
+    pub fn fromText(text: []const u8) Parsed {
+        const result = parse(text) catch return .invalid;
+        return if (result) |c| .{ .chord = c } else .empty;
+    }
+
+    pub fn parseAll(keys: Keys) [action_count]Parsed {
+        var out: [action_count]Parsed = undefined;
+        for (keys, &out) |k, *dst| dst.* = fromText(k);
+        return out;
+    }
+};
+
+pub const Inspection = struct {
+    parsed: [action_count]Parsed,
+    duplicates: [action_count]bool = @splat(false),
+    err: ?ValidationError = null,
+};
+
+pub fn inspect(keys: Keys) Inspection {
+    var result: Inspection = .{ .parsed = Parsed.parseAll(keys) };
+    for (std.enums.values(Action), result.parsed, 0..) |action, cur, index| {
+        switch (cur) {
+            .invalid => if (result.err == null) {
+                result.err = error.InvalidShortcut;
+            },
+            .empty => if (result.err == null and action.required()) {
+                result.err = error.RequiredShortcut;
+            },
+            .chord => |chord| {
+                if (result.err == null and chord.key == .escape and action != .stop) {
+                    result.err = error.InvalidShortcut;
+                }
+                var earlier_duplicate = false;
+                for (result.parsed, 0..) |other, other_index| {
+                    if (other_index == index) continue;
+                    if (other == .chord and chord.eql(other.chord)) {
+                        result.duplicates[index] = true;
+                        if (other_index < index) earlier_duplicate = true;
+                    }
+                }
+                if (result.err == null and earlier_duplicate) {
+                    result.err = error.DuplicateShortcut;
+                }
+            },
+        }
+    }
+    return result;
+}
 
 pub fn parse(text: []const u8) error{InvalidShortcut}!?Chord {
     if (text.len == 0) return null;
@@ -73,18 +128,16 @@ pub fn parse(text: []const u8) error{InvalidShortcut}!?Chord {
     return .{ .key = .{ .function = number }, .modifiers = modifiers };
 }
 
-pub fn validate(keys: Keys) error{ InvalidShortcut, RequiredShortcut, DuplicateShortcut }!Bindings {
+pub fn validate(keys: Keys) ValidationError!Bindings {
+    const res = inspect(keys);
+    if (res.err) |err| return err;
     var bindings: Bindings = @splat(null);
-    for (std.enums.values(Action), keys, 0..) |action, text, i| {
-        const chord = try parse(text) orelse {
-            if (action.required()) return error.RequiredShortcut;
-            continue;
+    for (res.parsed, &bindings) |parsed, *dst| {
+        dst.* = switch (parsed) {
+            .chord => |c| c,
+            .empty => null,
+            .invalid => unreachable,
         };
-        if (chord.key == .escape and action != .stop) return error.InvalidShortcut;
-        for (bindings[0..i]) |earlier| {
-            if (earlier) |previous| if (previous.eql(chord)) return error.DuplicateShortcut;
-        }
-        bindings[i] = chord;
     }
     return bindings;
 }
@@ -136,4 +189,27 @@ test "absent bindings are permitted for optional actions and Escape is reserved 
     }
     keys[@intFromEnum(Action.stop)] = "^+F1";
     try std.testing.expectEqual(@as(u8, 1), (try validate(keys))[@intFromEnum(Action.stop)].?.key.function);
+}
+
+test "inspect reports per-action duplicates and validation errors matching validate" {
+    var keys = default_keys;
+    const clean = inspect(keys);
+    try std.testing.expectEqual(@as(?ValidationError, null), clean.err);
+    for (clean.duplicates) |dup| try std.testing.expect(!dup);
+
+    keys[@intFromEnum(Action.chat_focus)] = "!^+F12";
+    keys[@intFromEnum(Action.chat_clear)] = "+^!f12";
+    const dup_res = inspect(keys);
+    try std.testing.expectEqual(@as(?ValidationError, error.DuplicateShortcut), dup_res.err);
+    try std.testing.expect(dup_res.duplicates[@intFromEnum(Action.chat_focus)]);
+    try std.testing.expect(dup_res.duplicates[@intFromEnum(Action.chat_clear)]);
+    try std.testing.expect(!dup_res.duplicates[@intFromEnum(Action.palette)]);
+
+    keys = default_keys;
+    keys[@intFromEnum(Action.palette)] = "";
+    try std.testing.expectEqual(@as(?ValidationError, error.RequiredShortcut), inspect(keys).err);
+
+    keys = default_keys;
+    keys[@intFromEnum(Action.profile1)] = "Esc";
+    try std.testing.expectEqual(@as(?ValidationError, error.InvalidShortcut), inspect(keys).err);
 }

@@ -1,13 +1,12 @@
 const std = @import("std");
-const win = @import("chatpalette").windows.api;
-const ui = @import("clean_install_scenario.zig");
+const windows = @import("desktop_win");
+const ui_contract = @import("ui_contract");
+const win = windows.api;
+const reports = @import("tool_support").reports;
+const ui = @import("harness.zig");
 
-const WindowSize = struct { width: i32, height: i32 };
-pub const TrackObservation = struct {
-    window_dpi: u32,
-    getminmaxinfo_px: WindowSize,
-    constrained_resize_px: WindowSize,
-};
+const TrackObservation = reports.MinimumTrack;
+const WindowSize = TrackObservation.Size;
 
 fn resizeOwned(window: win.HWND, width: i32, height: i32) !void {
     const flags = win.SWP_NOACTIVATE | win.SWP_NOZORDER | win.SWP_NOMOVE | win.SWP_NOSENDCHANGING;
@@ -81,6 +80,9 @@ fn axisVisible(start: i32, end: i32, client: i32, allow_oversized: bool) bool {
 }
 
 pub fn verifyNarrowPalette(palette: win.HWND) !void {
+    const previous = win.SetThreadDpiAwarenessContext(win.GetWindowDpiAwarenessContext(palette)) orelse
+        return error.CannotMatchProductDpiCoordinates;
+    defer _ = win.SetThreadDpiAwarenessContext(previous);
     const find_focus = struct {
         fn get(window: win.HWND) !win.HWND {
             const thread = win.GetWindowThreadProcessId(window, null);
@@ -91,8 +93,9 @@ pub fn verifyNarrowPalette(palette: win.HWND) !void {
             return gui.hwndFocus;
         }
     }.get;
-    try resizeOwned(palette, 292, 248);
-    const defaults = try ui.control(palette, 114);
+    const dpi = windows.Dpi.forWindow(palette);
+    try resizeOwned(palette, dpi.pixels(292), dpi.pixels(248));
+    const defaults = try ui.control(palette, @intFromEnum(ui_contract.PaletteId.load_defaults));
     if (try clientContains(palette, defaults, false)) return error.PaletteViewportWasNotNarrowed;
     var touched: usize = 0;
     for (0..14) |_| {
@@ -109,18 +112,22 @@ pub fn verifyNarrowPalette(palette: win.HWND) !void {
         touched += 1;
     }
     if (touched < 3 or try find_focus(palette) != defaults or !try clientContains(palette, defaults, false)) return error.PaletteDidNotRevealTabFocus;
-    try resizeOwned(palette, 580, 665);
-    try resizeOwned(palette, 292, 248);
+    try resizeOwned(palette, dpi.pixels(580), dpi.pixels(665));
+    try resizeOwned(palette, dpi.pixels(292), dpi.pixels(248));
     if (try find_focus(palette) != defaults or !try clientContains(palette, defaults, false)) return error.PaletteResizeLostFocusVisibility;
-    try resizeOwned(palette, 580, 665);
+    try resizeOwned(palette, dpi.pixels(580), dpi.pixels(665));
 }
 
 pub fn verifyNarrowManagement(manager: win.HWND) !void {
-    try resizeOwned(manager, 310, 278);
-    const support = try ui.control(manager, 236);
+    const previous = win.SetThreadDpiAwarenessContext(win.GetWindowDpiAwarenessContext(manager)) orelse
+        return error.CannotMatchProductDpiCoordinates;
+    defer _ = win.SetThreadDpiAwarenessContext(previous);
+    const dpi = windows.Dpi.forWindow(manager);
+    try resizeOwned(manager, dpi.pixels(310), dpi.pixels(278));
+    const support = try ui.control(manager, @intFromEnum(ui_contract.ManagementId.support));
     if (try clientContains(manager, support, false)) return error.ManagementViewportWasNotNarrowed;
     _ = try ui.message(manager, win.WM_VSCROLL, win.SB_BOTTOM, 0);
     _ = try ui.message(manager, win.WM_HSCROLL, win.SB_RIGHT, 0);
     if (!try clientContains(manager, support, false)) return error.ManagementActionsOutsideViewport;
-    try resizeOwned(manager, 760, 620);
+    try resizeOwned(manager, dpi.pixels(760), dpi.pixels(620));
 }

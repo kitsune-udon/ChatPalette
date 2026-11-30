@@ -1,23 +1,15 @@
 const std = @import("std");
-const worker = @import("chatpalette").worker;
+const worker = @import("worker");
+const hooks = worker.tool_hooks;
 const files = @import("files.zig");
+const win32 = @import("win32.zig");
 const win = std.os.windows;
 const api = worker.win_api.sdk;
 
-extern "user32" fn EnumWindows(*const fn (?win.HANDLE, isize) callconv(.winapi) win.BOOL, isize) callconv(.winapi) win.BOOL;
-extern "user32" fn IsWindowVisible(win.HANDLE) callconv(.winapi) win.BOOL;
-extern "user32" fn GetWindowThreadProcessId(win.HANDLE, *u32) callconv(.winapi) u32;
-extern "version" fn GetFileVersionInfoSizeW(win.LPCWSTR, *u32) callconv(.winapi) u32;
-extern "version" fn GetFileVersionInfoW(win.LPCWSTR, u32, u32, *anyopaque) callconv(.winapi) win.BOOL;
-extern "version" fn VerQueryValueW(*const anyopaque, win.LPCWSTR, *?*anyopaque, *u32) callconv(.winapi) win.BOOL;
-extern "kernel32" fn CreateMutexW(?*win.SECURITY_ATTRIBUTES, win.BOOL, win.LPCWSTR) callconv(.winapi) ?win.HANDLE;
-
-const FixedFileInfo = extern struct {
-    signature: u32,
-    structure_version: u32,
-    file_version_msb: u32,
-    file_version_lsb: u32,
-};
+const EnumWindows = win32.EnumWindows;
+const IsWindowVisible = win32.IsWindowVisible;
+const GetWindowThreadProcessId = win32.GetWindowThreadProcessId;
+const CreateMutexW = win32.CreateMutexW;
 
 const PageKind = enum { Auto, Watch, Popout, unknown };
 const Window = struct { Browser: []const u8, WindowHandle: usize };
@@ -49,9 +41,9 @@ const Enumeration = struct {
         const found = window orelse return 1;
         if (IsWindowVisible(found) == 0) return 1;
         const number = @intFromPtr(found);
-        const image = worker.browserName(self.allocator, number) catch return 1;
+        const image = hooks.browserName(self.allocator, number) catch return 1;
         defer self.allocator.free(image);
-        const name = worker.supportedBrowser(image) orelse return 1;
+        const name = hooks.supportedBrowser(image) orelse return 1;
         self.windows.append(self.allocator, .{ .Browser = name, .WindowHandle = number }) catch {
             self.failed = true;
             return 0;
@@ -76,39 +68,12 @@ fn fileVersion(alloc: std.mem.Allocator, hwnd: usize) ![]const u8 {
     if (id == 0) return error.WindowUnavailable;
     const process = api.OpenProcess(api.PROCESS_QUERY_LIMITED_INFORMATION, api.FALSE, id) orelse return error.BrowserUnavailable;
     defer _ = api.CloseHandle(process);
-    var path: [32768]u16 = undefined;
-    var length: u32 = path.len - 1;
-    if (api.QueryFullProcessImageNameW(process, 0, &path, &length) == 0) return error.BrowserUnavailable;
-    path[length] = 0;
-    return versionFromPath(alloc, path[0..length :0]);
+    const path = files.queryProcessImageW(alloc, @ptrCast(process)) catch return error.BrowserUnavailable;
+    defer alloc.free(path);
+    return win32.versionFromPath(alloc, path);
 }
 
-pub fn executableVersion(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(alloc, path);
-    defer alloc.free(wide);
-    return versionFromPath(alloc, wide);
-}
-
-fn versionFromPath(alloc: std.mem.Allocator, path: win.LPCWSTR) ![]const u8 {
-    var unused: u32 = 0;
-    const needed = GetFileVersionInfoSizeW(path, &unused);
-    if (needed == 0 or needed > 1024 * 1024) return error.BrowserVersionUnavailable;
-    const data = try alloc.alloc(u8, needed);
-    defer alloc.free(data);
-    if (GetFileVersionInfoW(path, 0, needed, data.ptr) == 0) return error.BrowserVersionUnavailable;
-    var raw: ?*anyopaque = null;
-    var size: u32 = 0;
-    if (VerQueryValueW(data.ptr, std.unicode.utf8ToUtf16LeStringLiteral("\\"), &raw, &size) == 0 or
-        size < @sizeOf(FixedFileInfo)) return error.BrowserVersionUnavailable;
-    const value: *align(1) const FixedFileInfo = @ptrCast(raw orelse return error.BrowserVersionUnavailable);
-    if (value.signature != 0xfeef04bd) return error.BrowserVersionUnavailable;
-    return std.fmt.allocPrint(alloc, "{d}.{d}.{d}.{d}", .{
-        value.file_version_msb >> 16,
-        value.file_version_msb & 0xffff,
-        value.file_version_lsb >> 16,
-        value.file_version_lsb & 0xffff,
-    });
-}
+pub const executableVersion = win32.executableVersion;
 
 fn expectedPage(value: []const u8) !PageKind {
     if (std.ascii.eqlIgnoreCase(value, "auto")) return .Auto;
@@ -121,14 +86,14 @@ const Probe = struct {
     allocator: std.mem.Allocator,
     hwnd: usize,
     browser_worker: worker.Worker,
-    window: *worker.UiaClientWindow = undefined,
-    context: ?worker.VideoContext = null,
+    window: *hooks.UiaClientWindow = undefined,
+    context: ?hooks.VideoContext = null,
 
     fn open(self: *Probe, report: *Report) !void {
         if (self.hwnd == 0) return error.InvalidWindowHandle;
-        const image = try worker.browserName(self.allocator, self.hwnd);
+        const image = try hooks.browserName(self.allocator, self.hwnd);
         defer self.allocator.free(image);
-        report.Browser = worker.supportedBrowser(image) orelse return error.UnsupportedBrowser;
+        report.Browser = hooks.supportedBrowser(image) orelse return error.UnsupportedBrowser;
         report.BrowserVersion = try fileVersion(self.allocator, self.hwnd);
         self.window = try self.browser_worker.client.windowFor(self.hwnd);
     }
@@ -154,27 +119,29 @@ const Probe = struct {
     }
 
     fn chatState(self: *Probe) ![]const u8 {
-        switch (try worker.pages_api.findChat(&self.browser_worker.client, self.window)) {
+        switch (try hooks.pages_api.findChat(&self.browser_worker.client, self.window)) {
             .target => |element| {
-                worker.win_api.release(element);
+                var owned = element;
+                owned.deinit();
                 return "ok";
             },
             .ambiguous => return "chat_ambiguous",
             .missing => return "chat_missing",
+            .cancelled => return "cancelled",
         }
     }
 
     fn launcher(self: *Probe) !bool {
-        const element = try worker.pages_api.findLauncher(&self.browser_worker.client, self.window) orelse return false;
-        worker.win_api.release(element);
-        return true;
+        var element = try hooks.pages_api.findLauncher(&self.browser_worker.client, self.window);
+        defer element.deinit();
+        return element.get() != null;
     }
 
     fn pageAction(self: *Probe, mode: worker.Mode) ![]const u8 {
         const context = self.context orelse return error.VideoUnavailable;
         var reply: worker.Reply = .{};
         try self.browser_worker.execute(self.allocator, .{ .mode = mode, .hwnd = self.hwnd, .video = &context.id }, &reply);
-        return reply.state;
+        return reply.state.name();
     }
 };
 

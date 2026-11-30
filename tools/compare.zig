@@ -1,10 +1,12 @@
 const std = @import("std");
 const files = @import("files.zig");
+const manifest = @import("manifest.zig");
 const samples = @import("samples.zig");
-const transport = @import("chatpalette").worker_client;
+const transport = @import("worker_client_test_support");
+const frame = @import("worker_frame");
 const eql = std.mem.eql;
 const Mode = transport.Mode;
-const legacy_hash = "7e071f90a371964fe8cdf244d4730eaae9473430caad2392024dded5afd56b19";
+const legacy_hash = manifest.legacy_080_zip_sha256;
 
 const Backend = enum { powershell, zig };
 const State = enum { ok, unavailable, wrong_input, changed };
@@ -61,30 +63,18 @@ fn validVideo(value: []const u8) bool {
     return true;
 }
 
-const Fields = enum { Seq, State, Author, Channel, Video, Window, Detail };
-
 fn classifyReply(reply: transport.Reply, mode: Mode, ms: f64) !Response {
-    var seen: std.EnumSet(Fields) = .initEmpty();
-    var lines = std.mem.splitScalar(u8, reply.payload, '\n');
-    while (lines.next()) |line| {
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return error.InvalidReplyField;
-        if (std.mem.indexOfScalar(u8, line, '\r') != null) return error.InvalidReplyField;
-        const field = std.meta.stringToEnum(Fields, line[0..eq]) orelse return error.InvalidReplyField;
-        if (seen.contains(field)) return error.DuplicateReplyField;
-        seen.insert(field);
-    }
-    if (!seen.contains(.Seq) or !seen.contains(.Window) or !seen.contains(.State) or !seen.contains(.Video)) {
-        return error.MissingReplyField;
-    }
-    const state = std.meta.stringToEnum(State, reply.field("State")) orelse return error.InvalidReplyState;
+    const parsed = reply.parsedView();
+    if (parsed.has_page_token) return error.InvalidReplyField;
+    const state = std.meta.stringToEnum(State, parsed.stateEnum().name()) orelse return error.InvalidReplyState;
     if (mode == .browser_context and state != .ok and state != .unavailable) return error.InvalidReplyState;
-    const raw_video = reply.field("Video");
+    const raw_video = parsed.video;
     const video = if (raw_video.len == 0) null else blk: {
         if (!validVideo(raw_video)) return error.InvalidReplyVideo;
         break :blk raw_video[0..11].*;
     };
     if (state != .unavailable and video == null) return error.MissingReplyVideo;
-    const raw_detail = reply.field("Detail");
+    const raw_detail = parsed.detail;
     const detail: Detail = if (raw_detail.len == 0) .empty else if (eql(u8, raw_detail, "chat")) .chat else if (eql(u8, raw_detail, "comment")) .comment else .other;
     if (mode == .verify_input and state == .ok and detail != .chat and detail != .comment) {
         return error.InvalidReplyDetail;
@@ -96,12 +86,7 @@ fn classifyReply(reply: transport.Reply, mode: Mode, ms: f64) !Response {
     };
 }
 
-fn pump(signal: ?*anyopaque, milliseconds: u32) !void {
-    const awake = signal orelse return error.MissingWorkerSignal;
-    std.os.windows.WaitForSingleObject(awake, milliseconds) catch |err| {
-        if (err != error.WaitTimeOut) return err;
-    };
-}
+const pump = transport.signalPump;
 
 const Trial = struct {
     replies: [2]?Response = @splat(null),
@@ -271,35 +256,36 @@ pub fn run(
 ) !bool {
     for (window_handle) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidWindowHandle;
     const hwnd = try std.fmt.parseUnsigned(usize, window_handle, 10);
+    if (hwnd == 0) return error.InvalidWindowHandle;
     const repeats = try std.fmt.parseUnsigned(usize, repeat_count, 10);
     if (repeats < 1 or repeats > 1000) return error.InvalidComparisonRepeats;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const legacy_abs = try std.fs.cwd().realpathAlloc(alloc, legacy_zip);
-    const archive = try files.openImmutable(alloc, legacy_abs);
+    const archive = try files.SealedFile.open(alloc, legacy_zip);
     defer archive.close();
-    const archive_sha = files.hex(try files.fileDigest(archive));
+    const archive_sha = files.hex(archive.digest);
     if (!eql(u8, &archive_sha, legacy_hash)) return error.ExpectedVerifiedLegacyArchive;
 
-    const candidate_abs = try std.fs.cwd().realpathAlloc(alloc, native_path);
-    if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(candidate_abs), ".exe")) return error.ExpectedNativeExecutable;
-    const candidate = try files.openImmutable(alloc, candidate_abs);
+    const candidate = try files.SealedFile.open(alloc, native_path);
     defer candidate.close();
-    const candidate_sha = files.hex(try files.fileDigest(candidate));
+    if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(candidate.path), ".exe")) return error.ExpectedNativeExecutable;
+    const candidate_sha = files.hex(candidate.digest);
     const expectation = if (expectation_path) |path| try readExpectation(alloc, path) else null;
 
-    if (std.fs.path.dirname(output_path)) |parent| try std.fs.cwd().makePath(parent);
-    try std.fs.cwd().makeDir(output_path);
-    var output = try std.fs.cwd().openDir(output_path, .{ .no_follow = true });
+    const prepared = try files.prepareNewOutputPath(alloc, output_path);
+    try std.fs.cwd().makeDir(prepared.absolute);
+    var output = try std.fs.cwd().openDir(prepared.absolute, .{ .no_follow = true });
     defer output.close();
     try output.makeDir("legacy-0.8.0");
     var snapshot = try output.openDir("legacy-0.8.0", .{ .no_follow = true });
     defer snapshot.close();
+    try archive.handle.seekTo(0);
     var buffer: [8192]u8 = undefined;
-    var reader = archive.reader(&buffer);
-    try std.zip.extract(snapshot, &reader, .{});
+    var reader = archive.handle.reader(&buffer);
+    // The pinned Windows release archive contains backslashes in entry names.
+    try std.zip.extract(snapshot, &reader, .{ .allow_backslashes = true });
     const workdir = try snapshot.realpathAlloc(alloc, ".");
     const script = try std.fs.path.join(alloc, &.{ workdir, "src", "browser", "browser_worker.ps1" });
     const system_root = try std.process.getEnvVarOwned(alloc, "SystemRoot");
@@ -311,10 +297,12 @@ pub fn run(
         .working_directory = try std.unicode.utf8ToUtf16LeAllocZ(alloc, workdir),
     };
     const native: transport.Launch = .{
-        .executable = try std.unicode.utf8ToUtf16LeAllocZ(alloc, candidate_abs),
+        .executable = try std.unicode.utf8ToUtf16LeAllocZ(alloc, candidate.path),
         .working_directory = legacy.working_directory,
     };
     const result = try compare(alloc, legacy, native, hwnd, repeats, expectation);
+    try archive.verifyUnchangedOr(error.ExecutableChangedDuringTest);
+    try candidate.verifyUnchangedOr(error.ExecutableChangedDuringTest);
     const summary = [4]Summary{
         try summarize(alloc, result.rounds, .browser_context, .first),
         try summarize(alloc, result.rounds, .browser_context, .subsequent),
@@ -335,20 +323,19 @@ pub fn run(
 }
 
 test "comparison keeps provider details and video IDs out of public evidence" {
-    const source: []const u8 = "Seq=1\nState=ok\nWindow=123\nVideo=ZigTest0001\nDetail=chat";
-    const reply: transport.Reply = .{ .payload = source, .alloc = undefined };
+    const reply = try transport.Reply.initBinary(std.testing.allocator, 1, 123, .ok, "ZigTest0001", "", "", "chat", null);
+    defer reply.deinit();
     const value = try classifyReply(reply, .verify_input, 42);
     const report = try std.json.Stringify.valueAlloc(std.testing.allocator, value.public, .{});
     defer std.testing.allocator.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "ZigTest0001") == null);
-    const private: transport.Reply = .{
-        .payload = "Seq=1\nState=unavailable\nWindow=123\nVideo=\nDetail=https://private.example/",
-        .alloc = undefined,
-    };
+    const private = try transport.Reply.initBinary(std.testing.allocator, 1, 123, .unavailable, "", "", "", "https://private.example/", null);
+    defer private.deinit();
     const failed = try classifyReply(private, .verify_input, 42);
     try std.testing.expectEqual(Detail.other, failed.public.detail);
-    try std.testing.expectError(error.DuplicateReplyField, classifyReply(.{
-        .payload = "Seq=1\nSeq=2\nState=ok\nWindow=123\nVideo=ZigTest0001",
-        .alloc = undefined,
-    }, .browser_context, 1));
+    try std.testing.expectError(error.InvalidWorkerFrame, frame.ParsedReply.parseStrict("Seq=1\nSeq=2\nState=ok\nWindow=123\nVideo=ZigTest0001"));
+    const with_token = try transport.Reply.initBinary(std.testing.allocator, 1, 123, .ok, "ZigTest0001", "", "", "", "0123456789abcdef0123456789abcdef");
+    defer with_token.deinit();
+    try std.testing.expectError(error.InvalidReplyField, classifyReply(with_token, .browser_context, 1));
+    try std.testing.expectError(error.InvalidWindowHandle, run(std.testing.allocator, "", "", "0", "1", "", null));
 }

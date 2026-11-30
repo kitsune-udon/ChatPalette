@@ -1,6 +1,7 @@
 const std = @import("std");
-const win = @import("chatpalette").windows.api;
-const allocator = std.heap.page_allocator;
+const windows = @import("desktop_win");
+const win = windows.api;
+const allocator = windows.heap;
 
 pub const Owned = struct { handle: win.HANDLE, pid: u32 };
 pub const Creation = struct { pid: u32, image: []const u8 };
@@ -20,7 +21,13 @@ pub const Trace = struct {
     pub fn start(self: *Trace) !Owned {
         self.ready = win.CreateEventW(null, 1, 0, null) orelse return error.CannotCreateTraceSignal;
         self.thread = try std.Thread.spawn(.{}, Trace.run, .{self});
-        if (win.WaitForSingleObject(self.ready, 8000) != win.WAIT_OBJECT_0) return error.DesktopTraceStartTimedOut;
+        if (win.WaitForSingleObject(self.ready, 8000) != win.WAIT_OBJECT_0) {
+            _ = win.TerminateJobObject(self.job, 124);
+            self.finished.store(true, .release);
+            if (self.thread) |thread| thread.join();
+            self.thread = null;
+            return error.DesktopTraceStartTimedOut;
+        }
         return self.first;
     }
 
@@ -112,11 +119,12 @@ pub const Trace = struct {
 
     fn record(self: *Trace, pid: u32, process: win.HANDLE, file: win.HANDLE) !void {
         if (self.creations.items.len >= 64) return error.TooManyTracedProcesses;
-        var buffer: [32768]u16 = undefined;
-        var length: win.DWORD = buffer.len;
-        if (win.QueryFullProcessImageNameW(process, 0, &buffer, &length) == 0) {
+        const buffer = try allocator.alloc(u16, 32768);
+        defer allocator.free(buffer);
+        var length: win.DWORD = @intCast(buffer.len);
+        if (win.QueryFullProcessImageNameW(process, 0, buffer.ptr, &length) == 0) {
             if (file == null) return error.TracedImagePathUnavailable;
-            length = win.GetFinalPathNameByHandleW(file, &buffer, buffer.len, 0);
+            length = win.GetFinalPathNameByHandleW(file, buffer.ptr, @intCast(buffer.len), 0);
             if (length == 0 or length >= buffer.len) return error.TracedImagePathUnavailable;
         }
         const path = try std.unicode.utf16LeToUtf8Alloc(allocator, buffer[0..length]);

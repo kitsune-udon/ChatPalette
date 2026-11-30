@@ -1,23 +1,15 @@
 const std = @import("std");
 const files = @import("tool_support").files;
 const process = @import("tool_support").process;
+const reports = @import("tool_support").reports;
 const zip = @import("tool_support").zip;
 const scenario = @import("clean_install_scenario.zig");
 
-const allocator = std.heap.page_allocator;
-const executable = "ChatPalette.exe";
+const allocator = std.heap.c_allocator;
+const executable = @import("tool_support").manifest.app_name;
 const max_archive = 256 * 1024 * 1024;
 const deadline_ms = 75000;
-
-const Report = struct {
-    passed: bool = false,
-    archive_sha256: ?files.HexDigest = null,
-    expected_archive_sha256: files.HexDigest,
-    executable_sha256: ?files.HexDigest = null,
-    version: ?[]const u8 = null,
-    scenario_process: ?process.Result = null,
-    failure: ?[]const u8 = null,
-};
+const Report = reports.CleanInstallReport;
 
 pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -31,9 +23,7 @@ pub fn main() !void {
         std.process.exit(2);
     }
     const clipboard = try checkClipboard(args[4..]);
-    var expected: files.Digest = undefined;
-    if (args[2].len != 64) return error.InvalidArchiveDigest;
-    _ = std.fmt.hexToBytes(&expected, args[2]) catch return error.InvalidArchiveDigest;
+    const expected = files.parseHexDigest(args[2]) catch return error.InvalidArchiveDigest;
     const cwd = std.fs.cwd();
     const archive = try cwd.realpathAlloc(scratch, args[1]);
     try cwd.makeDir(args[3]);
@@ -51,7 +41,7 @@ pub fn main() !void {
         std.debug.print("クリーン展開試験に失敗しました。{s}\n", .{failure});
         std.process.exit(1);
     }
-    std.debug.print("クリーン展開試験に合格しました。\n", .{});
+    try std.fs.File.stdout().writeAll("クリーン展開試験に合格しました。\n");
 }
 
 fn checkClipboard(flags: []const []const u8) !bool {
@@ -64,18 +54,12 @@ fn verify(scratch: std.mem.Allocator, input: []const u8, output: []const u8, dir
     const archive = try files.openImmutable(scratch, input);
     defer archive.close();
     if (try archive.getEndPos() > max_archive) return error.ArchiveTooLarge;
-    report.archive_sha256 = files.hex(try files.fileDigest(archive));
-    if (!std.mem.eql(u8, &report.archive_sha256.?, &report.expected_archive_sha256)) return error.ArchiveDigestMismatch;
+    const expected_digest = try files.parseHexDigest(&(report.expected_archive_sha256 orelse return error.InvalidArchiveDigest));
 
     var installed = try createDirectory(dir, "installation");
     defer installed.close();
-    try archive.seekTo(0);
-    var buffer: [64 * 1024]u8 = undefined;
-    var reader = archive.reader(&buffer);
-    try std.zip.extract(installed, &reader, .{});
-    const manifest = try installed.readFileAlloc(scratch, zip.manifest_name, 4 * 1024 * 1024);
-    _ = try zip.verify(scratch, archive, manifest);
-    try zip.verifyTree(scratch, installed, manifest);
+    const archive_sha = try zip.verifyAndExtract(scratch, archive, installed, expected_digest, null);
+    report.archive_sha256 = files.hex(archive_sha);
     try ensureInitialLayout(installed);
     report.executable_sha256 = files.hex(try files.readDigest(installed, executable));
     const version_raw = try installed.readFileAlloc(scratch, "VERSION", 256);
@@ -101,15 +85,8 @@ fn verify(scratch: std.mem.Allocator, input: []const u8, output: []const u8, dir
     if (!std.mem.eql(u8, &report.executable_sha256.?, &final_exe)) return error.InstalledExecutableChanged;
 }
 
-fn createDirectory(parent: std.fs.Dir, name: []const u8) !std.fs.Dir {
-    try parent.makeDir(name);
-    return parent.openDir(name, .{ .iterate = true, .no_follow = true });
-}
+const createDirectory = files.createSubdir;
 
 fn ensureInitialLayout(dir: std.fs.Dir) !void {
-    dir.access("data", .{}) catch |failure| {
-        if (failure == error.FileNotFound) return;
-        return failure;
-    };
-    return error.PackageContainsUserData;
+    if (!try files.isAbsent(dir, "data")) return error.PackageContainsUserData;
 }

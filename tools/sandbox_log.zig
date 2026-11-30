@@ -30,16 +30,29 @@ pub const Tail = struct {
         if (snapshot.size < self.scanned) return error.SandboxLogTruncated;
 
         var buffer: [8192]u8 = undefined;
-        // Scan only new bytes. Unfinished lines stay in the file until a newline or completion.
+        // Emit complete lines in one pass when no prior partial fragment is buffered on disk.
         var end = self.emitted;
         while (self.scanned < snapshot.size) {
             const length: usize = @intCast(@min(buffer.len, snapshot.size - self.scanned));
             const n = try log.pread(buffer[0..length], self.scanned);
             if (n == 0) return error.SandboxLogTruncated;
-            if (std.mem.lastIndexOfScalar(u8, buffer[0..n], '\n')) |newline| {
-                end = self.scanned + newline + 1;
-            }
+            const chunk = buffer[0..n];
+            const chunk_start = self.scanned;
             self.scanned += n;
+            if (complete and self.emitted == chunk_start) {
+                try writer.writeAll(chunk);
+                self.emitted = self.scanned;
+                end = self.scanned;
+                continue;
+            }
+            if (std.mem.lastIndexOfScalar(u8, chunk, '\n')) |newline| {
+                const line_end = chunk_start + newline + 1;
+                if (self.emitted == chunk_start) {
+                    try writer.writeAll(chunk[0 .. newline + 1]);
+                    self.emitted = line_end;
+                }
+                end = line_end;
+            }
         }
         if (complete) end = self.scanned;
         while (self.emitted < end) {

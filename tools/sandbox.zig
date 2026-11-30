@@ -3,15 +3,14 @@ const files = @import("files.zig");
 const process = @import("process.zig");
 const log_tail = @import("sandbox_log.zig");
 const audio = @import("sandbox_audio.zig");
-pub const freeze_suite = @import("sandbox_freeze.zig");
+const freeze_suite = @import("sandbox_freeze.zig");
 
 const input_guest = "C:\\ChatPaletteInput";
 const output_guest = "C:\\ChatPaletteEvidence";
 pub const tool_name = "ChatPaletteTools.exe";
 const test_name = "ChatPaletteTest.exe";
-pub const selection_name = "selection.json";
+const selection_name = "selection.json";
 const timeout_ms = 120_000;
-const max_executable_bytes = 256 * 1024 * 1024;
 const win = std.os.windows;
 extern "kernel32" fn GetProcessId(win.HANDLE) callconv(.winapi) u32;
 extern "kernel32" fn CreateMutexW(?*win.SECURITY_ATTRIBUTES, win.BOOL, win.LPCWSTR) callconv(.winapi) ?win.HANDLE;
@@ -325,6 +324,16 @@ pub fn silenceGuest(alloc: std.mem.Allocator, input_path: []const u8, output_pat
     try files.writeNew(evidence, "audio.json", report);
 }
 
+pub fn verifyAudioMuted(alloc: std.mem.Allocator, evidence: std.fs.Dir) ![]u8 {
+    const audio_bytes = try evidence.readFileAlloc(alloc, "audio.json", 4096);
+    errdefer alloc.free(audio_bytes);
+    const parsed = std.json.parseFromSlice(struct { muted_outputs: u32 }, alloc, audio_bytes, .{}) catch
+        return error.SandboxAudioMuteUnverified;
+    defer parsed.deinit();
+    if (parsed.value.muted_outputs == 0) return error.SandboxAudioMuteUnverified;
+    return audio_bytes;
+}
+
 pub fn host(
     allocator: std.mem.Allocator,
     app: []const u8,
@@ -334,32 +343,20 @@ pub fn host(
 ) !void {
     const harness = try std.fs.selfExePathAlloc(allocator);
     defer allocator.free(harness);
-    try hostWithHarness(allocator, app, harness, output, prepare_only, test_args, .allow_manual);
+    try hostSelection(allocator, app, harness, output, prepare_only, test_args, .allow_manual);
 }
 
-pub const SessionControl = enum { allow_manual, require_owned };
+const SessionControl = enum { allow_manual, require_owned };
 
-pub fn hostWithHarness(
+pub fn hostFreezeSealed(
     allocator: std.mem.Allocator,
-    app: []const u8,
-    harness: []const u8,
+    sealed_app: files.SealedFile,
+    sealed_tool: files.SealedFile,
     output: []const u8,
     prepare_only: bool,
-    test_args: []const []const u8,
-    control: SessionControl,
+    suite: freeze_suite.SealedInputs,
 ) !void {
-    return hostSelection(allocator, app, harness, output, prepare_only, test_args, control, null);
-}
-
-pub fn hostFreeze(
-    allocator: std.mem.Allocator,
-    app: []const u8,
-    harness: []const u8,
-    output: []const u8,
-    prepare_only: bool,
-    suite: freeze_suite.Inputs,
-) !void {
-    return hostSelection(allocator, app, harness, output, prepare_only, &.{"--smoke"}, .require_owned, suite);
+    return hostSelectionSealed(allocator, sealed_app, sealed_tool, output, prepare_only, &.{"--smoke"}, .require_owned, suite);
 }
 
 fn hostSelection(
@@ -370,7 +367,26 @@ fn hostSelection(
     prepare_only: bool,
     test_args: []const []const u8,
     control: SessionControl,
-    suite: ?freeze_suite.Inputs,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const sealed_tool = try files.SealedFile.open(alloc, harness);
+    defer sealed_tool.close();
+    const sealed_app = try files.SealedFile.open(alloc, app);
+    defer sealed_app.close();
+    return hostSelectionSealed(allocator, sealed_app, sealed_tool, output, prepare_only, test_args, control, null);
+}
+
+fn hostSelectionSealed(
+    allocator: std.mem.Allocator,
+    sealed_app: files.SealedFile,
+    sealed_tool: files.SealedFile,
+    output: []const u8,
+    prepare_only: bool,
+    test_args: []const []const u8,
+    control: SessionControl,
+    suite: ?freeze_suite.SealedInputs,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -380,19 +396,25 @@ fn hostSelection(
         .require_owned => try Host.openOwned(alloc, prepare_only),
     };
     defer host_session.close();
+    if (suite) |sources| {
+        if (!std.mem.eql(u8, &files.hex(sealed_tool.digest), &sources.pins.harness_sha256)) return error.SandboxFreezeInputChanged;
+    }
     const layout = try Layout.create(alloc, output);
     var input = try std.fs.cwd().openDir(layout.input, .{ .no_follow = true });
     defer input.close();
 
-    const tool_bytes = try std.fs.cwd().readFileAlloc(alloc, harness, max_executable_bytes);
-    try files.writeNew(input, tool_name, tool_bytes);
-    const test_bytes = try std.fs.cwd().readFileAlloc(alloc, app, max_executable_bytes);
-    const app_hash = files.hex(files.digest(test_bytes));
-    try files.writeNew(input, test_name, test_bytes);
-    if (suite) |sources| {
-        try freeze_suite.verify(input, tool_name, sources.pins.harness_sha256);
-        try freeze_suite.stage(input, sources);
-    }
+    const mounted_tool = try sealed_tool.copyVerifiedSealed(alloc, input, layout.input, tool_name);
+    defer mounted_tool.close();
+    const app_hash = files.hex(sealed_app.digest);
+    const mounted_app = try sealed_app.copyVerifiedSealed(alloc, input, layout.input, test_name);
+    defer mounted_app.close();
+    const mounted_runners: ?[freeze_suite.steps.len]files.SealedFile = if (suite) |sources|
+        try freeze_suite.stageSealed(alloc, input, layout.input, sources)
+    else
+        null;
+    defer if (mounted_runners) |runners| {
+        for (runners) |locked| locked.close();
+    };
     const selection = try std.json.Stringify.valueAlloc(alloc, Selection{
         .executable_sha256 = &app_hash,
         .args = test_args,
@@ -402,10 +424,24 @@ fn hostSelection(
 
     try layout.configure(alloc, .smoke);
     const deadline = timeout_ms + if (suite != null) freeze_suite.timeout_ms else @as(u32, 0);
-    if (try host_session.run(GuestReport, alloc, layout, deadline)) |report| try requireGuestSuccess(report, &app_hash);
-    if (suite) |sources| {
-        try freeze_suite.verify(input, selection_name, files.hex(files.digest(selection)));
-        for (freeze_suite.steps, sources.pins.runners_sha256) |step, sha| try freeze_suite.verify(input, step.image, sha);
+    if (try host_session.run(GuestReport, alloc, layout, deadline)) |report| {
+        try requireGuestSuccess(report, &app_hash);
+        if (suite == null) {
+            var evidence_dir = try std.fs.cwd().openDir(layout.evidence, .{ .no_follow = true });
+            defer evidence_dir.close();
+            _ = try verifyAudioMuted(alloc, evidence_dir);
+        }
+        mounted_tool.verifyUnchanged() catch |err|
+            return if (err == error.ImmutableFileChanged) error.SandboxHarnessChanged else err;
+        mounted_app.verifyUnchanged() catch |err|
+            return if (err == error.ImmutableFileChanged) error.SandboxInputChanged else err;
+        if (mounted_runners) |runners| {
+            try freeze_suite.verify(input, selection_name, files.hex(files.digest(selection)));
+            for (runners) |locked| {
+                locked.verifyUnchanged() catch |err|
+                    return if (err == error.ImmutableFileChanged) error.SandboxFreezeInputChanged else err;
+            }
+        }
     }
 }
 
@@ -440,7 +476,7 @@ pub const Host = struct {
     mutex: ?win.HANDLE = null,
     require_owned_session: bool = false,
 
-    pub fn open(alloc: std.mem.Allocator, prepare_only: bool) !Host {
+    fn open(alloc: std.mem.Allocator, prepare_only: bool) !Host {
         if (prepare_only) return .{};
         const windows = try std.process.getEnvVarOwned(alloc, "SystemRoot");
         const launcher = try std.fs.path.join(alloc, &.{ windows, "System32", "WindowsSandbox.exe" });
@@ -580,8 +616,7 @@ fn requireGuestSuccess(report: GuestReport, expected_sha: ?[]const u8) !void {
         return error.SandboxTestsFailed;
     }
     const sha = report.executable_sha256 orelse return error.SandboxInputChanged;
-    if (sha.len != 64) return error.SandboxInputChanged;
-    for (sha) |byte| if (!std.ascii.isHex(byte)) return error.SandboxInputChanged;
+    if (!files.validHexDigest(sha)) return error.SandboxInputChanged;
     if (expected_sha) |expected| {
         if (!std.mem.eql(u8, sha, expected)) return error.SandboxInputChanged;
     }
@@ -601,7 +636,7 @@ fn waitForGuest(comptime Report: type, alloc: std.mem.Allocator, evidence: []con
     const deadline = @as(u64, deadline_ms) * std.time.ns_per_ms;
     while (true) {
         const data: ?[]const u8 = results.readFileAlloc(alloc, "result.json", 256 * 1024) catch |err| switch (err) {
-            error.FileNotFound => null,
+            error.FileNotFound, error.SharingViolation, error.AccessDenied => null,
             else => return err,
         };
         try stdout_tail.update(results, "stdout.txt", &stdout.interface, data != null);
@@ -632,11 +667,11 @@ fn guestRun(alloc: std.mem.Allocator, input_path: []const u8, output_path: []con
     var output = try std.fs.cwd().openDir(output_path, .{ .no_follow = true });
     defer output.close();
     const selection = try readSelection(alloc, input);
-    var expected: files.Digest = undefined;
-    if (selection.executable_sha256.len != 64) return error.InvalidExecutableDigest;
-    _ = try std.fmt.hexToBytes(&expected, selection.executable_sha256);
-    const test_bytes = try input.readFileAlloc(alloc, test_name, max_executable_bytes);
-    const observed = files.digest(test_bytes);
+    const expected = files.parseHexDigest(selection.executable_sha256) catch return error.InvalidExecutableDigest;
+    const staged_path = try std.fs.path.join(alloc, &.{ input_path, test_name });
+    const sealed_input = try files.SealedFile.open(alloc, staged_path);
+    defer sealed_input.close();
+    const observed = sealed_input.digest;
     if (!std.mem.eql(u8, &expected, &observed)) return error.SandboxInputChanged;
     try silenceGuest(alloc, input_path, output_path, output);
 
@@ -644,21 +679,23 @@ fn guestRun(alloc: std.mem.Allocator, input_path: []const u8, output_path: []con
     const work_path = try files.newDirectory(alloc, tmp, "ChatPaletteTest-");
     var work = try std.fs.cwd().openDir(work_path, .{ .no_follow = true });
     defer work.close();
-    try files.writeNew(work, test_name, test_bytes);
-    const test_path = try std.fs.path.join(alloc, &.{ work_path, test_name });
-    const freeze_app = if (selection.freeze != null) try files.openImmutable(alloc, test_path) else null;
-    defer if (freeze_app) |locked| locked.close();
+    const locked_app = try sealed_input.copyVerifiedSealed(alloc, work, work_path, test_name);
+    defer locked_app.close();
     if (selection.freeze) |pins| {
         if (selection.args.len != 1 or !std.mem.eql(u8, selection.args[0], "--smoke")) return error.InvalidFreezeSmokeArguments;
-        try freeze_suite.verify(work, test_name, files.hex(expected));
-        try freeze_suite.run(alloc, input, work, work_path, output, output_path, test_path, pins);
+        try freeze_suite.run(alloc, input, work, work_path, output, output_path, locked_app.path, pins);
     }
     const argv = try alloc.alloc([]const u8, selection.args.len + 1);
-    argv[0] = test_path;
+    argv[0] = locked_app.path;
     @memcpy(argv[1..], selection.args);
     const result = try process.run(alloc, argv, work_path, output, timeout_ms);
-    const final = try files.readDigest(work, test_name);
-    const input_matches = std.mem.eql(u8, &observed, &final);
+    const input_matches = blk: {
+        locked_app.verifyUnchanged() catch |err| {
+            if (err == error.ImmutableFileChanged) break :blk false;
+            return err;
+        };
+        break :blk true;
+    };
     return .{
         .passed = result.passed() and input_matches,
         .result = result,
@@ -688,12 +725,25 @@ test "Sandbox configuration quotes host path XML and invokes the Zig guest" {
     defer std.testing.allocator.free(xml);
     try std.testing.expect(std.mem.indexOf(u8, xml, "C:\\x &amp; y\\input") != null);
     try std.testing.expect(std.mem.indexOf(u8, xml, "ChatPaletteTools.exe sandbox-guest") != null);
-    try std.testing.expect(std.mem.indexOf(u8, xml, "powershell") == null);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(xml, "powershell") == null);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(xml, "pwsh") == null);
 
     const browser_xml = try config(std.testing.allocator, "C:\\sandbox\\input", "C:\\sandbox\\logs", .browser);
     defer std.testing.allocator.free(browser_xml);
     try std.testing.expect(std.mem.indexOf(u8, browser_xml, "<Networking>Disable</Networking>") != null);
     try std.testing.expect(std.mem.indexOf(u8, browser_xml, "ChatPaletteTools.exe sandbox-browser-guest") != null);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(browser_xml, "powershell") == null);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(browser_xml, "pwsh") == null);
+
+    const package_xml = try config(std.testing.allocator, "C:\\sandbox\\input", "C:\\sandbox\\logs", .{ .package = .{
+        .archive = files.digest("archive"),
+        .harness = files.digest("harness"),
+        .controller = files.digest("controller"),
+    } });
+    defer std.testing.allocator.free(package_xml);
+    try std.testing.expect(std.mem.indexOf(u8, package_xml, "ChatPaletteTools.exe sandbox-package-guest") != null);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(package_xml, "powershell") == null);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(package_xml, "pwsh") == null);
 }
 
 test "Sandbox preflight detects an existing VM after the client closes" {
@@ -771,11 +821,11 @@ test "Sandbox prepares the selected harness and rejects modified guest input" {
     defer alloc.free(output);
     try files.writeNew(temporary.dir, "SyntheticApp.exe", "app fixture");
     try files.writeNew(temporary.dir, "SyntheticHarness.exe", "harness fixture");
-    try hostWithHarness(alloc, app, harness, output, true, &.{ "--smoke", "with space" }, .require_owned);
+    try hostSelection(alloc, app, harness, output, true, &.{ "--smoke", "with space" }, .require_owned);
     try std.testing.expectEqual(files.digest("app fixture"), try files.readDigest(temporary.dir, "prepared/input/ChatPaletteTest.exe"));
     try std.testing.expectEqual(files.digest("harness fixture"), try files.readDigest(temporary.dir, "prepared/input/ChatPaletteTools.exe"));
     try std.testing.expectError(error.FileNotFound, temporary.dir.access("prepared/results/result.json", .{}));
-    try std.testing.expectError(error.PathAlreadyExists, hostWithHarness(alloc, app, harness, output, true, &.{"--smoke"}, .allow_manual));
+    try std.testing.expectError(error.PathAlreadyExists, hostSelection(alloc, app, harness, output, true, &.{"--smoke"}, .allow_manual));
 
     const input = try std.fs.path.join(alloc, &.{ output, "input" });
     defer alloc.free(input);
@@ -821,14 +871,24 @@ test "freeze prepares pinned desktop runners without launching a guest or writin
     const harness = try std.fs.path.join(alloc, &.{ root, "controller" });
     try files.writeNew(temp.dir, "product", "app fixture");
     try files.writeNew(temp.dir, "controller", "tool fixture");
-    var suite: freeze_suite.Inputs = undefined;
+    const sealed_app = try files.SealedFile.open(alloc, app);
+    defer sealed_app.close();
+    const sealed_harness = try files.SealedFile.open(alloc, harness);
+    defer sealed_harness.close();
+    var runners: [freeze_suite.steps.len]?files.SealedFile = @splat(null);
+    defer for (runners) |item| {
+        if (item) |sealed| sealed.close();
+    };
+    var suite: freeze_suite.SealedInputs = undefined;
     suite.pins.harness_sha256 = files.hex(files.digest("tool fixture"));
-    for (freeze_suite.steps, &suite.paths, &suite.pins.runners_sha256) |step, *path, *sha| {
+    for (freeze_suite.steps, &runners, &suite.runners, &suite.pins.runners_sha256) |step, *slot, *sealed_out, *sha| {
         try files.writeNew(temp.dir, step.image, step.name);
-        path.* = try std.fs.path.join(alloc, &.{ root, step.image });
+        const runner = try files.SealedFile.open(alloc, try std.fs.path.join(alloc, &.{ root, step.image }));
+        slot.* = runner;
+        sealed_out.* = runner;
         sha.* = files.hex(files.digest(step.name));
     }
-    try hostFreeze(alloc, app, harness, try std.fs.path.join(alloc, &.{ root, "prepared" }), true, suite);
+    try hostFreezeSealed(alloc, sealed_app, sealed_harness, try std.fs.path.join(alloc, &.{ root, "prepared" }), true, suite);
     var mounted = try temp.dir.openDir("prepared/input", .{});
     defer mounted.close();
     const selected = try readSelection(alloc, mounted);
@@ -840,6 +900,20 @@ test "freeze prepares pinned desktop runners without launching a guest or writin
     try std.testing.expectError(error.FileNotFound, temp.dir.access("prepared/results/unit-app/result.json", .{}));
     try std.testing.expectError(error.FileNotFound, temp.dir.access("prepared/results/result.json", .{}));
     suite.pins.runners_sha256[1] = files.hex(files.digest("another build"));
-    try std.testing.expectError(error.SandboxFreezeInputChanged, hostFreeze(alloc, app, harness, try std.fs.path.join(alloc, &.{ root, "wrong" }), true, suite));
+    try std.testing.expectError(error.SandboxFreezeInputChanged, hostFreezeSealed(alloc, sealed_app, sealed_harness, try std.fs.path.join(alloc, &.{ root, "wrong" }), true, suite));
     try std.testing.expectError(error.FileNotFound, temp.dir.access("wrong/tests.wsb", .{}));
+}
+
+test "verifyAudioMuted requires muted_outputs > 0" {
+    const alloc = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try std.testing.expectError(error.FileNotFound, verifyAudioMuted(alloc, temp.dir));
+    try files.writeNew(temp.dir, "audio.json", "{\"muted_outputs\":0}");
+    try std.testing.expectError(error.SandboxAudioMuteUnverified, verifyAudioMuted(alloc, temp.dir));
+    try temp.dir.deleteFile("audio.json");
+    try files.writeNew(temp.dir, "audio.json", "{\"muted_outputs\":1}");
+    const bytes = try verifyAudioMuted(alloc, temp.dir);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("{\"muted_outputs\":1}", bytes);
 }

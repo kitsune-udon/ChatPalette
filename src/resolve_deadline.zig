@@ -1,13 +1,13 @@
 const std = @import("std");
+const spec_constants = @import("spec_constants");
+const win_abi_core = @import("win_abi_core");
 
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
-
-pub const total_ms = 8000;
-pub const reply_reserve_ms = 750;
+pub const total_ms = spec_constants.worker_default_deadline_ms;
+pub const reply_reserve_ms = spec_constants.resolve_reply_reserve_ms;
 
 /// Both processes use the Windows uptime clock, including time spent in transit.
 pub fn now() u64 {
-    return GetTickCount64();
+    return win_abi_core.GetTickCount64();
 }
 
 pub fn remaining(deadline: u64, current: u64) u64 {

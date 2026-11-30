@@ -1,12 +1,12 @@
 const std = @import("std");
-const windows = @import("win.zig");
+const windows = @import("desktop_win");
 const layout_mod = @import("layout.zig");
 const win = windows.api;
 
-pub const wm_focus_changed = win.WM_APP + 55;
-pub const wm_reflow = win.WM_APP + 56;
+const wm_focus_changed = windows.app_msg.viewport_focus_changed;
+const wm_reflow = windows.app_msg.viewport_reflow;
 
-pub fn minimumTrack(window: win.HWND, dpi: windows.Dpi, limits: *win.MINMAXINFO) void {
+fn minimumTrack(window: win.HWND, dpi: windows.Dpi, limits: *win.MINMAXINFO) void {
     // The legacy minimum is a DPI-scaled client size. Its outer frame
     // should stay fixed while the viewport's scrollbars appear or disappear.
     const client = dpi.pixels(160);
@@ -27,14 +27,76 @@ fn trackAxis(requested: i32, system_minimum: i32, system_maximum: i32, work_area
     return @max(system_minimum, @min(requested, ceiling));
 }
 
-pub fn trackFocus(child: win.HWND, parent: win.HWND, styles: win.DWORD) !void {
+fn trackFocus(child: win.HWND, parent: win.HWND, styles: win.DWORD) !void {
     if (styles & win.WS_TABSTOP == 0) return;
-    if (win.SetWindowSubclass(child, focusProcedure, 1, windows.number(parent)) == 0) return error.TrackViewportFocus;
+    if (windows.SetWindowSubclass(child, focusProcedure, 1, windows.number(parent)) == 0) return error.TrackViewportFocus;
+}
+
+pub const static_class = windows.wide("STATIC");
+pub const edit_class = windows.wide("EDIT");
+pub const button_class = windows.wide("BUTTON");
+pub const combo_class = windows.wide("COMBOBOX");
+
+inline fn resolveControlId(id: anytype) u16 {
+    const T = @TypeOf(id);
+    if (T == @TypeOf(null)) return 0;
+    return switch (@typeInfo(T)) {
+        .optional => if (id) |v| resolveControlId(v) else 0,
+        .@"enum" => @intFromEnum(id),
+        .int, .comptime_int => @intCast(id),
+        else => @compileError("unsupported control id type: " ++ @typeName(T)),
+    };
+}
+
+/// Non-generic child control creation core shared across all desktop screens (zero monomorphizations).
+pub fn createControlRaw(parent: win.HWND, kind: [:0]const u16, caption: [:0]const u16, styles: win.DWORD, id: u16, visible: bool) !win.HWND {
+    const hwnd = if (visible)
+        windows.createChildControlWide(parent, kind, caption, styles, id)
+    else
+        windows.createChildControlWideHidden(parent, kind, caption, styles, id);
+    if (hwnd == null) return error.CreateDesktopControl;
+    try trackFocus(hwnd, parent, styles);
+    return hwnd;
+}
+
+pub fn createControlUtf8Raw(parent: win.HWND, kind: [:0]const u16, caption: []const u8, styles: win.DWORD, id: u16) !win.HWND {
+    var stack = std.heap.stackFallback(512, windows.heap);
+    const scratch = stack.get();
+    const wide_text = try std.unicode.utf8ToUtf16LeAllocZ(scratch, caption);
+    defer scratch.free(wide_text);
+    return createControlRaw(parent, kind, wide_text, styles, id, true);
+}
+
+pub inline fn createControlWide(parent: win.HWND, kind: [:0]const u16, caption: [:0]const u16, styles: win.DWORD, id: anytype) !win.HWND {
+    return createControlRaw(parent, kind, caption, styles, resolveControlId(id), true);
+}
+
+pub inline fn createControlHidden(parent: win.HWND, comptime kind: []const u8, comptime caption: []const u8, styles: win.DWORD, id: anytype) !win.HWND {
+    return createControlRaw(parent, windows.wide(kind), windows.wide(caption), styles, resolveControlId(id), false);
+}
+
+pub inline fn createControl(parent: win.HWND, comptime kind: []const u8, comptime caption: []const u8, styles: win.DWORD, id: anytype) !win.HWND {
+    return createControlRaw(parent, windows.wide(kind), windows.wide(caption), styles, resolveControlId(id), true);
+}
+
+pub inline fn createControlUtf8(parent: win.HWND, comptime kind: []const u8, caption: []const u8, styles: win.DWORD, id: anytype) !win.HWND {
+    return createControlUtf8Raw(parent, windows.wide(kind), caption, styles, resolveControlId(id));
+}
+
+fn isReadOnlyMultilineEdit(child: win.HWND) bool {
+    const style: u32 = @bitCast(win.GetWindowLongW(child, win.GWL_STYLE));
+    if (style & (win.ES_MULTILINE | win.ES_READONLY) != (win.ES_MULTILINE | win.ES_READONLY)) return false;
+    var class_name: [16]u16 = undefined;
+    const len = win.GetClassNameW(child, &class_name, class_name.len);
+    return len == 4 and std.os.windows.eqlIgnoreCaseWTF16(class_name[0..4], windows.wide("Edit"));
 }
 
 fn focusProcedure(child: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM, id: usize, parent: usize) callconv(.winapi) win.LRESULT {
-    if (message == win.WM_NCDESTROY) _ = win.RemoveWindowSubclass(child, focusProcedure, id);
-    const result = win.DefSubclassProc(child, message, wparam, lparam);
+    if (message == win.WM_NCDESTROY) _ = windows.RemoveWindowSubclass(child, focusProcedure, id);
+    const result = windows.DefSubclassProc(child, message, wparam, lparam);
+    if (message == win.WM_GETDLGCODE and (wparam == win.VK_TAB or wparam == win.VK_RETURN) and lparam != 0 and isReadOnlyMultilineEdit(child)) {
+        return result & ~@as(win.LRESULT, win.DLGC_WANTALLKEYS | win.DLGC_WANTTAB);
+    }
     if (message == win.WM_SETFOCUS and win.GetFocus() == child)
         _ = win.SendMessageW(@ptrFromInt(parent), wm_focus_changed, 0, 0);
     return result;
@@ -53,7 +115,11 @@ pub const Viewport = struct {
     batch: win.HDWP = null,
     const Position = struct { x: i32, y: i32 };
 
-    pub fn arrange(self: *Viewport, window: win.HWND, owner: anytype, comptime draw: fn (@TypeOf(owner)) void) void {
+    pub fn arrange(self: *Viewport, window: win.HWND, ctx: *anyopaque, draw: *const fn (*anyopaque) void) void {
+        self.arrangeWithCapacity(window, 24, ctx, draw);
+    }
+
+    pub fn arrangeWithCapacity(self: *Viewport, window: win.HWND, capacity: c_int, ctx: *anyopaque, draw: *const fn (*anyopaque) void) void {
         if (self.owner != window) self.* = .{ .owner = window };
         if (self.updating) {
             self.repaint = true;
@@ -69,8 +135,8 @@ pub const Viewport = struct {
             }
             var before: win.RECT = undefined;
             const measured = win.GetWindowRect(window, &before) != 0;
-            self.batch = win.BeginDeferWindowPos(32);
-            draw(owner);
+            self.batch = win.BeginDeferWindowPos(capacity);
+            draw(ctx);
             if (self.batch) |hdwp| {
                 _ = win.EndDeferWindowPos(hdwp);
                 self.batch = null;
@@ -94,10 +160,73 @@ pub const Viewport = struct {
         if (self.repaint and !self.posted) self.posted = win.PostMessageW(window, wm_reflow, 0, 0) != 0;
     }
 
-    pub fn takeReflow(self: *Viewport, window: win.HWND) bool {
+    fn takeReflow(self: *Viewport, window: win.HWND) bool {
         if (!self.posted or self.owner != window) return false;
         self.posted = false;
         return self.repaint;
+    }
+
+    pub fn handleMessage(
+        self: *Viewport,
+        hwnd: win.HWND,
+        message: win.UINT,
+        wparam: win.WPARAM,
+        lparam: win.LPARAM,
+        dpi: windows.Dpi,
+        track_minimum: bool,
+        ctx: *anyopaque,
+        resize_fn: ?*const fn (*anyopaque) void,
+    ) bool {
+        switch (message) {
+            win.WM_SIZE => {
+                if (!self.updating and wparam != win.SIZE_MINIMIZED) {
+                    const revision = self.scroll_revision;
+                    if (resize_fn) |cb| cb(ctx);
+                    if (revision == self.scroll_revision and self.revealFocus(hwnd)) {
+                        if (resize_fn) |cb| cb(ctx);
+                    }
+                }
+                return true;
+            },
+            wm_reflow => {
+                if (self.takeReflow(hwnd)) {
+                    if (resize_fn) |cb| cb(ctx);
+                }
+                return true;
+            },
+            wm_focus_changed => {
+                if (self.revealFocus(hwnd)) {
+                    if (resize_fn) |cb| cb(ctx);
+                }
+                return true;
+            },
+            win.WM_GETMINMAXINFO => {
+                if (!track_minimum) return false;
+                const limits: *win.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lparam)));
+                minimumTrack(hwnd, dpi, limits);
+                return true;
+            },
+            win.WM_HSCROLL, win.WM_VSCROLL => {
+                if (lparam != 0) return false;
+                const bar: c_int = if (message == win.WM_HSCROLL) win.SB_HORZ else win.SB_VERT;
+                if (self.scroll(hwnd, bar, wparam, dpi)) {
+                    if (resize_fn) |cb| cb(ctx);
+                }
+                return true;
+            },
+            win.WM_MOUSEWHEEL => {
+                if (self.wheel(hwnd, wparam, dpi)) {
+                    if (resize_fn) |cb| cb(ctx);
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    pub fn revealFocusErased(ctx: *anyopaque, hwnd: win.HWND) bool {
+        const self: *Viewport = @ptrCast(@alignCast(ctx));
+        return self.revealFocus(hwnd);
     }
 
     fn acceptScroll(self: *Viewport, destination: Position, changed: bool) bool {
@@ -131,12 +260,12 @@ pub const Viewport = struct {
             .height = client.bottom + if (style & win.WS_HSCROLL != 0) horizontal else @as(i32, 0),
         };
         const visible, const content = measure(dpi, available, normal, compact, vertical, horizontal);
-        setBar(window, win.SB_HORZ, &self.x, visible.width, content.width);
-        setBar(window, win.SB_VERT, &self.y, visible.height, content.height);
+        setBar(window, style, win.SB_HORZ, &self.x, visible.width, content.width);
+        setBar(window, style, win.SB_VERT, &self.y, visible.height, content.height);
         return content;
     }
 
-    pub fn place(self: *Viewport, dpi: windows.Dpi, hwnd: win.HWND, x: i32, y: i32, width: i32, height: i32) void {
+    fn place(self: *Viewport, dpi: windows.Dpi, hwnd: win.HWND, x: i32, y: i32, width: i32, height: i32) void {
         if (hwnd == null) return;
         const left = dpi.pixels(x);
         const top = dpi.pixels(y);
@@ -180,12 +309,11 @@ pub const Viewport = struct {
         return self.acceptScroll(destination, changed);
     }
 
-    pub fn wheel(self: *Viewport, window: win.HWND, wparam: win.WPARAM) bool {
+    pub fn wheel(self: *Viewport, window: win.HWND, wparam: win.WPARAM, dpi: windows.Dpi) bool {
         const info = scrollInfo(window, win.SB_VERT) orelse return false;
-        // Match the legacy viewport: one wheel notch is 96 client pixels.
         const delta: i16 = @bitCast(windows.high(wparam));
         var destination = self.scrollPosition();
-        const changed = moveOffset(&destination.y, info, destination.y - win.MulDiv(delta, 96, win.WHEEL_DELTA));
+        const changed = moveOffset(&destination.y, info, destination.y - win.MulDiv(delta, dpi.pixels(96), win.WHEEL_DELTA));
         return self.acceptScroll(destination, changed);
     }
 
@@ -200,6 +328,10 @@ pub const Viewport = struct {
     }
 
     fn revealFocusNow(self: *Viewport, window: win.HWND) bool {
+        if (self.x == 0 and self.y == 0) {
+            const style: u32 = @bitCast(win.GetWindowLongW(window, win.GWL_STYLE));
+            if ((style & (win.WS_HSCROLL | win.WS_VSCROLL)) == 0) return false;
+        }
         const focus = win.GetFocus();
         if (focus == null or win.IsChild(window, focus) == 0) return false;
         var child: win.RECT = undefined;
@@ -213,8 +345,19 @@ pub const Viewport = struct {
         return dx != 0 or dy != 0;
     }
 
-    fn setBar(window: win.HWND, bar: c_int, offset: *i32, visible: i32, content: i32) void {
+    fn setBar(window: win.HWND, style: u32, bar: c_int, offset: *i32, visible: i32, content: i32) void {
         offset.* = std.math.clamp(offset.*, 0, content - visible);
+        const style_flag: u32 = if (bar == win.SB_HORZ) win.WS_HSCROLL else win.WS_VSCROLL;
+        const currently_shown = (style & style_flag) != 0;
+        const needs_bar = content > visible;
+        if (!currently_shown and !needs_bar) return;
+        if (scrollInfo(window, bar)) |existing| {
+            if (currently_shown == needs_bar and
+                existing.nMin == 0 and
+                existing.nMax == content - 1 and
+                existing.nPage == @as(win.UINT, @intCast(visible)) and
+                existing.nPos == offset.*) return;
+        }
         var info = std.mem.zeroes(win.SCROLLINFO);
         info.cbSize = @sizeOf(win.SCROLLINFO);
         info.fMask = win.SIF_RANGE | win.SIF_PAGE | win.SIF_POS;
@@ -267,6 +410,7 @@ fn revealOffset(near: i32, far: i32, extent: i32) i32 {
 }
 
 test "one scrollbar reserves space for the other only when necessary" {
+    try @import("test_mode.zig").requireHeadless();
     const minimum: Viewport.Size = .{ .width = 344, .height = 405 };
     try std.testing.expectEqual(Viewport.Size{ .width = 343, .height = 388 }, pageSize(.{ .width = 360, .height = 405 - 1 }, minimum, 17, 16));
     try std.testing.expectEqual(Viewport.Size{ .width = 360, .height = 405 }, pageSize(.{ .width = 360, .height = 405 }, minimum, 17, 16));
@@ -274,6 +418,7 @@ test "one scrollbar reserves space for the other only when necessary" {
 }
 
 test "desktop DPI scales compact viewport thresholds and scrollbar pages once" {
+    try @import("test_mode.zig").requireHeadless();
     const dpi: windows.Dpi = .{ .value = 144 };
     const normal: Viewport.Size = .{ .width = 344, .height = 373 };
     const compact: Viewport.Compact = .{ .below_width = 535, .minimum_height = 405 };
@@ -288,6 +433,7 @@ test "desktop DPI scales compact viewport thresholds and scrollbar pages once" {
 }
 
 test "viewport minimum track preserves the OS floor and respects the available ceiling" {
+    try @import("test_mode.zig").requireHeadless();
     try std.testing.expectEqual(@as(i32, 192), trackAxis(192, 100, 1400, 1000));
     try std.testing.expectEqual(@as(i32, 212), trackAxis(192, 212, 1400, 1000));
     try std.testing.expectEqual(@as(i32, 180), trackAxis(192, 100, 180, 1000));

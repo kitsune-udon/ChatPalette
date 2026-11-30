@@ -6,13 +6,22 @@ const maximum_message = 1024 * 1024;
 
 pub const fixture_url = "https://www.youtube.com/watch?v=ZigTest0001&fixture=Native";
 const html = @import("page.zig").html;
+var html_base64_buf: [std.base64.standard.Encoder.calcSize(html.len)]u8 = undefined;
+var html_base64_ready = false;
+
+fn encodedHtml() []const u8 {
+    if (!html_base64_ready) {
+        _ = std.base64.standard.Encoder.encode(&html_base64_buf, html);
+        html_base64_ready = true;
+    }
+    return &html_base64_buf;
+}
 
 pub const Page = struct {
     allocator: std.mem.Allocator,
     session: sdk.HINTERNET,
     connection: sdk.HINTERNET,
     socket: sdk.HINTERNET,
-    base64: []u8,
     port: u16,
     target_id: [32]u8,
     next_id: i64 = 0,
@@ -44,14 +53,11 @@ pub const Page = struct {
         if (try status(upgrade) != 101) return error.DevToolsUpgrade;
         const socket = sdk.WinHttpWebSocketCompleteUpgrade(upgrade, 0) orelse return error.DevToolsUpgrade;
         errdefer _ = sdk.WinHttpCloseHandle(socket);
-        const base64 = try allocator.alloc(u8, std.base64.standard.Encoder.calcSize(html.len));
-        _ = std.base64.standard.Encoder.encode(base64, html);
         return .{
             .allocator = allocator,
             .session = session,
             .connection = connection,
             .socket = socket,
-            .base64 = base64,
             .port = port,
             .target_id = path[path.len - 32 ..][0..32].*,
         };
@@ -61,7 +67,6 @@ pub const Page = struct {
         _ = sdk.WinHttpCloseHandle(self.socket);
         _ = sdk.WinHttpCloseHandle(self.connection);
         _ = sdk.WinHttpCloseHandle(self.session);
-        self.allocator.free(self.base64);
     }
 
     pub fn navigate(self: *Page) !void {
@@ -116,7 +121,8 @@ pub const Page = struct {
         const id = try self.send(method, parameters);
         var count: usize = 0;
         while (count < 256) : (count += 1) {
-            const bytes = try self.read(alloc);
+            const bytes = try self.read(self.allocator);
+            defer self.allocator.free(bytes);
             const message = try std.json.parseFromSliceLeaky(Value, alloc, bytes, .{ .allocate = .alloc_always });
             if (get(message, "id") == .integer and get(message, "id").integer == id) {
                 if (get(message, "error") != .null) return error.DevToolsCommand;
@@ -135,7 +141,7 @@ pub const Page = struct {
             _ = try self.send("Fetch.fulfillRequest", .{
                 .requestId = id,
                 .responseCode = @as(u16, 200),
-                .body = self.base64,
+                .body = encodedHtml(),
                 .responseHeaders = .{
                     .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
                     .{ .name = "Cache-Control", .value = "no-store" },
@@ -245,11 +251,11 @@ fn shouldFulfill(resource: []const u8, method: []const u8, url: []const u8) bool
     return equal(resource, "Document") and equal(method, "GET") and equal(url, fixture_url);
 }
 
-pub fn get(value: Value, key: []const u8) Value {
+fn get(value: Value, key: []const u8) Value {
     return if (value == .object) value.object.get(key) orelse .null else .null;
 }
 
-pub fn string(value: Value, key: []const u8) []const u8 {
+fn string(value: Value, key: []const u8) []const u8 {
     const item = get(value, key);
     return if (item == .string) item.string else "";
 }

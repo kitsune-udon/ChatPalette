@@ -36,19 +36,37 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-fn checkNames(entries: []const Entry) !void {
-    if (entries.len >= std.math.maxInt(u16)) return error.TooManyEntries;
-    for (entries, 0..) |entry, index| {
-        if (!validName(entry.name)) return error.InvalidEntryPath;
-        for (entries[0..index]) |previous| {
-            if (std.ascii.eqlIgnoreCase(entry.name, previous.name)) return error.DuplicateEntry;
+const AsciiCaseContext = struct {
+    pub fn hash(_: AsciiCaseContext, key: []const u8) u32 {
+        var h: u32 = 2166136261;
+        for (key) |byte| {
+            h ^= std.ascii.toLower(byte);
+            h *%= 16777619;
         }
+        return h;
+    }
+
+    pub fn eql(_: AsciiCaseContext, a: []const u8, b: []const u8, _: usize) bool {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
+const AsciiCaseSet = std.ArrayHashMapUnmanaged([]const u8, void, AsciiCaseContext, true);
+
+fn checkNames(allocator: std.mem.Allocator, entries: []const Entry) !void {
+    if (entries.len >= std.math.maxInt(u16)) return error.TooManyEntries;
+    var seen: AsciiCaseSet = .{};
+    defer seen.deinit(allocator);
+    try seen.ensureTotalCapacity(allocator, entries.len);
+    for (entries) |entry| {
+        if (!validName(entry.name)) return error.InvalidEntryPath;
+        if ((try seen.getOrPut(allocator, entry.name)).found_existing) return error.DuplicateEntry;
     }
 }
 
 /// Emit stored ZIP entries with stable timestamps and flat, portable separators.
 pub fn create(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []const Entry) !void {
-    try checkNames(entries);
+    try checkNames(allocator, entries);
     const headers = try allocator.alloc(EntryHeader, entries.len);
     defer allocator.free(headers);
     var cursor: u64 = 0;
@@ -117,7 +135,7 @@ pub fn create(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []cons
 }
 
 pub fn makeManifest(allocator: std.mem.Allocator, entries: []const Entry) ![]u8 {
-    try checkNames(entries);
+    try checkNames(allocator, entries);
     var builder = std.Io.Writer.Allocating.init(allocator);
     errdefer builder.deinit();
     for (entries) |entry| {
@@ -135,13 +153,12 @@ const Check = struct {
 fn addCheck(
     allocator: std.mem.Allocator,
     expected: *std.StringArrayHashMapUnmanaged(Check),
+    seen_ci: *AsciiCaseSet,
     name: []const u8,
     digest: files.Digest,
 ) !void {
     if (!validName(name)) return error.InvalidEntryPath;
-    for (expected.keys()) |previous| {
-        if (std.ascii.eqlIgnoreCase(previous, name)) return error.DuplicateEntry;
-    }
+    if ((try seen_ci.getOrPut(allocator, name)).found_existing) return error.DuplicateEntry;
     try expected.put(allocator, name, .{ .digest = digest });
 }
 
@@ -149,15 +166,29 @@ fn expectedEntries(allocator: std.mem.Allocator, manifest: []const u8) !std.Stri
     if (!std.mem.endsWith(u8, manifest, "\r\n")) return error.InvalidManifest;
     var expected: std.StringArrayHashMapUnmanaged(Check) = .{};
     errdefer expected.deinit(allocator);
+    var seen_ci: AsciiCaseSet = .{};
+    defer seen_ci.deinit(allocator);
     var lines = std.mem.splitSequence(u8, manifest[0 .. manifest.len - 2], "\r\n");
     while (lines.next()) |line| {
         if (line.len < 67 or !std.mem.eql(u8, line[64..66], "  ")) return error.InvalidManifest;
         var digest: files.Digest = undefined;
         _ = try std.fmt.hexToBytes(&digest, line[0..64]);
-        try addCheck(allocator, &expected, line[66..], digest);
+        try addCheck(allocator, &expected, &seen_ci, line[66..], digest);
     }
-    try addCheck(allocator, &expected, manifest_name, files.digest(manifest));
+    try addCheck(allocator, &expected, &seen_ci, manifest_name, files.digest(manifest));
     return expected;
+}
+
+const PlannedEntry = struct {
+    name: []const u8,
+    uncompressed_size: u64,
+    crc32: u32,
+    expected_digest: files.Digest,
+};
+
+fn readExact(file: std.fs.File, dest: []u8) !void {
+    const read = try file.readAll(dest);
+    if (read != dest.len) return error.UnexpectedArchiveData;
 }
 
 /// Compare names and SHA-256 against the original manifest using a single open file.
@@ -165,7 +196,7 @@ fn expectedEntries(allocator: std.mem.Allocator, manifest: []const u8) !std.Stri
 pub fn verify(allocator: std.mem.Allocator, file: std.fs.File, manifest: []const u8) !files.Digest {
     var expected = try expectedEntries(allocator, manifest);
     defer expected.deinit(allocator);
-    var buffer: [8192]u8 = undefined;
+    var buffer: [16 * 1024]u8 = undefined;
     var reader = file.reader(&buffer);
     const archive_size = try reader.getSize();
     if (archive_size < @sizeOf(zip.EndRecord)) return error.UnexpectedArchiveData;
@@ -178,6 +209,9 @@ pub fn verify(allocator: std.mem.Allocator, file: std.fs.File, manifest: []const
     if (iter.cd_record_count != expected.count()) return error.WrongEntryCount;
     if (archive_size != iter.cd_zip_offset + iter.cd_size + @sizeOf(zip.EndRecord)) return error.UnexpectedArchiveData;
 
+    const planned = try allocator.alloc(PlannedEntry, expected.count());
+    defer allocator.free(planned);
+    var count_planned: usize = 0;
     var local_end: u64 = 0;
     while (try iter.next()) |entry| {
         if (entry.compression_method != .store or entry.compressed_size != entry.uncompressed_size or
@@ -190,47 +224,133 @@ pub fn verify(allocator: std.mem.Allocator, file: std.fs.File, manifest: []const
         const name = name_buf[0..entry.filename_len];
         try reader.seekTo(entry.header_zip_offset + @sizeOf(zip.CentralDirectoryFileHeader));
         try reader.interface.readSliceAll(name);
-        const check = expected.getPtr(name) orelse return error.UnexpectedEntry;
-        if (check.seen) return error.DuplicateEntry;
-        check.seen = true;
-
-        try reader.seekTo(entry.file_offset);
-        const header = try reader.interface.takeStruct(zip.LocalFileHeader, .little);
-        if (!std.mem.eql(u8, &header.signature, &zip.local_file_header_sig) or
-            header.compression_method != .store or header.extra_len != 0 or
-            @as(u16, @bitCast(header.flags)) != utf8_flag or
-            header.filename_len != entry.filename_len or
-            header.compressed_size != entry.compressed_size or
-            header.uncompressed_size != entry.uncompressed_size or header.crc32 != entry.crc32)
-        {
-            return error.InconsistentLocalHeader;
-        }
-        var local_name_buf: [512]u8 = undefined;
-        try reader.interface.readSliceAll(local_name_buf[0..name.len]);
-        if (!std.mem.eql(u8, name, local_name_buf[0..name.len])) return error.InconsistentLocalHeader;
+        const found = expected.getEntry(name) orelse return error.UnexpectedEntry;
+        if (found.value_ptr.seen) return error.DuplicateEntry;
+        found.value_ptr.seen = true;
         local_end = entry.file_offset + @sizeOf(zip.LocalFileHeader) + @as(u64, entry.filename_len) + entry.uncompressed_size;
         if (local_end > iter.cd_zip_offset) return error.TruncatedEntry;
-        var sha = std.crypto.hash.sha2.Sha256.init(.{});
-        var crc = std.hash.Crc32.init();
-        var data_buffer: [64 * 1024]u8 = undefined;
-        var remaining = entry.uncompressed_size;
-        while (remaining != 0) {
-            const count: usize = @intCast(@min(remaining, data_buffer.len));
-            const data = data_buffer[0..count];
-            try reader.interface.readSliceAll(data);
-            sha.update(data);
-            crc.update(data);
-            remaining -= count;
-        }
-        const actual = sha.finalResult();
-        if (!std.mem.eql(u8, &actual, &check.digest) or crc.final() != entry.crc32) return error.EntryHashMismatch;
+        planned[count_planned] = .{
+            .name = found.key_ptr.*,
+            .uncompressed_size = entry.uncompressed_size,
+            .crc32 = entry.crc32,
+            .expected_digest = found.value_ptr.digest,
+        };
+        count_planned += 1;
     }
     if (local_end != iter.cd_zip_offset) return error.UnexpectedArchiveData;
     for (expected.values()) |check| {
         if (!check.seen) return error.MissingEntry;
     }
+
+    // Sequential single-pass verification from offset 0 through EndRecord using the single 64 KiB buffer.
     try file.seekTo(0);
-    return files.fileDigest(file);
+    var archive_sha = std.crypto.hash.sha2.Sha256.init(.{});
+    for (planned[0..count_planned]) |item| {
+        var raw_local_header: [@sizeOf(zip.LocalFileHeader)]u8 = undefined;
+        try readExact(file, &raw_local_header);
+        const header: zip.LocalFileHeader = std.mem.bytesToValue(zip.LocalFileHeader, &raw_local_header);
+        if (!std.mem.eql(u8, &header.signature, &zip.local_file_header_sig) or
+            header.compression_method != .store or header.extra_len != 0 or
+            @as(u16, @bitCast(header.flags)) != utf8_flag or
+            header.filename_len != item.name.len or
+            header.compressed_size != item.uncompressed_size or
+            header.uncompressed_size != item.uncompressed_size or header.crc32 != item.crc32)
+        {
+            return error.InconsistentLocalHeader;
+        }
+        var local_name_buf: [512]u8 = undefined;
+        try readExact(file, local_name_buf[0..item.name.len]);
+        if (!std.mem.eql(u8, item.name, local_name_buf[0..item.name.len])) return error.InconsistentLocalHeader;
+        archive_sha.update(&raw_local_header);
+        archive_sha.update(local_name_buf[0..item.name.len]);
+
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        var crc = std.hash.Crc32.init();
+        var remaining = item.uncompressed_size;
+        while (remaining != 0) {
+            const count: usize = @intCast(@min(remaining, buffer.len));
+            const data = buffer[0..count];
+            try readExact(file, data);
+            sha.update(data);
+            archive_sha.update(data);
+            crc.update(data);
+            remaining -= count;
+        }
+        const actual = sha.finalResult();
+        if (!std.mem.eql(u8, &actual, &item.expected_digest) or crc.final() != item.crc32) return error.EntryHashMismatch;
+    }
+    var tail_remaining = archive_size - iter.cd_zip_offset;
+    while (tail_remaining != 0) {
+        const count: usize = @intCast(@min(tail_remaining, buffer.len));
+        const chunk = buffer[0..count];
+        try readExact(file, chunk);
+        archive_sha.update(chunk);
+        tail_remaining -= count;
+    }
+    return archive_sha.finalResult();
+}
+
+/// Read a single stored entry directly from the ZIP archive before extraction.
+fn readStoredEntry(allocator: std.mem.Allocator, file: std.fs.File, target_name: []const u8, max_bytes: usize) ![]u8 {
+    var buffer: [16 * 1024]u8 = undefined;
+    var reader = file.reader(&buffer);
+    const archive_size = try reader.getSize();
+    if (archive_size < @sizeOf(zip.EndRecord)) return error.UnexpectedArchiveData;
+    var iter = try zip.Iterator.init(&reader);
+    while (try iter.next()) |entry| {
+        if (entry.filename_len != target_name.len) continue;
+        var name_buf: [512]u8 = undefined;
+        if (entry.filename_len > name_buf.len) continue;
+        const name = name_buf[0..entry.filename_len];
+        try reader.seekTo(entry.header_zip_offset + @sizeOf(zip.CentralDirectoryFileHeader));
+        try reader.interface.readSliceAll(name);
+        if (!std.mem.eql(u8, name, target_name)) continue;
+        if (entry.compression_method != .store or entry.compressed_size != entry.uncompressed_size)
+            return error.NonCanonicalEntry;
+        if (entry.uncompressed_size > max_bytes) return error.EntryTooLarge;
+        try reader.seekTo(entry.file_offset);
+        var raw_local: [@sizeOf(zip.LocalFileHeader)]u8 = undefined;
+        try reader.interface.readSliceAll(&raw_local);
+        const header: zip.LocalFileHeader = std.mem.bytesToValue(zip.LocalFileHeader, &raw_local);
+        if (!std.mem.eql(u8, &header.signature, &zip.local_file_header_sig) or
+            header.compression_method != .store or header.extra_len != 0 or
+            header.filename_len != entry.filename_len or
+            header.uncompressed_size != entry.uncompressed_size) return error.InconsistentLocalHeader;
+        var local_name: [512]u8 = undefined;
+        try reader.interface.readSliceAll(local_name[0..name.len]);
+        if (!std.mem.eql(u8, name, local_name[0..name.len])) return error.InconsistentLocalHeader;
+        const out = try allocator.alloc(u8, @intCast(entry.uncompressed_size));
+        errdefer allocator.free(out);
+        try reader.interface.readSliceAll(out);
+        if (std.hash.Crc32.hash(out) != entry.crc32) return error.EntryHashMismatch;
+        return out;
+    }
+    return error.MissingEntry;
+}
+
+/// Verify the archive manifest and every stored entry BEFORE extracting anything to `dest`,
+/// then extract and confirm the on-disk tree matches the verified manifest.
+pub fn verifyAndExtract(
+    allocator: std.mem.Allocator,
+    archive: std.fs.File,
+    dest: std.fs.Dir,
+    expected_archive_sha256: files.Digest,
+    expected_manifest_sha256: ?files.Digest,
+) !files.Digest {
+    const manifest = try readStoredEntry(allocator, archive, manifest_name, 4 * 1024 * 1024);
+    defer allocator.free(manifest);
+    if (expected_manifest_sha256) |expected_manifest| {
+        const observed_manifest = files.digest(manifest);
+        if (!std.mem.eql(u8, &observed_manifest, &expected_manifest)) return error.ArchiveManifestDigestMismatch;
+    }
+    const observed_archive = try verify(allocator, archive, manifest);
+    if (!std.mem.eql(u8, &observed_archive, &expected_archive_sha256)) return error.ArchiveDigestMismatch;
+    try archive.seekTo(0);
+    var buffer: [16 * 1024]u8 = undefined;
+    var reader = archive.reader(&buffer);
+    try std.zip.extract(dest, &reader, .{});
+    try verifyTree(allocator, dest, manifest);
+    return observed_archive;
 }
 
 pub fn verifyTree(allocator: std.mem.Allocator, dir: std.fs.Dir, manifest: []const u8) !void {
@@ -329,4 +449,79 @@ test "verification rejects every legacy package mutation against the pinned mani
     try duplicate.pwriteAll(readme.name, local);
     try duplicate.pwriteAll(readme.name, central);
     try testing.expectError(error.DuplicateEntry, verify(alloc, duplicate, manifest));
+}
+
+test "readStoredEntry, verifyAndExtract, and verifyTree reject tampered archives before extracting" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+
+    const payload = [_]Entry{
+        .{ .name = "ChatPalette.exe", .bytes = "verified executable bytes" },
+        .{ .name = "docs/user/guide.md", .bytes = "# Guide\n" },
+    };
+    const manifest = try makeManifest(alloc, &payload);
+    defer alloc.free(manifest);
+    const all_entries = payload ++ .{Entry{ .name = manifest_name, .bytes = manifest }};
+
+    const archive = try temp.dir.createFile("good.zip", .{ .read = true, .exclusive = true });
+    defer archive.close();
+    {
+        var buf: [2048]u8 = undefined;
+        var writer = archive.writer(&buf);
+        try create(alloc, &writer.interface, &all_entries);
+    }
+    try archive.seekTo(0);
+    const expected_sha = try files.fileDigest(archive);
+    const expected_manifest_sha = files.digest(manifest);
+
+    // readStoredEntry finds existing entries and rejects missing ones.
+    const read_manifest = try readStoredEntry(alloc, archive, manifest_name, 4096);
+    defer alloc.free(read_manifest);
+    try testing.expectEqualStrings(manifest, read_manifest);
+    try testing.expectError(error.MissingEntry, readStoredEntry(alloc, archive, "missing.txt", 4096));
+
+    // Archive or manifest digest mismatch must reject BEFORE extracting anything to dest.
+    try temp.dir.makeDir("bad-dest");
+    var bad_dest = try temp.dir.openDir("bad-dest", .{ .iterate = true });
+    defer bad_dest.close();
+    const wrong_sha = files.digest("different");
+    try testing.expectError(error.ArchiveDigestMismatch, verifyAndExtract(alloc, archive, bad_dest, wrong_sha, expected_manifest_sha));
+    try testing.expectError(error.ArchiveManifestDigestMismatch, verifyAndExtract(alloc, archive, bad_dest, expected_sha, wrong_sha));
+    var bad_iter = bad_dest.iterate();
+    try testing.expect((try bad_iter.next()) == null);
+
+    // Corrupted archive payload must also reject BEFORE extracting anything to dest.
+    try temp.dir.copyFile("good.zip", temp.dir, "corrupt.zip", .{});
+    const corrupt = try temp.dir.openFile("corrupt.zip", .{ .mode = .read_write });
+    defer corrupt.close();
+    try corrupt.pwriteAll("X", @sizeOf(zip.LocalFileHeader) + payload[0].name.len);
+    const corrupt_sha = try files.fileDigest(corrupt);
+    try testing.expectError(error.EntryHashMismatch, verifyAndExtract(alloc, corrupt, bad_dest, corrupt_sha, expected_manifest_sha));
+    var bad_iter2 = bad_dest.iterate();
+    try testing.expect((try bad_iter2.next()) == null);
+
+    // Valid archive extracts cleanly and passes verifyTree.
+    try temp.dir.makeDir("good-dest");
+    var good_dest = try temp.dir.openDir("good-dest", .{ .iterate = true });
+    defer good_dest.close();
+    const verified = try verifyAndExtract(alloc, archive, good_dest, expected_sha, expected_manifest_sha);
+    try testing.expectEqual(expected_sha, verified);
+    try verifyTree(alloc, good_dest, manifest);
+
+    // verifyTree catches extra, modified, and missing files.
+    try files.writeNew(good_dest, "extra.txt", "unexpected");
+    try testing.expectError(error.UnexpectedEntry, verifyTree(alloc, good_dest, manifest));
+    try good_dest.deleteFile("extra.txt");
+
+    {
+        const edited = try good_dest.openFile("ChatPalette.exe", .{ .mode = .write_only });
+        defer edited.close();
+        try edited.writeAll("tampered");
+    }
+    try testing.expectError(error.EntryHashMismatch, verifyTree(alloc, good_dest, manifest));
+
+    try good_dest.deleteFile("ChatPalette.exe");
+    try testing.expectError(error.MissingEntry, verifyTree(alloc, good_dest, manifest));
 }

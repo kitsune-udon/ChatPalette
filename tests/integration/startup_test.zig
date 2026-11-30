@@ -1,30 +1,22 @@
 const std = @import("std");
 const files = @import("tool_support").files;
 const process = @import("tool_support").process;
-const windows = @import("chatpalette").windows;
+const reports = @import("tool_support").reports;
+const ui_contract = @import("ui_contract");
+const windows = @import("desktop_win");
 const win = windows.api;
 const kernel = std.os.windows;
+const harness = @import("harness.zig");
 
-const allocator = std.heap.page_allocator;
+const allocator = windows.heap;
 const deadline_ms = 15000;
 const db_path = "data/settings.db";
-const executable = "ChatPalette.exe";
-const host_class = windows.wide("ChatPalette.Host");
+const executable = @import("tool_support").manifest.app_name;
+const host_class = ui_contract.instance_class;
+const palette_class = ui_contract.palette_class;
 const invalid_arguments = "起動引数が不正です";
 
-const Trial = struct {
-    name: []const u8,
-    folder: []const u8,
-    args: []const []const u8,
-    pid: ?u32 = null,
-    exit_code: ?u32 = null,
-    timed_out: bool = false,
-    elapsed_ms: ?u64 = null,
-    stdout_bytes: ?u64 = null,
-    stderr_bytes: ?u64 = null,
-    ready_ms: ?u64 = null,
-    cleanup_error: ?[]const u8 = null,
-};
+const Trial = reports.StartupTrial;
 
 const Report = struct {
     arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(allocator),
@@ -43,9 +35,13 @@ const Report = struct {
     alternate_folder_startup_after_exit: bool = false,
     explicit_restart_replaced_resident: bool = false,
     concurrent_launch_kept_one_resident: bool = false,
-    trials: [17]Trial = undefined,
+    trials: [reports.startup_trials.len]Trial = undefined,
     trial_count: usize = 0,
 };
+
+fn hexSlice(digest: *const ?files.HexDigest) ?[]const u8 {
+    return if (digest.*) |*value| value[0..] else null;
+}
 
 pub fn main() !void {
     const args = try std.process.argsAlloc(allocator);
@@ -72,16 +68,16 @@ pub fn main() !void {
     for (report.trials[0..report.trial_count]) |trial| {
         if (report.failure == null and trial.cleanup_error != null) report.failure = trial.cleanup_error;
     }
-    const summary = .{
+    const summary: reports.StartupReport = .{
         .passed = report.failure == null,
         .failure = report.failure,
-        .executable_sha256 = report.exe,
-        .database_a_sha256_before = report.a_before,
-        .database_a_sha256_after = report.a_after,
-        .database_b_sha256_before = report.b_before,
-        .database_b_sha256_after = report.b_after,
-        .invalid_database_sha256_before = report.invalid_db_before,
-        .invalid_database_sha256_after = report.invalid_db_after,
+        .executable_sha256 = hexSlice(&report.exe),
+        .database_a_sha256_before = hexSlice(&report.a_before),
+        .database_a_sha256_after = hexSlice(&report.a_after),
+        .database_b_sha256_before = hexSlice(&report.b_before),
+        .database_b_sha256_after = hexSlice(&report.b_after),
+        .invalid_database_sha256_before = hexSlice(&report.invalid_db_before),
+        .invalid_database_sha256_after = hexSlice(&report.invalid_db_after),
         .invalid_arguments_leave_no_data = report.invalid_arguments_leave_no_data,
         .worker_leaves_no_data = report.worker_leaves_no_data,
         .same_folder_recalled_existing_palette = report.same_folder_recalled_existing_palette,
@@ -100,15 +96,15 @@ pub fn main() !void {
 }
 
 fn verify(input: []const u8, output: []const u8, dir: std.fs.Dir, report: *Report) !void {
-    const source = try files.openImmutable(allocator, input);
-    defer source.close();
-    const bytes = try source.readToEndAlloc(allocator, 64 * 1024 * 1024);
-    defer allocator.free(bytes);
-    const digest = files.digest(bytes);
-    report.exe = files.hex(digest);
-    var a = try Folder.init(dir, output, "a", bytes, digest);
+    const source = try files.SealedFile.open(allocator, input);
+    defer {
+        source.close();
+        allocator.free(source.path);
+    }
+    report.exe = files.hex(source.digest);
+    var a = try Folder.init(dir, output, "a", source);
     defer a.deinit();
-    var b = try Folder.init(dir, output, "b", bytes, digest);
+    var b = try Folder.init(dir, output, "b", source);
     defer b.deinit();
     try dir.makeDir("logs");
     var logs = try dir.openDir("logs", .{});
@@ -131,11 +127,12 @@ fn verify(input: []const u8, output: []const u8, dir: std.fs.Dir, report: *Repor
     defer quiet_a.deinit();
     const a_host = try quiet_a.waitHost(a);
     try finite(logs, report, a, "06-duplicate-quiet", &.{"--quiet"}, 0, "");
-    const palette = findWindowForPid(windows.wide("ChatPalette.Palette"), null, quiet_a.pid) orelse return error.PaletteNotFound;
-    if (win.IsWindowVisible(palette) != 0) return error.QuietPaletteWasShown;
+    if (findWindowForPid(palette_class, null, quiet_a.managed.pid)) |palette| {
+        if (win.IsWindowVisible(palette) != 0) return error.QuietPaletteWasShown;
+    }
 
     try finite(logs, report, a, "07-recall-palette", &.{}, 0, "");
-    try waitVisiblePalette(quiet_a.pid);
+    try waitVisiblePalette(quiet_a.managed.pid);
     if (try quiet_a.ownedHost(a) != a_host) return error.ResidentHostChanged;
     report.same_folder_recalled_existing_palette = true;
 
@@ -185,8 +182,8 @@ fn verifyConcurrentLaunch(logs: std.fs.Dir, report: *Report, folder: Folder) !vo
     defer second.deinit();
     while (first.timer.read() < deadline_ms * std.time.ns_per_ms) {
         if (folder.host()) |host| {
-            const pid = windowPid(host);
-            const owner, const duplicate = if (pid == first.pid) .{ &first, &second } else if (pid == second.pid)
+            const pid = harness.windowPid(host);
+            const owner, const duplicate = if (pid == first.managed.pid) .{ &first, &second } else if (pid == second.managed.pid)
                 .{ &second, &first }
             else
                 return error.InvalidConcurrentHost;
@@ -200,16 +197,10 @@ fn verifyConcurrentLaunch(logs: std.fs.Dir, report: *Report, folder: Folder) !vo
     return error.ConcurrentHostNotFound;
 }
 
-fn windowPid(window: win.HWND) win.DWORD {
-    var pid: win.DWORD = 0;
-    _ = win.GetWindowThreadProcessId(window, &pid);
-    return pid;
-}
-
 fn findWindowForPid(class: [:0]const u16, title: win.LPCWSTR, pid: win.DWORD) win.HWND {
     var after: win.HWND = null;
     while (win.FindWindowExW(null, after, class, title)) |window| {
-        if (windowPid(window) == pid) return window;
+        if (harness.windowPid(window) == pid) return window;
         after = window;
     }
     return null;
@@ -218,7 +209,7 @@ fn findWindowForPid(class: [:0]const u16, title: win.LPCWSTR, pid: win.DWORD) wi
 fn waitVisiblePalette(pid: win.DWORD) !void {
     var timer = try std.time.Timer.start();
     while (timer.read() < deadline_ms * std.time.ns_per_ms) {
-        if (findWindowForPid(windows.wide("ChatPalette.Palette"), null, pid)) |palette| {
+        if (findWindowForPid(palette_class, null, pid)) |palette| {
             if (win.IsWindowVisible(palette) != 0) return;
         }
         std.Thread.sleep(20 * std.time.ns_per_ms);
@@ -230,7 +221,7 @@ fn rejectVisibleLaunch(logs: std.fs.Dir, report: *Report, folder: Folder) !void 
     var child = try Child.init(logs, report, folder, "09-other-normal-rejected", &.{});
     defer child.deinit();
     while (child.timer.read() < deadline_ms * std.time.ns_per_ms) {
-        if (findWindowForPid(windows.wide("#32770"), windows.wide("ChatPalette"), child.pid)) |dialog| {
+        if (findWindowForPid(windows.wide("#32770"), windows.wide("ChatPalette"), child.managed.pid)) |dialog| {
             if (win.IsWindowVisible(dialog) != 0) {
                 if (win.PostMessageW(dialog, win.WM_CLOSE, 0, 0) == 0) return error.CannotDismissStartupNotice;
                 return child.expectExit(1, "OtherInstanceAlreadyRunning");
@@ -243,22 +234,25 @@ fn rejectVisibleLaunch(logs: std.fs.Dir, report: *Report, folder: Folder) !void 
 
 fn verifyRestart(child: *Child, folder: Folder, host: win.HWND) !void {
     // The tray's "アプリを再起動" command goes through the real resident window.
-    if (win.PostMessageW(host, win.WM_COMMAND, 3, 0) == 0) return error.CannotRequestRestart;
+    if (win.PostMessageW(host, win.WM_COMMAND, ui_contract.menu_restart, 0) == 0) return error.CannotRequestRestart;
     try child.expectExit(0, "");
     var timer = try std.time.Timer.start();
     while (timer.read() < deadline_ms * std.time.ns_per_ms) {
         if (folder.host()) |replacement| {
-            const pid = windowPid(replacement);
-            if (pid == 0 or pid == child.pid) return error.InvalidRestartProcess;
+            const pid = harness.windowPid(replacement);
+            if (pid == 0 or pid == child.managed.pid) return error.InvalidRestartProcess;
             const process_handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION | win.SYNCHRONIZE, 0, pid) orelse
                 return error.CannotOpenRestartedHost;
             defer kernel.CloseHandle(process_handle);
             var belongs: win.BOOL = 0;
-            if (win.IsProcessInJob(process_handle, child.job, &belongs) == 0 or belongs == 0) return error.InvalidRestartProcess;
+            if (win.IsProcessInJob(process_handle, child.managed.job, &belongs) == 0 or belongs == 0) return error.InvalidRestartProcess;
             try waitVisiblePalette(pid);
-            if (windowPid(replacement) != pid or win.PostMessageW(replacement, win.WM_CLOSE, 0, 0) == 0)
+            if (harness.windowPid(replacement) != pid or win.PostMessageW(replacement, win.WM_CLOSE, 0, 0) == 0)
                 return error.CannotCloseRestartedHost;
             try kernel.WaitForSingleObject(process_handle, deadline_ms);
+            var code: win.DWORD = 0;
+            if (kernel.kernel32.GetExitCodeProcess(process_handle, &code) == 0 or code != 0)
+                return error.RestartHostExitFailed;
             return;
         }
         std.Thread.sleep(20 * std.time.ns_per_ms);
@@ -281,27 +275,24 @@ const Folder = struct {
     exe: []const u8,
     title: [:0]u16,
 
-    fn init(dir: std.fs.Dir, output: []const u8, name: []const u8, bytes: []const u8, digest: files.Digest) !Folder {
+    fn init(dir: std.fs.Dir, output: []const u8, name: []const u8, source: files.SealedFile) !Folder {
         try dir.makeDir(name);
         var isolated = try dir.openDir(name, .{});
         errdefer isolated.close();
-        try files.writeNew(isolated, executable, bytes);
-        if (!std.mem.eql(u8, &digest, &(try files.readDigest(isolated, executable))))
-            return error.ExecutableCopyMismatch;
+        try source.copyVerifiedOr(isolated, executable, error.ExecutableCopyMismatch);
         const path = try std.fs.path.join(allocator, &.{ output, name });
         errdefer allocator.free(path);
         const exe = try std.fs.path.join(allocator, &.{ path, executable });
         errdefer allocator.free(exe);
-        const lower = try std.ascii.allocLowerString(allocator, path);
-        defer allocator.free(lower);
-        const title = try std.fmt.allocPrint(allocator, "ChatPalette.{s}", .{files.hex(files.digest(lower))});
-        defer allocator.free(title);
+        var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+        defer scratch_arena.deinit();
+        const wide_title = try harness.hostTitle(scratch_arena.allocator(), path);
         return .{
             .dir = isolated,
             .name = name,
             .path = path,
             .exe = exe,
-            .title = try std.unicode.utf8ToUtf16LeAllocZ(allocator, title),
+            .title = try allocator.dupeZ(u16, wide_title),
         };
     }
 
@@ -342,8 +333,8 @@ fn workerMode(logs: std.fs.Dir, report: *Report, folder: Folder) !void {
     defer allocator.free(pipe_w);
     const new_pipe = win.CreateNamedPipeW(
         pipe_w,
-        win.PIPE_ACCESS_DUPLEX | win.FILE_FLAG_FIRST_PIPE_INSTANCE,
-        win.PIPE_NOWAIT | win.PIPE_REJECT_REMOTE_CLIENTS,
+        win.PIPE_ACCESS_DUPLEX | win.FILE_FLAG_FIRST_PIPE_INSTANCE | win.FILE_FLAG_OVERLAPPED,
+        win.PIPE_TYPE_BYTE | win.PIPE_READMODE_BYTE | win.PIPE_WAIT | win.PIPE_REJECT_REMOTE_CLIENTS,
         1,
         65536,
         65536,
@@ -355,8 +346,20 @@ fn workerMode(logs: std.fs.Dir, report: *Report, folder: Folder) !void {
     defer if (pipe != null) {
         _ = win.CloseHandle(pipe);
     };
-    if (win.ConnectNamedPipe(pipe, null) == 0 and win.GetLastError() != win.ERROR_PIPE_LISTENING)
-        return error.ListenStartupPipe;
+    const connect_event = win.CreateEventW(null, 1, 0, null) orelse return error.CreateStartupEvent;
+    defer _ = win.CloseHandle(connect_event);
+    var connect_ov = std.mem.zeroes(win.OVERLAPPED);
+    connect_ov.hEvent = connect_event;
+    if (win.ConnectNamedPipe(pipe, &connect_ov) == 0) {
+        const connect_err = win.GetLastError();
+        if (connect_err != win.ERROR_IO_PENDING and connect_err != win.ERROR_PIPE_CONNECTED)
+            return error.ListenStartupPipe;
+    }
+    defer {
+        _ = win.CancelIoEx(pipe, &connect_ov);
+        var ignored_bytes: win.DWORD = 0;
+        _ = win.GetOverlappedResult(pipe, &connect_ov, &ignored_bytes, 1);
+    }
     const event_w = try wideName("{s}-ready", name);
     defer allocator.free(event_w);
     win.SetLastError(0);
@@ -366,7 +369,7 @@ fn workerMode(logs: std.fs.Dir, report: *Report, folder: Folder) !void {
 
     var child = try Child.init(logs, report, folder, "02-worker-mode", &.{ "-PipeName", name });
     defer child.deinit();
-    const handles = [_]win.HANDLE{ ready, child.handle };
+    const handles = [_]win.HANDLE{ ready, child.managed.handle };
     switch (win.WaitForMultipleObjects(handles.len, &handles, 0, deadline_ms)) {
         win.WAIT_OBJECT_0 => {},
         win.WAIT_OBJECT_0 + 1 => return error.WorkerExitedBeforeReady,
@@ -390,9 +393,7 @@ fn wideName(comptime format: []const u8, name: []const u8) ![:0]u16 {
 }
 
 const Child = struct {
-    handle: kernel.HANDLE,
-    pid: u32,
-    job: kernel.HANDLE,
+    managed: process.ManagedChild,
     output: std.fs.Dir,
     timer: std.time.Timer,
     trial: *Trial,
@@ -404,72 +405,20 @@ const Child = struct {
         const trial = &report.trials[report.trial_count];
         report.trial_count += 1;
         trial.* = .{ .name = name, .folder = folder.name, .args = recorded_args };
-        // The fixed test options and the generated pipe name contain only safe ASCII.
-        const suffix = try std.mem.join(allocator, " ", args);
-        defer allocator.free(suffix);
-        const command_line = try std.fmt.allocPrint(allocator, "\"{s}\" {s}", .{ folder.exe, suffix });
-        defer allocator.free(command_line);
-        const command = try std.unicode.utf8ToUtf16LeAllocZ(allocator, command_line);
-        defer allocator.free(command);
-        const exe = try std.unicode.utf8ToUtf16LeAllocZ(allocator, folder.exe);
-        defer allocator.free(exe);
-        const cwd = try std.unicode.utf8ToUtf16LeAllocZ(allocator, folder.path);
-        defer allocator.free(cwd);
+
+        const argv = try allocator.alloc([]const u8, args.len + 1);
+        defer allocator.free(argv);
+        argv[0] = folder.exe;
+        @memcpy(argv[1..], args);
         try parent.makeDir(name);
         var output = try parent.openDir(name, .{});
         errdefer output.close();
-        const stdout = try capturedFile(output, "stdout.txt");
-        defer stdout.close();
-        const stderr = try capturedFile(output, "stderr.txt");
-        defer stderr.close();
-        var inherit = kernel.SECURITY_ATTRIBUTES{
-            .nLength = @sizeOf(kernel.SECURITY_ATTRIBUTES),
-            .lpSecurityDescriptor = null,
-            .bInheritHandle = kernel.TRUE,
-        };
-        const stdin = kernel.kernel32.CreateFileW(
-            windows.wide("NUL"),
-            kernel.GENERIC_READ,
-            kernel.FILE_SHARE_READ | kernel.FILE_SHARE_WRITE,
-            &inherit,
-            kernel.OPEN_EXISTING,
-            0,
-            null,
-        );
-        if (stdin == kernel.INVALID_HANDLE_VALUE) return error.OpenNullInput;
-        defer kernel.CloseHandle(stdin);
 
-        const job = win.CreateJobObjectW(null, null) orelse return error.CreateStartupJob;
-        errdefer kernel.CloseHandle(job);
-        var limits = std.mem.zeroes(win.JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
-        limits.BasicLimitInformation.LimitFlags = win.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (win.SetInformationJobObject(job, win.JobObjectExtendedLimitInformation, &limits, @sizeOf(@TypeOf(limits))) == 0)
-            return error.ConfigureStartupJob;
-        var startup = std.mem.zeroes(kernel.STARTUPINFOW);
-        startup.cb = @sizeOf(kernel.STARTUPINFOW);
-        startup.dwFlags = kernel.STARTF_USESTDHANDLES;
-        startup.hStdInput = stdin;
-        startup.hStdOutput = stdout.handle;
-        startup.hStdError = stderr.handle;
-        var info: kernel.PROCESS_INFORMATION = undefined;
         const timer = try std.time.Timer.start();
-        try kernel.CreateProcessW(exe, command, null, null, kernel.TRUE, .{
-            .create_suspended = true,
-            .create_no_window = true,
-        }, null, cwd, &startup, &info);
-        defer kernel.CloseHandle(info.hThread);
-        errdefer {
-            kernel.TerminateProcess(info.hProcess, 125) catch {};
-            kernel.WaitForSingleObject(info.hProcess, 5000) catch {};
-            kernel.CloseHandle(info.hProcess);
-        }
-        trial.pid = info.dwProcessId;
-        if (win.AssignProcessToJobObject(job, info.hProcess) == 0) return error.AssignStartupJob;
-        if (win.ResumeThread(info.hThread) == std.math.maxInt(u32)) return error.ResumeStartupProcess;
+        const managed = try process.ManagedChild.start(allocator, argv, folder.path, .{ .output = output });
+        trial.pid = managed.pid;
         return .{
-            .handle = info.hProcess,
-            .pid = info.dwProcessId,
-            .job = job,
+            .managed = managed,
             .output = output,
             .timer = timer,
             .trial = trial,
@@ -477,26 +426,25 @@ const Child = struct {
     }
 
     fn deinit(self: *Child) void {
-        reapJob(self.job) catch |failure| {
+        self.managed.finishJob() catch |failure| {
             self.trial.cleanup_error = @errorName(failure);
         };
-        kernel.CloseHandle(self.job);
         if (self.trial.exit_code == null) {
             self.collect(5000) catch |failure| {
                 if (self.trial.cleanup_error == null) self.trial.cleanup_error = @errorName(failure);
             };
         }
-        kernel.CloseHandle(self.handle);
+        self.managed.close();
         self.output.close();
     }
 
     fn collect(self: *Child, timeout_ms: u32) !void {
-        kernel.WaitForSingleObject(self.handle, timeout_ms) catch |failure| {
+        kernel.WaitForSingleObject(self.managed.handle, timeout_ms) catch |failure| {
             if (failure == error.WaitTimeOut) self.trial.timed_out = true;
             return failure;
         };
         var exit_code: u32 = undefined;
-        if (kernel.kernel32.GetExitCodeProcess(self.handle, &exit_code) == 0) return error.ReadStartupExitCode;
+        if (kernel.kernel32.GetExitCodeProcess(self.managed.handle, &exit_code) == 0) return error.ReadStartupExitCode;
         self.trial.exit_code = exit_code;
         self.trial.elapsed_ms = self.timer.read() / std.time.ns_per_ms;
         self.trial.stdout_bytes = (try self.output.statFile("stdout.txt")).size;
@@ -519,9 +467,9 @@ const Child = struct {
     fn ownedHost(self: Child, folder: Folder) !win.HWND {
         const host = folder.host() orelse return error.QuietHostNotFound;
         var pid: win.DWORD = 0;
-        if (win.GetWindowThreadProcessId(host, &pid) == 0 or pid != self.pid)
+        if (win.GetWindowThreadProcessId(host, &pid) == 0 or pid != self.managed.pid)
             return error.HostNotOwnedByStartupProcess;
-        kernel.WaitForSingleObject(self.handle, 0) catch |failure| {
+        kernel.WaitForSingleObject(self.managed.handle, 0) catch |failure| {
             if (failure == error.WaitTimeOut) return host;
             return failure;
         };
@@ -530,7 +478,7 @@ const Child = struct {
 
     fn waitHost(self: *Child, folder: Folder) !win.HWND {
         while (self.timer.read() < deadline_ms * std.time.ns_per_ms) {
-            kernel.WaitForSingleObject(self.handle, 0) catch |failure| {
+            kernel.WaitForSingleObject(self.managed.handle, 0) catch |failure| {
                 if (failure != error.WaitTimeOut) return failure;
                 if (folder.host() != null) {
                     const host = try self.ownedHost(folder);
@@ -546,27 +494,3 @@ const Child = struct {
         return error.QuietReadinessTimedOut;
     }
 };
-
-fn activeProcesses(job: kernel.HANDLE) !u32 {
-    var info: win.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
-    if (win.QueryInformationJobObject(job, win.JobObjectBasicAccountingInformation, &info, @sizeOf(@TypeOf(info)), null) == 0)
-        return error.QueryStartupJob;
-    return info.ActiveProcesses;
-}
-
-fn reapJob(job: kernel.HANDLE) !void {
-    if (try activeProcesses(job) == 0) return;
-    if (win.TerminateJobObject(job, 124) == 0) return error.TerminateStartupJob;
-    var timer = try std.time.Timer.start();
-    while (try activeProcesses(job) != 0) {
-        if (timer.read() >= 5000 * std.time.ns_per_ms) return error.StartupJobDidNotExit;
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-    }
-}
-
-fn capturedFile(dir: std.fs.Dir, path: []const u8) !std.fs.File {
-    const file = try dir.createFile(path, .{ .exclusive = true, .read = true });
-    errdefer file.close();
-    try kernel.SetHandleInformation(file.handle, kernel.HANDLE_FLAG_INHERIT, kernel.HANDLE_FLAG_INHERIT);
-    return file;
-}

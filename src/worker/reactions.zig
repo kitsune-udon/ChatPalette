@@ -1,90 +1,152 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const domain = @import("domain");
+const spec_constants = @import("spec_constants");
+const reaction_domain = domain.reaction;
+const fixed_lru = @import("fixed_lru.zig");
 const win = @import("windows.zig");
 const uia = @import("uia.zig");
-const pages = @import("pages.zig");
 const sdk = win.sdk;
 const eq = std.mem.eql;
-const contains = std.ascii.indexOfIgnoreCase;
 
-pub const Token = struct {
-    name: []const u8,
-    id: []const u8,
-    class: []const u8,
-    type: i32,
-
-    fn equal(a: Token, b: Token) bool {
-        return a.type == b.type and eq(u8, a.name, b.name) and eq(u8, a.id, b.id) and eq(u8, a.class, b.class);
-    }
-};
-
-pub const Registration = struct { browser: []const u8, tokens: [5]Token };
-const Snapshot = struct {
-    version: u8,
-    profiles: []struct {
-        browser: []const u8,
-        tokens: [5]struct {
-            name: []const u8,
-            id: []const u8,
-            class: []const u8,
-            // Typed integer decoding also accepts JSON strings and integral floats.
-            type: std.json.Value,
-        },
-    },
-};
-const Group = [5]*win.Element;
-
-fn validTokens(tokens: [5]Token) bool {
-    for (tokens, 0..) |token, i| {
-        if (token.type < 50000 or token.type > 50040) return false;
-        for (tokens[0..i]) |previous| if (token.equal(previous)) return false;
-    }
-    return true;
-}
+const Token = reaction_domain.Token;
+const token_count = reaction_domain.token_count;
+pub const Registration = reaction_domain.DecodedRegistration;
+const Group = [token_count]win.ComPtr(win.Element);
+const validTokens = reaction_domain.validTokens;
+const labels = reaction_domain.labels;
+const aliasMatches = reaction_domain.aliasMatches;
 
 pub const Scope = struct { document: *win.Element, token: [32]u8 };
-const CacheEntry = struct { hwnd: usize, page: ?[32]u8, group: Group };
+const CacheEntry = struct {
+    hwnd: usize,
+    page: ?[32]u8,
+    video: uia.Video,
+    browser_len: u8,
+    browser_buf: [64]u8,
+    group: Group,
+
+    fn browser(self: *const CacheEntry) []const u8 {
+        return self.browser_buf[0..self.browser_len];
+    }
+
+    fn init(hwnd: usize, page: ?[32]u8, video: uia.Video, browser_name: []const u8, group: Group) CacheEntry {
+        var entry: CacheEntry = .{
+            .hwnd = hwnd,
+            .page = page,
+            .video = video,
+            .browser_len = @intCast(@min(browser_name.len, 64)),
+            .browser_buf = undefined,
+            .group = group,
+        };
+        @memcpy(entry.browser_buf[0..entry.browser_len], browser_name[0..entry.browser_len]);
+        return entry;
+    }
+};
 
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     arena: ?std.heap.ArenaAllocator = null,
     profiles: []Registration = &.{},
-    cache: [8]CacheEntry = undefined,
-    cache_count: usize = 0,
+    conditions: []win.ComPtr(win.Condition) = &.{},
+    cache: fixed_lru.FixedLru(CacheEntry, spec_constants.reaction_group_cache_slots) = .{},
+    capture_condition: win.ComPtr(win.Condition) = .{},
+
+    fn deinitEntry(_: void, entry: *CacheEntry) void {
+        deinitGroup(&entry.group);
+    }
 
     fn clearCache(self: *Registry) void {
-        for (self.cache[0..self.cache_count]) |entry| releaseGroup(entry.group);
-        self.cache_count = 0;
+        self.cache.clear({}, deinitEntry);
+    }
+
+    /// Evicts any cached reaction button group bound to an evicted `(hwnd, page)` proof.
+    pub fn evictPage(self: *Registry, hwnd: usize, page: [32]u8) void {
+        const Ctx = struct {
+            hwnd: usize,
+            page: [32]u8,
+            fn keep(c: @This(), entry: *const CacheEntry) bool {
+                return !(entry.hwnd == c.hwnd and std.meta.eql(entry.page, c.page));
+            }
+            fn onRemove(_: @This(), entry: *CacheEntry) void {
+                deinitEntry({}, entry);
+            }
+        };
+        self.cache.prune(Ctx{ .hwnd = hwnd, .page = page }, Ctx.keep, Ctx.onRemove);
+    }
+
+    fn releaseConditions(self: *Registry) void {
+        for (self.conditions) |*slot| slot.deinit();
+        self.conditions = &.{};
     }
 
     pub fn deinit(self: *Registry) void {
         self.clearCache();
-        if (self.arena) |*arena| arena.deinit();
+        self.releaseConditions();
+        self.capture_condition.deinit();
+        if (self.arena) |*arena| {
+            arena.deinit();
+            self.arena = null;
+        }
+        self.profiles = &.{};
+    }
+
+    fn getCaptureCondition(self: *Registry, client: *uia.Client) !*win.Condition {
+        if (self.capture_condition.get()) |cond| return cond;
+        const automation = client.automation.get().?;
+        var invoke = try win.booleanConditionPtr(automation, sdk.UIA_IsInvokePatternAvailablePropertyId);
+        defer invoke.deinit();
+        var button = try win.integerConditionPtr(automation, sdk.UIA_ControlTypePropertyId, sdk.UIA_ButtonControlTypeId);
+        defer button.deinit();
+        var base = try win.objectPtr(win.Condition, "CreateOrCondition", automation, .{ invoke.get().?, button.get().? });
+        defer base.deinit();
+        self.capture_condition = try win.enabledVisibleConditionPtr(automation, base.get().?);
+        return self.capture_condition.get().?;
+    }
+
+    pub fn capture(self: *Registry, allocator: std.mem.Allocator, client: *uia.Client, window: *uia.Window, point: win.Point, page: ?*win.Element) !Capture {
+        const condition = try self.getCaptureCondition(client);
+        const cache = try client.cacheFor(.reaction_capture);
+        return captureWithResources(allocator, client, condition, cache, window, point, page);
+    }
+
+    const ResolvedCondition = struct {
+        condition: *win.Condition,
+        owned: win.ComPtr(win.Condition) = .{},
+
+        fn deinit(self: *ResolvedCondition) void {
+            self.owned.deinit();
+        }
+    };
+
+    fn getCondition(self: *Registry, client: *uia.Client, profile: Registration) !ResolvedCondition {
+        for (self.profiles, self.conditions) |entry, *slot| {
+            if (!eq(u8, entry.browser, profile.browser)) continue;
+            if (slot.get()) |cached| return .{ .condition = cached };
+            slot.* = try buildTokensCondition(client, profile.tokens);
+            return .{ .condition = slot.get().? };
+        }
+        var built = try buildTokensCondition(client, profile.tokens);
+        return .{ .condition = built.get().?, .owned = built };
     }
 
     pub fn configure(self: *Registry, json: []const u8) !void {
+        var check_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer check_arena.deinit();
+        const temp = check_arena.allocator();
+
         var candidate = std.heap.ArenaAllocator.init(self.allocator);
         errdefer candidate.deinit();
         const arena = candidate.allocator();
-        const value = try std.json.parseFromSliceLeaky(Snapshot, arena, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (value.version != 1) return error.InvalidRegistrationSnapshot;
-        const profiles = try arena.alloc(Registration, value.profiles.len);
-        for (value.profiles, 0..) |profile, i| {
-            if (!validBrowser(profile.browser)) return error.InvalidRegistrationEntry;
-            var tokens: [5]Token = undefined;
-            for (profile.tokens, &tokens) |raw, *token| {
-                if (raw.type != .integer) return error.InvalidRegistrationEntry;
-                const kind = std.math.cast(i32, raw.type.integer) orelse return error.InvalidRegistrationEntry;
-                token.* = .{ .name = raw.name, .id = raw.id, .class = raw.class, .type = kind };
-            }
-            if (!validTokens(tokens)) return error.InvalidRegistrationEntry;
-            for (value.profiles[0..i]) |p| {
-                if (eq(u8, p.browser, profile.browser)) return error.DuplicateBrowser;
-            }
-            profiles[i] = .{ .browser = profile.browser, .tokens = tokens };
-        }
-        self.deinit();
+        const profiles = try reaction_domain.parseRegistrationSnapshot(arena, temp, json);
+        const conditions = try arena.alloc(win.ComPtr(win.Condition), profiles.len);
+        @memset(conditions, .{});
+        self.clearCache();
+        self.releaseConditions();
+        if (self.arena) |*previous| previous.deinit();
         self.arena = candidate;
         self.profiles = profiles;
+        self.conditions = conditions;
     }
 
     pub fn registration(self: Registry, browser: []const u8) ?Registration {
@@ -93,203 +155,239 @@ pub const Registry = struct {
     }
 
     // Returned group borrows references owned by this registry.
-    pub fn find(self: *Registry, allocator: std.mem.Allocator, client: *uia.Client, window: *uia.Window, profile: Registration, page: ?Scope) !Lookup {
+    pub fn find(self: *Registry, allocator: std.mem.Allocator, client: *uia.Client, window: *uia.Window, video: uia.Video, profile: Registration, page: ?Scope, target_index: ?usize) !Lookup {
         const page_token = if (page) |scope| scope.token else null;
-        for (self.cache[0..self.cache_count], 0..) |entry, i| {
-            if (entry.hwnd != window.hwnd or !std.meta.eql(entry.page, page_token)) continue;
-            if (validGroup(allocator, window, entry.group, profile.tokens) catch false) return .{ .group = entry.group };
-            releaseGroup(entry.group);
-            self.cache_count -= 1;
-            self.cache[i] = self.cache[self.cache_count];
-            break;
+        const check_belongs = page == null;
+        const cache = try client.cacheFor(if (target_index != null) .reaction_send else .reaction_check);
+        var i = self.cache.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = &self.cache.items[i];
+            if (!win.isWindowAlive(entry.hwnd)) {
+                self.cache.removeAt(i, {}, deinitEntry);
+                continue;
+            }
+            if (entry.hwnd != window.hwnd) continue;
+            const same_context = std.meta.eql(entry.page, page_token) and
+                eq(u8, &entry.video, &video) and
+                eq(u8, entry.browser(), profile.browser);
+            if (!same_context) continue;
+            if (target_index) |index| {
+                const send_cached = try client.cacheFor(.reaction_send_cached);
+                var stack = std.heap.stackFallback(2048, allocator);
+                var scratch = std.heap.ArenaAllocator.init(stack.get());
+                defer scratch.deinit();
+                var refreshed = validElement(scratch.allocator(), send_cached, window, entry.group[index].get().?, profile.tokens[index], check_belongs) catch |err| if (win.isTransientElementError(err)) win.ComPtr(win.Element){} else return err;
+                if (refreshed.take()) |updated| {
+                    entry.group[index].reset(updated);
+                    return .{ .group = &self.cache.promote(i).group, .cached = true };
+                }
+            } else {
+                const ok = validGroup(allocator, cache, window, &entry.group, profile.tokens, check_belongs) catch |err| if (win.isTransientElementError(err)) false else return err;
+                if (ok) {
+                    return .{ .group = &self.cache.promote(i).group, .cached = true };
+                }
+            }
+            // Only remove the matching context entry when its elements fail validation.
+            self.cache.removeAt(i, {}, deinitEntry);
         }
-        const found = try lookup(allocator, client, window, profile.tokens, if (page) |scope| scope.document else null);
+        var resolved = try self.getCondition(client, profile);
+        defer resolved.deinit();
+        const found = try lookup(allocator, client, resolved.condition, cache, window, profile.tokens, if (page) |scope| scope.document else null);
         if (found.group) |group| {
-            if (self.cache_count == self.cache.len) self.clearCache();
-            self.cache[self.cache_count] = .{ .hwnd = window.hwnd, .page = page_token, .group = group };
-            self.cache_count += 1;
+            const pushed = self.cache.push(CacheEntry.init(window.hwnd, page_token, video, profile.browser, group), {}, deinitEntry);
+            return .{ .group = &pushed.group, .cached = false };
         }
-        return found;
+        return .{ .detail = found.detail };
     }
 };
 
-fn releaseGroup(group: Group) void {
-    for (group) |element| win.release(element);
+fn deinitGroup(group: *Group) void {
+    for (group) |*element| element.deinit();
 }
 
-fn validBrowser(value: []const u8) bool {
-    if (value.len == 0 or value.len > 64 or !std.ascii.isLower(value[0])) return false;
-    for (value[1..]) |ch| {
-        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '-')) return false;
-    }
-    return true;
-}
-
-pub fn browserName(allocator: std.mem.Allocator, hwnd: usize) ![]const u8 {
-    const pid = win.windowProcessId(hwnd);
+fn queryProcessBrowser(allocator: std.mem.Allocator, pid: u32) ![]const u8 {
     if (pid == 0) return error.WindowUnavailable;
     const process = sdk.OpenProcess(sdk.PROCESS_QUERY_LIMITED_INFORMATION, sdk.FALSE, pid) orelse return error.BrowserUnavailable;
     defer _ = sdk.CloseHandle(process);
-    var path: [32768]u16 = undefined;
-    var len: u32 = path.len;
-    if (sdk.QueryFullProcessImageNameW(process, 0, &path, &len) == sdk.FALSE) return error.BrowserUnavailable;
-    const name = path[if (std.mem.lastIndexOfScalar(u16, path[0..len], '\\')) |slash| slash + 1 else 0..len];
+    var stack_path: [1024]u16 = undefined;
+    var heap_path: ?[]u16 = null;
+    defer if (heap_path) |buf| allocator.free(buf);
+    var len: u32 = stack_path.len;
+    const path: []const u16 = if (sdk.QueryFullProcessImageNameW(process, 0, &stack_path, &len) != sdk.FALSE)
+        stack_path[0..len]
+    else blk: {
+        if (sdk.GetLastError() != sdk.ERROR_INSUFFICIENT_BUFFER) return error.BrowserUnavailable;
+        const wide = try allocator.alloc(u16, 32768);
+        heap_path = wide;
+        len = @intCast(wide.len);
+        if (sdk.QueryFullProcessImageNameW(process, 0, wide.ptr, &len) == sdk.FALSE) return error.BrowserUnavailable;
+        break :blk wide[0..len];
+    };
+    const name = path[if (std.mem.lastIndexOfScalar(u16, path, '\\')) |slash| slash + 1 else 0..];
     const without_extension = if (std.mem.lastIndexOfScalar(u16, name, '.')) |dot| name[0..dot] else name;
     const result = try std.unicode.utf16LeToUtf8Alloc(allocator, without_extension);
     errdefer allocator.free(result);
     for (result) |*ch| ch.* = std.ascii.toLower(ch.*);
-    if (!validBrowser(result)) return error.BrowserUnavailable;
+    if (!reaction_domain.validateBrowserName(result)) return error.BrowserUnavailable;
     return result;
 }
 
-const labels = [_][]const u8{ "ハート", "笑顔", "お祝い", "驚き", "100点" };
-const aliases = [_][]const []const u8{
-    &.{ "heart", "ハート", "❤", "♥" },
-    &.{ "smil", "grin", "happy", "笑", "😀", "😁", "😄", "😊" },
-    &.{ "party", "celebrat", "tada", "お祝い", "祝", "🎉" },
-    &.{ "surpris", "shock", "astonish", "flushed", "openmouth", "open_mouth", "open-mouth", "open mouth", "驚", "びっくり", "赤面", "赤らめ", "😮", "😲", "😯", "😳" },
-    &.{ "100", "hundred", "perfect", "💯" },
-};
-
-fn aliasMatches(token: Token, kind: usize) bool {
-    for (aliases[kind]) |item| {
-        if (contains(token.name, item) != null or contains(token.id, item) != null) return true;
-    }
-    return kind == 3 and (pages.containsWord(token.name, "wow") or pages.containsWord(token.id, "wow"));
+pub fn browserName(allocator: std.mem.Allocator, hwnd: usize) ![]const u8 {
+    return queryProcessBrowser(allocator, win.windowProcessId(hwnd));
 }
 
-fn record(allocator: std.mem.Allocator, comptime prefix: enum { current, cached }, element: *win.Element) !Token {
-    const getName = switch (prefix) {
-        .current => "get_CurrentName",
-        .cached => "get_CachedName",
-    };
-    const getId = switch (prefix) {
-        .current => "get_CurrentAutomationId",
-        .cached => "get_CachedAutomationId",
-    };
-    const getClass = switch (prefix) {
-        .current => "get_CurrentClassName",
-        .cached => "get_CachedClassName",
-    };
-    const getType = switch (prefix) {
-        .current => "get_CurrentControlType",
-        .cached => "get_CachedControlType",
-    };
+pub fn windowBrowserName(allocator: std.mem.Allocator, window: *uia.Window) ![]const u8 {
+    if (builtin.is_test and window.browser_len != 0) return window.browser_buf[0..window.browser_len];
+    const pid = win.windowProcessId(window.hwnd);
+    if (pid == 0) return error.WindowUnavailable;
+    if (window.cachedBrowser(pid)) |cached| return cached;
+    const resolved = try queryProcessBrowser(allocator, pid);
+    defer allocator.free(resolved);
+    return window.storeBrowser(pid, resolved);
+}
+
+fn record(allocator: std.mem.Allocator, element: *win.Element) !Token {
     return .{
-        .name = try win.string(allocator, getName, element),
-        .id = try win.string(allocator, getId, element),
-        .class = try win.string(allocator, getClass, element),
-        .type = try win.get(i32, getType, element, .{}),
+        .name = try win.string(allocator, "get_CachedName", element),
+        .id = try win.string(allocator, "get_CachedAutomationId", element),
+        .class = try win.string(allocator, "get_CachedClassName", element),
+        .type = try win.get(i32, "get_CachedControlType", element, .{}),
     };
 }
 
-fn recordCache(client: *uia.Client) !*sdk.IUIAutomationCacheRequest {
-    const cache = try win.object(sdk.IUIAutomationCacheRequest, "CreateCacheRequest", client.automation, .{});
-    errdefer win.release(cache);
-    const properties = [_]i32{ sdk.UIA_NamePropertyId, sdk.UIA_AutomationIdPropertyId, sdk.UIA_ClassNamePropertyId, sdk.UIA_ControlTypePropertyId, sdk.UIA_IsOffscreenPropertyId, sdk.UIA_IsEnabledPropertyId };
-    for (properties) |property| try win.check(win.call("AddProperty", cache, .{property}));
-    return cache;
+fn validElement(temp: std.mem.Allocator, cache: *sdk.IUIAutomationCacheRequest, window: *uia.Window, element: *win.Element, token: Token, check_belongs: bool) !win.ComPtr(win.Element) {
+    var updated = win.ComPtr(win.Element).fromOwned(try win.object(win.Element, "BuildUpdatedCache", element, .{cache}));
+    defer updated.deinit();
+    const el = updated.get().?;
+    if (!try win.flag("get_CachedIsEnabled", el) or try win.flag("get_CachedIsOffscreen", el)) return .{};
+    if (!token.equal(try record(temp, el))) return .{};
+    if (check_belongs and !try window.belongs(el)) return .{};
+    return win.ComPtr(win.Element).fromOwned(updated.take());
 }
 
-fn validGroup(allocator: std.mem.Allocator, window: *uia.Window, group: Group, tokens: [5]Token) !bool {
-    var identities: [5][]const i32 = undefined;
-    for (group, tokens, 0..) |element, token, i| {
-        if (!try enabled(element) or !try window.belongs(element) or !token.equal(try record(allocator, .current, element))) return false;
-        const identity = try runtimeId(allocator, element);
+fn validGroup(allocator: std.mem.Allocator, cache: *sdk.IUIAutomationCacheRequest, window: *uia.Window, group: *Group, tokens: [token_count]Token, check_belongs: bool) !bool {
+    var stack = std.heap.stackFallback(2048, allocator);
+    var scratch = std.heap.ArenaAllocator.init(stack.get());
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    var identities: [token_count][]const i32 = undefined;
+    var updated_group: Group = @splat(.{});
+    defer deinitGroup(&updated_group);
+    for (group.*, tokens, 0..) |element, token, i| {
+        var updated = try validElement(temp, cache, window, element.get().?, token, check_belongs);
+        const updated_el = updated.get() orelse return false;
+        updated_group[i] = updated;
+        const identity = try runtimeId(temp, updated_el);
         if (identity.len == 0) return false;
         for (identities[0..i]) |other| if (eq(i32, other, identity)) return false;
         identities[i] = identity;
     }
+    for (group, &updated_group) |*slot, *fresh| {
+        slot.reset(fresh.take());
+    }
     return true;
 }
 
+fn copyRuntimeIdArray(allocator: std.mem.Allocator, array: [*c]sdk.SAFEARRAY) ![]const i32 {
+    var access = try win.SafeArray.accessI32(array);
+    defer access.deinit();
+    if (access.items.len == 0) return &.{};
+    return allocator.dupe(i32, access.items);
+}
+
 fn runtimeId(allocator: std.mem.Allocator, element: *win.Element) ![]const i32 {
-    const array = try win.get([*c]sdk.SAFEARRAY, "GetRuntimeId", element, .{});
-    if (array == null) return &.{};
-    defer _ = sdk.SafeArrayDestroy(array);
-    if (sdk.SafeArrayGetDim(array) != 1 or sdk.SafeArrayGetElemsize(array) != @sizeOf(i32)) return error.InvalidAutomationIdentity;
-    var first: i32 = 0;
-    var last: i32 = 0;
-    try win.check(sdk.SafeArrayGetLBound(array, 1, &first));
-    try win.check(sdk.SafeArrayGetUBound(array, 1, &last));
-    if (last < first) return &.{};
-    const len: usize = @intCast(@as(i64, last) - first + 1);
-    if (len > 1024) return error.InvalidAutomationIdentity;
-    var bytes: ?*anyopaque = null;
-    try win.check(sdk.SafeArrayAccessData(array, &bytes));
-    defer _ = sdk.SafeArrayUnaccessData(array);
-    const data: [*]const i32 = @ptrCast(@alignCast(bytes orelse return error.InvalidAutomationIdentity));
-    return allocator.dupe(i32, data[0..len]);
-}
-
-fn enabled(element: *win.Element) !bool {
-    return try win.flag("get_CurrentIsEnabled", element) and !try win.flag("get_CurrentIsOffscreen", element);
-}
-
-pub const Lookup = struct { group: ?Group = null, detail: []const u8 = "" };
-
-fn lookup(allocator: std.mem.Allocator, client: *uia.Client, window: *uia.Window, tokens: [5]Token, page: ?*win.Element) !Lookup {
-    var condition: ?*win.Condition = null;
-    defer if (condition) |c| win.release(c);
-    for (tokens) |token| {
-        const name = try win.textCondition(client.automation, sdk.UIA_NamePropertyId, token.name);
-        defer win.release(name);
-        const control = try win.integerCondition(client.automation, sdk.UIA_ControlTypePropertyId, token.type);
-        defer win.release(control);
-        const both = try win.object(win.Condition, "CreateAndCondition", client.automation, .{ name, control });
-        defer win.release(both);
-        if (condition) |previous| {
-            condition = try win.object(win.Condition, "CreateOrCondition", client.automation, .{ previous, both });
-            win.release(previous);
-        } else {
-            win.retain(both);
-            condition = both;
+    var variant: win.Variant = .{};
+    if (win.call("GetCachedPropertyValue", element, .{ sdk.UIA_RuntimeIdPropertyId, &variant.raw }) == sdk.S_OK) {
+        defer variant.deinit();
+        if (variant.i32SafeArray()) |array| {
+            return copyRuntimeIdArray(allocator, array);
         }
     }
-    const cache = try recordCache(client);
-    defer win.release(cache);
-    const root = page orelse try client.root(window.hwnd);
-    defer if (page == null) win.release(root);
-    const list = try win.object(win.Elements, "FindAllBuildCache", root, .{ sdk.TreeScope_Descendants, condition.?, cache });
-    defer win.release(list);
-    const count = try win.get(i32, "get_Length", list, .{});
-    var selected = [_]?*win.Element{null} ** 5;
-    defer for (selected) |entry| {
-        if (entry) |element| win.release(element);
+    var array = win.SafeArray.fromOwned(try win.get([*c]sdk.SAFEARRAY, "GetRuntimeId", element, .{}));
+    defer array.deinit();
+    return copyRuntimeIdArray(allocator, array.raw);
+}
+
+pub const Lookup = struct { group: ?*const Group = null, detail: []const u8 = "", cached: bool = false };
+const OwnedLookup = struct { group: ?Group = null, detail: []const u8 = "" };
+
+fn buildTokensCondition(client: *uia.Client, tokens: [token_count]Token) !win.ComPtr(win.Condition) {
+    const automation = client.automation.get().?;
+    var condition: win.ComPtr(win.Condition) = .{};
+    errdefer condition.deinit();
+    for (tokens) |token| {
+        var name = try win.textConditionPtr(automation, sdk.UIA_NamePropertyId, token.name);
+        defer name.deinit();
+        var control = try win.integerConditionPtr(automation, sdk.UIA_ControlTypePropertyId, token.type);
+        defer control.deinit();
+        var both = try win.objectPtr(win.Condition, "CreateAndCondition", automation, .{ name.get().?, control.get().? });
+        defer both.deinit();
+        if (condition.get()) |previous| {
+            condition.reset(try win.object(win.Condition, "CreateOrCondition", automation, .{ previous, both.get().? }));
+        } else {
+            condition = both.move();
+        }
+    }
+    return condition;
+}
+
+fn lookup(allocator: std.mem.Allocator, client: *uia.Client, condition: *win.Condition, cache: *sdk.IUIAutomationCacheRequest, window: *uia.Window, tokens: [token_count]Token, page: ?*win.Element) !OwnedLookup {
+    var owned_root: win.ComPtr(win.Element) = .{};
+    defer owned_root.deinit();
+    const root = page orelse blk: {
+        owned_root = try client.root(window.hwnd);
+        break :blk owned_root.get().?;
     };
-    var counts = [_]usize{0} ** 5;
-    var identities = [_]std.ArrayList([]const i32){.empty} ** 5;
-    var i: i32 = 0;
-    while (i < count) : (i += 1) {
-        const element = win.object(win.Element, "GetElement", list, .{i}) catch continue;
-        defer win.release(element);
-        const actual = record(allocator, .cached, element) catch continue;
+    var iter = try uia.ElementArrayIter.init(root, sdk.TreeScope_Descendants, condition, cache);
+    defer iter.deinit();
+    var selected: Group = @splat(.{});
+    defer deinitGroup(&selected);
+    var stack = std.heap.stackFallback(2048, allocator);
+    var scratch = std.heap.ArenaAllocator.init(stack.get());
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    var row_stack = std.heap.stackFallback(1024, allocator);
+    var row_arena = std.heap.ArenaAllocator.init(row_stack.get());
+    defer row_arena.deinit();
+    const row_temp = row_arena.allocator();
+    var counts = [_]usize{0} ** token_count;
+    var identities = [_]std.ArrayList([]const i32){.empty} ** token_count;
+    while (try iter.next()) |owned_el| {
+        _ = row_arena.reset(.retain_capacity);
+        var element_ptr = owned_el;
+        defer element_ptr.deinit();
+        const element = element_ptr.get().?;
+        const actual = record(row_temp, element) catch |err| if (win.isTransientElementError(err)) continue else return err;
         for (tokens, 0..) |expected, n| {
             if (!expected.equal(actual)) continue;
             counts[n] += 1;
-            if ((win.get(sdk.BOOL, "get_CachedIsEnabled", element, .{}) catch 0) == 0 or
-                (win.get(sdk.BOOL, "get_CachedIsOffscreen", element, .{}) catch 1) != 0 or
-                !(window.belongs(element) catch false)) continue;
-            const identity = runtimeId(allocator, element) catch continue;
+            const enabled = win.get(sdk.BOOL, "get_CachedIsEnabled", element, .{}) catch |err| if (win.isTransientElementError(err)) 0 else return err;
+            if (enabled == 0) break;
+            const offscreen = win.get(sdk.BOOL, "get_CachedIsOffscreen", element, .{}) catch |err| if (win.isTransientElementError(err)) 1 else return err;
+            if (offscreen != 0) break;
+            // When `page` is non-null, `FindAllBuildCache` already searched strictly under `page`.
+            if (page == null) {
+                const in_window = window.belongs(element) catch |err| if (win.isTransientElementError(err)) false else return err;
+                if (!in_window) break;
+            }
+            const identity = runtimeId(temp, element) catch |err| if (win.isTransientElementError(err)) break else return err;
             for (identities[n].items) |previous| {
                 if (eq(i32, previous, identity)) break;
             } else {
-                try identities[n].append(allocator, identity);
+                try identities[n].append(temp, identity);
             }
-            if (selected[n] == null) {
-                win.retain(element);
-                selected[n] = element;
+            if (selected[n].get() == null) {
+                selected[n] = win.ComPtr(win.Element).initRetained(element);
             }
+            // All registered tokens are unique, so an element can match at most one slot.
+            break;
         }
     }
-    var detail: std.ArrayList(u8) = .empty;
-    try detail.appendSlice(allocator, "登録したボタンを直接検索: ");
     var passed = true;
-    var group: Group = undefined;
-    for (tokens, 0..) |token, n| {
-        if (n != 0) try detail.appendSlice(allocator, " / ");
+    var distinct_flags = [_]bool{true} ** token_count;
+    for (0..token_count) |n| {
         const visible = identities[n].items;
-        try detail.print(allocator, "[{s}] 一致={d}、表示中={d}", .{ token.name, counts[n], visible.len });
         if (visible.len != 1) {
             passed = false;
             continue;
@@ -299,19 +397,32 @@ fn lookup(allocator: std.mem.Allocator, client: *uia.Client, window: *uia.Window
             if (previous.items.len == 1 and eq(i32, previous.items[0], visible[0])) distinct = false;
         }
         if (!distinct) {
-            try detail.print(allocator, " / [{s}] 識別情報が不明または重複", .{token.name});
+            distinct_flags[n] = false;
             passed = false;
         }
-        group[n] = selected[n].?;
     }
-    if (!passed) return .{ .detail = detail.items };
-    @memset(&selected, null);
-    return .{ .group = group };
+    if (passed) {
+        var group: Group = @splat(.{});
+        for (&selected, &group) |*entry, *slot| slot.* = win.ComPtr(win.Element).fromOwned(entry.take());
+        return .{ .group = group };
+    }
+    // Format diagnostic detail only on failure to keep the hot success path allocation-free.
+    var detail: std.ArrayList(u8) = .empty;
+    defer detail.deinit(allocator);
+    try detail.appendSlice(allocator, "登録したボタンを直接検索: ");
+    for (tokens, 0..) |token, n| {
+        if (n != 0) try detail.appendSlice(allocator, " / ");
+        try detail.print(allocator, "[{s}] 一致={d}、表示中={d}", .{ token.name, counts[n], identities[n].items.len });
+        if (!distinct_flags[n]) {
+            try detail.print(allocator, " / [{s}] 識別情報が不明または重複", .{token.name});
+        }
+    }
+    return .{ .detail = try detail.toOwnedSlice(allocator) };
 }
 
-pub const Capture = struct { tokens: ?[5]Token = null, detail: []const u8 = "" };
+pub const Capture = struct { tokens: ?[token_count]Token = null, detail: []const u8 = "" };
 
-const CaptureRecord = struct { token: Token, element: *win.Element, bounds: sdk.RECT = undefined };
+const CaptureRecord = struct { token: Token, element: win.ComPtr(win.Element), bounds: ?sdk.RECT = null };
 
 fn horizontallyNear(a: sdk.RECT, b: sdk.RECT) bool {
     const width = @as(i64, a.right) - a.left;
@@ -324,6 +435,16 @@ fn appendLimited(text: *std.ArrayList(u8), allocator: std.mem.Allocator, value: 
         while (length > 0 and value[length] & 0xc0 == 0x80) length -= 1;
     }
     try text.appendSlice(allocator, value[0..length]);
+}
+
+fn cachedBounds(element: *win.Element) !?sdk.RECT {
+    if (element.lpVtbl.*.get_CachedBoundingRectangle != null) {
+        return win.get(sdk.RECT, "get_CachedBoundingRectangle", element, .{}) catch |err| {
+            if (win.isTransientElementError(err)) return null;
+            return err;
+        };
+    }
+    return null;
 }
 
 fn captureDetail(
@@ -349,36 +470,36 @@ fn captureDetail(
             }
         }
     }
-    var bounds_available = recognized >= 2;
-    if (bounds_available) {
-        for (candidates) |*candidate| {
-            candidate.bounds = win.get(sdk.RECT, "get_CurrentBoundingRectangle", candidate.element, .{}) catch {
-                bounds_available = false;
-                break;
-            };
-        }
-    }
     var reference: ?sdk.RECT = null;
     var top: i64 = std.math.maxInt(i32);
     var bottom: i64 = std.math.minInt(i32);
-    if (bounds_available) {
+    if (recognized >= 2) {
         for (matches, selected) |count, index| {
             if (count != 1) continue;
-            const rect = candidates[index].bounds;
+            const rect = (try cachedBounds(candidates[index].element.get().?)) orelse {
+                reference = null;
+                break;
+            };
+            candidates[index].bounds = rect;
             if (reference == null and rect.right > rect.left) reference = rect;
             top = @min(top, rect.top);
             bottom = @max(bottom, rect.bottom);
         }
     }
     var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(allocator);
     try out.appendSlice(allocator, "、近くのボタン名=[");
-    for (candidates, 0..) |candidate, n| {
+    for (candidates, 0..) |*candidate, n| {
         if (reference) |ref| {
+            const rect = candidate.bounds orelse ((try cachedBounds(candidate.element.get().?)) orelse continue);
             const height = @as(i64, ref.bottom) - ref.top;
-            if (!horizontallyNear(ref, candidate.bounds) or candidate.bounds.top < top - height or candidate.bounds.bottom > bottom + height) continue;
+            if (!horizontallyNear(ref, rect) or rect.top < top - height or rect.bottom > bottom + height) continue;
         } else if (n >= 40) break;
         if (names.items.len != 0) try names.appendSlice(allocator, " | ");
-        const label = try std.fmt.allocPrint(allocator, "{s} {{{s}}}", .{ candidate.token.name, candidate.token.id });
+        var label_stack = std.heap.stackFallback(256, allocator);
+        const label_alloc = label_stack.get();
+        const label = try std.fmt.allocPrint(label_alloc, "{s} {{{s}}}", .{ candidate.token.name, candidate.token.id });
+        defer label_alloc.free(label);
         try appendLimited(&names, allocator, label, 80);
         if (names.items.len >= 700) break;
     }
@@ -387,19 +508,21 @@ fn captureDetail(
 }
 
 fn imageBelongsToButton(client: *uia.Client, image: *win.Element, button: *win.Element) !bool {
-    var current = try win.objectOrNull(win.Element, "GetParentElement", client.raw, .{image});
-    defer if (current) |element| win.release(element);
-    for (0..7) |_| {
-        const element = current orelse return false;
+    const cache = try client.documentCache();
+    var first_parent = try win.objectOrNullPtr(win.Element, "GetParentElementBuildCache", client.raw.get().?, .{ image, cache });
+    defer first_parent.deinit();
+    const start = first_parent.get() orelse return false;
+    var walk = uia.AncestorWalker.init(client.raw.get().?, cache, start, 7);
+    defer walk.deinit();
+    while (walk.node()) |element| {
         if (try client.same(element, button)) return true;
-        if (try win.get(i32, "get_CurrentControlType", element, .{}) == sdk.UIA_ButtonControlTypeId) return false;
-        current = try win.objectOrNull(win.Element, "GetParentElement", client.raw, .{element});
-        win.release(element);
+        if (try walk.controlType() == sdk.UIA_ButtonControlTypeId) return false;
+        try walk.advance();
     }
     return false;
 }
 
-fn matchingButton(client: *uia.Client, candidates: []const CaptureRecord, first: usize, second: usize, reaction_kind: usize) ?usize {
+fn matchingButton(client: *uia.Client, candidates: []const CaptureRecord, first: usize, second: usize, reaction_kind: usize) !?usize {
     const button, const image = if (candidates[first].token.type == sdk.UIA_ButtonControlTypeId)
         .{ first, second }
     else
@@ -411,52 +534,98 @@ fn matchingButton(client: *uia.Client, candidates: []const CaptureRecord, first:
             return null;
     }
     // Some providers expose an invokable image with the same label inside its button.
-    if (!(imageBelongsToButton(client, candidates[image].element, candidates[button].element) catch false)) return null;
+    const belongs = imageBelongsToButton(client, candidates[image].element.get().?, candidates[button].element.get().?) catch |err| {
+        if (!win.isTransientElementError(err)) return err;
+        return null;
+    };
+    if (!belongs) return null;
     return button;
 }
 
-pub fn capture(allocator: std.mem.Allocator, client: *uia.Client, window: *uia.Window, point: win.Point, page: ?*win.Element) !Capture {
-    const invoke = try win.booleanCondition(client.automation, sdk.UIA_IsInvokePatternAvailablePropertyId);
-    defer win.release(invoke);
-    const button = try win.integerCondition(client.automation, sdk.UIA_ControlTypePropertyId, sdk.UIA_ButtonControlTypeId);
-    defer win.release(button);
-    const condition = try win.object(win.Condition, "CreateOrCondition", client.automation, .{ invoke, button });
-    defer win.release(condition);
-    const cache = try recordCache(client);
-    defer win.release(cache);
-    var current = try win.objectOrNull(win.Element, "ElementFromPoint", client.automation, .{point});
-    defer if (current) |element| win.release(element);
-    if (current == null or !try window.belongs(current.?)) return error.WrongWindow;
-    var diagnostics: std.ArrayList(u8) = .empty;
-    for (0..7) |depth| {
-        const element = current orelse break;
-        if (!try window.belongs(element)) break;
-        if (page) |doc| {
-            if (!try client.inDocument(window, element, doc)) {
-                if (depth == 0) return error.WrongWindow;
-                break;
-            }
+fn dupeToken(allocator: std.mem.Allocator, token: Token) !Token {
+    const name = try allocator.dupe(u8, token.name);
+    errdefer allocator.free(name);
+    const id = try allocator.dupe(u8, token.id);
+    errdefer allocator.free(id);
+    const class = try allocator.dupe(u8, token.class);
+    return .{ .name = name, .id = id, .class = class, .type = token.type };
+}
+
+fn freeToken(allocator: std.mem.Allocator, token: Token) void {
+    allocator.free(token.name);
+    allocator.free(token.id);
+    allocator.free(token.class);
+}
+
+pub fn freeTokens(allocator: std.mem.Allocator, tokens: [token_count]Token) void {
+    for (tokens) |token| freeToken(allocator, token);
+}
+
+fn captureWithResources(
+    allocator: std.mem.Allocator,
+    client: *uia.Client,
+    condition: *win.Condition,
+    cache: *sdk.IUIAutomationCacheRequest,
+    window: *uia.Window,
+    point: win.Point,
+    page: ?*win.Element,
+) !Capture {
+    const nav_cache = try client.documentCache();
+    var current = win.ComPtr(win.Element).fromOwned(try win.objectOrNull(win.Element, "ElementFromPointBuildCache", client.automation.get().?, .{ point, nav_cache }));
+    defer current.deinit();
+    if (current.get() == null) return error.WrongWindow;
+    if (page) |doc| {
+        if (!try client.inDocumentCached(window, current.get().?, doc)) return error.WrongWindow;
+    } else if (!try window.belongs(current.get().?)) {
+        return error.WrongWindow;
+    }
+    const FailedTier = struct {
+        depth: usize,
+        candidates: []CaptureRecord,
+        matches: [token_count]usize,
+        selected: [token_count]usize,
+    };
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    var failed_tiers: [7]FailedTier = undefined;
+    var failed_len: usize = 0;
+    defer {
+        for (failed_tiers[0..failed_len]) |tier| {
+            for (tier.candidates) |*candidate| candidate.element.deinit();
         }
-        const list = try win.object(win.Elements, "FindAllBuildCache", element, .{ sdk.TreeScope_Descendants, condition, cache });
-        defer win.release(list);
-        const count = try win.get(i32, "get_Length", list, .{});
-        var tokens: [5]Token = undefined;
-        var matches = [_]usize{0} ** 5;
-        var selected = [_]usize{0} ** 5;
-        var duplicates: [5]usize = undefined;
+    }
+    for (0..7) |depth| {
+        const element = current.get() orelse break;
+        const at_doc_boundary = if (page) |doc|
+            (element == doc or
+                ((win.get(i32, "get_CachedControlType", element, .{}) catch 0) == sdk.UIA_DocumentControlTypeId and
+                    try client.same(element, doc)))
+        else blk: {
+            if (depth > 0 and !try window.belongs(element)) break;
+            break :blk false;
+        };
+        var iter = try uia.ElementArrayIter.init(element, sdk.TreeScope_Descendants, condition, cache);
+        defer iter.deinit();
         var candidates: std.ArrayList(CaptureRecord) = .empty;
-        defer for (candidates.items) |candidate| win.release(candidate.element);
-        var i: i32 = 0;
-        while (i < count) : (i += 1) {
-            const row = win.object(win.Element, "GetElement", list, .{i}) catch continue;
-            defer win.release(row);
-            if ((win.get(sdk.BOOL, "get_CachedIsEnabled", row, .{}) catch 0) == 0 or
-                (win.get(sdk.BOOL, "get_CachedIsOffscreen", row, .{}) catch 1) != 0) continue;
-            const token = record(allocator, .cached, row) catch continue;
+        errdefer for (candidates.items) |*candidate| candidate.element.deinit();
+        var matches: [token_count]usize = [_]usize{0} ** token_count;
+        var selected: [token_count]usize = [_]usize{0} ** token_count;
+        var tokens: [token_count]Token = undefined;
+        var duplicates: [token_count]usize = undefined;
+        while (try iter.next()) |owned_row| {
+            var row_ptr = owned_row;
+            defer row_ptr.deinit();
+            const row = row_ptr.get().?;
+            const enabled = win.get(sdk.BOOL, "get_CachedIsEnabled", row, .{}) catch |err| if (win.isTransientElementError(err)) 0 else return err;
+            if (enabled == 0) continue;
+            const offscreen = win.get(sdk.BOOL, "get_CachedIsOffscreen", row, .{}) catch |err| if (win.isTransientElementError(err)) 1 else return err;
+            if (offscreen != 0) continue;
+            const token = record(temp, row) catch |err| if (win.isTransientElementError(err)) continue else return err;
             const index = candidates.items.len;
-            try candidates.append(allocator, .{ .token = token, .element = row });
-            win.retain(row);
-            for (0..5) |n| {
+            try candidates.ensureUnusedCapacity(temp, 1);
+            candidates.appendAssumeCapacity(.{ .token = token, .element = win.ComPtr(win.Element).initRetained(row) });
+            for (0..token_count) |n| {
                 if (!aliasMatches(token, n)) continue;
                 matches[n] += 1;
                 if (matches[n] == 1) {
@@ -466,23 +635,49 @@ pub fn capture(allocator: std.mem.Allocator, client: *uia.Client, window: *uia.W
                 if (matches[n] == 2) duplicates[n] = index;
             }
         }
-        for (0..5) |n| {
+        for (0..token_count) |n| {
             if (matches[n] != 2) continue;
-            const button_index = matchingButton(client, candidates.items, selected[n], duplicates[n], n) orelse continue;
+            const button_index = (try matchingButton(client, candidates.items, selected[n], duplicates[n], n)) orelse continue;
             matches[n] = 1;
             selected[n] = button_index;
             tokens[n] = candidates.items[button_index].token;
         }
-        if (std.mem.allEqual(usize, &matches, 1) and validTokens(tokens)) return .{ .tokens = tokens };
-        if (depth != 0) try diagnostics.appendSlice(allocator, " / ");
-        try diagnostics.print(allocator, "階層{d}: ", .{depth});
-        try captureDetail(allocator, candidates.items, matches, selected, &diagnostics);
-        current = try win.objectOrNull(win.Element, "GetParentElement", client.control, .{element});
-        win.release(element);
+        if (std.mem.allEqual(usize, &matches, 1) and validTokens(tokens)) {
+            defer for (candidates.items) |*candidate| candidate.element.deinit();
+            var owned: [token_count]Token = undefined;
+            var copied: usize = 0;
+            errdefer for (owned[0..copied]) |token| freeToken(allocator, token);
+            for (tokens, &owned) |token, *slot| {
+                slot.* = try dupeToken(allocator, token);
+                copied += 1;
+            }
+            return .{ .tokens = owned };
+        }
+        // Defer expensive bounding-rectangle queries and diagnostic formatting until all tiers fail.
+        failed_tiers[failed_len] = .{
+            .depth = depth,
+            .candidates = candidates.items,
+            .matches = matches,
+            .selected = selected,
+        };
+        failed_len += 1;
+        candidates = .empty;
+        if (at_doc_boundary) break;
+        current.reset(try win.objectOrNull(win.Element, "GetParentElementBuildCache", client.control.get().?, .{ element, nav_cache }));
     }
+    var diagnostics: std.ArrayList(u8) = .empty;
+    defer diagnostics.deinit(allocator);
+    for (failed_tiers[0..failed_len]) |tier| {
+        if (diagnostics.items.len >= 5000) break;
+        if (tier.depth != 0) try diagnostics.appendSlice(allocator, " / ");
+        try diagnostics.print(allocator, "階層{d}: ", .{tier.depth});
+        try captureDetail(allocator, tier.candidates, tier.matches, tier.selected, &diagnostics);
+    }
+    if (diagnostics.items.len <= 5000) return .{ .detail = try diagnostics.toOwnedSlice(allocator) };
     var limit: std.ArrayList(u8) = .empty;
+    defer limit.deinit(allocator);
     try appendLimited(&limit, allocator, diagnostics.items, 5000);
-    return .{ .detail = limit.items };
+    return .{ .detail = try limit.toOwnedSlice(allocator) };
 }
 
 test "registration counts a reaction button and its image once but rejects other duplicates" {
@@ -494,24 +689,24 @@ test "registration counts a reaction button and its image once but rejects other
     var wrapper: provider.Node = .{ .kind = sdk.UIA_GroupControlTypeId, .parent = &button };
     var image: provider.Node = .{ .kind = sdk.UIA_ImageControlTypeId, .parent = &wrapper };
     var candidates = [_]CaptureRecord{
-        .{ .token = .{ .name = "Heart", .id = "", .class = "", .type = button.kind }, .element = &button.element },
-        .{ .token = .{ .name = "Heart", .id = "", .class = "", .type = image.kind }, .element = &image.element },
+        .{ .token = .{ .name = "Heart", .id = "", .class = "", .type = button.kind }, .element = win.ComPtr(win.Element).fromOwned(&button.element) },
+        .{ .token = .{ .name = "Heart", .id = "", .class = "", .type = image.kind }, .element = win.ComPtr(win.Element).fromOwned(&image.element) },
     };
-    try std.testing.expectEqual(@as(?usize, 0), matchingButton(&client, &candidates, 0, 1, 0));
-    try std.testing.expectEqual(@as(?usize, 0), matchingButton(&client, &candidates, 1, 0, 0));
+    try std.testing.expectEqual(@as(?usize, 0), try matchingButton(&client, &candidates, 0, 1, 0));
+    try std.testing.expectEqual(@as(?usize, 0), try matchingButton(&client, &candidates, 1, 0, 0));
 
     candidates[1].token.name = "Heart Smile";
-    try std.testing.expect(matchingButton(&client, &candidates, 0, 1, 0) == null);
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
     candidates[1].token.name = "Heart";
 
     image.parent = &other_button;
-    try std.testing.expect(matchingButton(&client, &candidates, 0, 1, 0) == null);
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
     image.parent = &wrapper;
     wrapper.parent_fails = true;
-    try std.testing.expect(matchingButton(&client, &candidates, 0, 1, 0) == null);
-    candidates[1].element = &other_button.element;
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
+    candidates[1].element = win.ComPtr(win.Element).fromOwned(&other_button.element);
     candidates[1].token.type = other_button.kind;
-    try std.testing.expect(matchingButton(&client, &candidates, 0, 1, 0) == null);
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
     for ([_]*provider.Node{ &menu, &button, &other_button, &wrapper, &image }) |node|
         try node.expectReleased();
 }
@@ -524,6 +719,8 @@ test "a bad registration cannot replace live selectors and aliases cover all fiv
     defer registry.deinit();
     try registry.configure(json);
     try std.testing.expectError(error.InvalidRegistrationSnapshot, registry.configure("{\"version\":2,\"profiles\":[]}"));
+    try std.testing.expectError(error.InvalidRegistrationSnapshot, registry.configure("{\"Version\":1,\"version\":1,\"profiles\":[]}"));
+    try std.testing.expectError(error.InvalidRegistrationSnapshot, registry.configure("{\"version\":1,\"profiles\":[],\"bad\":\"a\\u0000b\"}"));
     const saved = registry.registration("brave").?;
     for (saved.tokens, 0..) |token, kind| try std.testing.expect(aliasMatches(token, kind));
     try std.testing.expect(registry.registration("Brave") == null);

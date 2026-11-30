@@ -1,33 +1,138 @@
 const std = @import("std");
-const windows = @import("chatpalette").windows;
-const input = @import("chatpalette").input;
+const windows = @import("desktop_win");
+const win_core = @import("win_abi_core");
+const keyboard = @import("worker_keyboard");
 const process = @import("tool_support").process;
+const reports = @import("tool_support").reports;
+const harness = @import("harness.zig");
+const ime_profile = @import("ime_profile.zig");
 const win = windows.api;
-const tsf = @cImport({
-    @cDefine("WIN32_LEAN_AND_MEAN", "1");
-    @cDefine("NO_STRICT", "1");
-    @cDefine("NONAMELESSUNION", "1");
-    @cDefine("_WIN32_WINNT", "0x0A00");
-    @cInclude("windows.h");
-    @cInclude("imm.h");
-    @cInclude("msctf.h");
-});
 
-const alloc = std.heap.page_allocator;
+/// Pure-Zig TSF/IMM COM ABI (zero `@cImport`; Win64 layouts verified at comptime against MinGW msctf.h/imm.h).
+const tsf = struct {
+    pub const BOOL = win_core.BOOL;
+    pub const DWORD = win_core.DWORD;
+    pub const HRESULT = win_core.HRESULT;
+    pub const GUID = win_core.GUID;
+    pub const LANGID = u16;
+    pub const HKL = ?*anyopaque;
+    pub const HIMC = ?*anyopaque;
+    pub const TfClientId = u32;
+
+    pub const S_OK = win_core.S_OK;
+    pub const COINIT_APARTMENTTHREADED = win_core.COINIT_APARTMENTTHREADED;
+    pub const TF_PROFILETYPE_INPUTPROCESSOR: DWORD = 0x1;
+    pub const TF_PROFILETYPE_KEYBOARDLAYOUT: DWORD = 0x2;
+    pub const IMN_SETOPENSTATUS: usize = 0x8;
+
+    pub const TF_INPUTPROCESSORPROFILE = extern struct {
+        dwProfileType: DWORD = 0,
+        langid: LANGID = 0,
+        clsid: GUID = .{ .Data1 = 0, .Data2 = 0, .Data3 = 0, .Data4 = @splat(0) },
+        guidProfile: GUID = .{ .Data1 = 0, .Data2 = 0, .Data3 = 0, .Data4 = @splat(0) },
+        catid: GUID = .{ .Data1 = 0, .Data2 = 0, .Data3 = 0, .Data4 = @splat(0) },
+        hklSubstitute: HKL = null,
+        dwCaps: DWORD = 0,
+        hkl: HKL = null,
+        dwFlags: DWORD = 0,
+    };
+
+    pub const ITfInputProcessorProfilesVtbl = extern struct {
+        QueryInterface: ?*const fn (*ITfInputProcessorProfiles, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT = null,
+        AddRef: ?*const anyopaque = null,
+        Release: ?*const fn (*ITfInputProcessorProfiles) callconv(.winapi) u32 = null,
+        _pad3: [15]?*const anyopaque = @splat(null),
+        IsEnabledLanguageProfile: ?*const fn (*ITfInputProcessorProfiles, *const GUID, LANGID, *const GUID, *BOOL) callconv(.winapi) HRESULT = null,
+        _pad19: [2]?*const anyopaque = @splat(null),
+    };
+
+    pub const ITfInputProcessorProfiles = extern struct {
+        lpVtbl: *const ITfInputProcessorProfilesVtbl,
+    };
+
+    pub const ITfInputProcessorProfileMgrVtbl = extern struct {
+        QueryInterface: ?*const anyopaque = null,
+        AddRef: ?*const anyopaque = null,
+        Release: ?*const fn (*ITfInputProcessorProfileMgr) callconv(.winapi) u32 = null,
+        ActivateProfile: ?*const fn (*ITfInputProcessorProfileMgr, DWORD, LANGID, *const GUID, *const GUID, HKL, DWORD) callconv(.winapi) HRESULT = null,
+        _pad4: [6]?*const anyopaque = @splat(null),
+        GetActiveProfile: ?*const fn (*ITfInputProcessorProfileMgr, *const GUID, *TF_INPUTPROCESSORPROFILE) callconv(.winapi) HRESULT = null,
+    };
+
+    pub const ITfInputProcessorProfileMgr = extern struct {
+        lpVtbl: *const ITfInputProcessorProfileMgrVtbl,
+    };
+
+    pub const ITfThreadMgrVtbl = extern struct {
+        QueryInterface: ?*const anyopaque = null,
+        AddRef: ?*const anyopaque = null,
+        Release: ?*const fn (*ITfThreadMgr) callconv(.winapi) u32 = null,
+        Activate: ?*const fn (*ITfThreadMgr, *TfClientId) callconv(.winapi) HRESULT = null,
+        Deactivate: ?*const fn (*ITfThreadMgr) callconv(.winapi) HRESULT = null,
+        _pad5: [9]?*const anyopaque = @splat(null),
+    };
+
+    pub const ITfThreadMgr = extern struct {
+        lpVtbl: *const ITfThreadMgrVtbl,
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(TF_INPUTPROCESSORPROFILE) == 88);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "dwProfileType") == 0);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "langid") == 4);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "clsid") == 8);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "guidProfile") == 24);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "catid") == 40);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "hklSubstitute") == 56);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "dwCaps") == 64);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "hkl") == 72);
+        std.debug.assert(@offsetOf(TF_INPUTPROCESSORPROFILE, "dwFlags") == 80);
+
+        std.debug.assert(@sizeOf(ITfInputProcessorProfilesVtbl) == 168);
+        std.debug.assert(@offsetOf(ITfInputProcessorProfilesVtbl, "QueryInterface") == 0);
+        std.debug.assert(@offsetOf(ITfInputProcessorProfilesVtbl, "Release") == 16);
+        std.debug.assert(@offsetOf(ITfInputProcessorProfilesVtbl, "IsEnabledLanguageProfile") == 144);
+
+        std.debug.assert(@sizeOf(ITfInputProcessorProfileMgrVtbl) == 88);
+        std.debug.assert(@offsetOf(ITfInputProcessorProfileMgrVtbl, "Release") == 16);
+        std.debug.assert(@offsetOf(ITfInputProcessorProfileMgrVtbl, "ActivateProfile") == 24);
+        std.debug.assert(@offsetOf(ITfInputProcessorProfileMgrVtbl, "GetActiveProfile") == 80);
+
+        std.debug.assert(@sizeOf(ITfThreadMgrVtbl) == 112);
+        std.debug.assert(@offsetOf(ITfThreadMgrVtbl, "Release") == 16);
+        std.debug.assert(@offsetOf(ITfThreadMgrVtbl, "Activate") == 24);
+        std.debug.assert(@offsetOf(ITfThreadMgrVtbl, "Deactivate") == 32);
+    }
+
+    pub const CoInitializeEx = win_core.CoInitializeEx;
+    pub const CoUninitialize = win_core.CoUninitialize;
+    pub extern "msctf" fn TF_CreateInputProcessorProfiles(*?*ITfInputProcessorProfiles) callconv(.winapi) HRESULT;
+    pub extern "msctf" fn TF_CreateThreadMgr(*?*ITfThreadMgr) callconv(.winapi) HRESULT;
+    pub extern "imm32" fn ImmGetContext(win.HWND) callconv(.winapi) HIMC;
+    pub extern "imm32" fn ImmReleaseContext(win.HWND, HIMC) callconv(.winapi) BOOL;
+    pub extern "imm32" fn ImmSetOpenStatus(HIMC, BOOL) callconv(.winapi) BOOL;
+    pub extern "imm32" fn ImmGetOpenStatus(HIMC) callconv(.winapi) BOOL;
+};
+
+const alloc = windows.heap;
 const class = windows.wide("ChatPalette.ImeFixture");
 const literal = "日本語あ👏𠮷";
 const expected = windows.wide(literal);
-const ja = 0x0411;
+const ja = ime_profile.ja;
 // Windows SDK msctf.h values not exported by the MinGW header.
-const profile_for_process = 0x10000000;
-const profile_manager_iid = guid(0x71c6e74c, 0x0f28, 0x11d8, .{ 0xa8, 0x2a, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c });
-const keyboard_category = guid(0x34745c63, 0xb2f0, 0x4784, .{ 0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31 });
+const profile_for_process = ime_profile.profile_for_process;
+const profile_manager_iid = toTsfGuid(ime_profile.profile_manager_iid);
+const keyboard_category = toTsfGuid(ime_profile.keyboard_category);
 // Microsoft IME for Japanese, listed in the Windows default input profiles.
-const microsoft_ime = guid(0x03b5835f, 0xf03c, 0x411b, .{ 0x9c, 0xe2, 0xaa, 0x23, 0xe1, 0x17, 0x1e, 0x36 });
-const japanese_profile = guid(0xa76c93d9, 0x5523, 0x4e90, .{ 0xaa, 0xfa, 0x4d, 0xb1, 0x12, 0xf9, 0xac, 0x76 });
+const microsoft_ime = toTsfGuid(ime_profile.microsoft_ime);
+const japanese_profile = toTsfGuid(ime_profile.japanese_profile);
 
-fn guid(data1: u32, data2: u16, data3: u16, data4: [8]u8) tsf.GUID {
-    return .{ .Data1 = data1, .Data2 = data2, .Data3 = data3, .Data4 = data4 };
+fn toTsfGuid(value: ime_profile.Guid) tsf.GUID {
+    return .{ .Data1 = value.Data1, .Data2 = value.Data2, .Data3 = value.Data3, .Data4 = value.Data4 };
+}
+
+fn fromTsfGuid(value: tsf.GUID) ime_profile.Guid {
+    return .{ .Data1 = value.Data1, .Data2 = value.Data2, .Data3 = value.Data3, .Data4 = value.Data4 };
 }
 
 fn call(comptime method: []const u8, object: anytype, args: anytype) tsf.HRESULT {
@@ -39,8 +144,7 @@ fn release(object: anytype) void {
 }
 
 fn knownIme(value: tsf.TF_INPUTPROCESSORPROFILE) bool {
-    return value.dwProfileType == tsf.TF_PROFILETYPE_INPUTPROCESSOR and value.langid == ja and
-        std.meta.eql(value.clsid, microsoft_ime) and std.meta.eql(value.guidProfile, japanese_profile);
+    return ime_profile.matchesMicrosoftJapaneseIme(value.dwProfileType, value.langid, fromTsfGuid(value.clsid), fromTsfGuid(value.guidProfile));
 }
 
 const Profiles = struct {
@@ -50,9 +154,9 @@ const Profiles = struct {
     fn open() !Profiles {
         if (tsf.CoInitializeEx(null, tsf.COINIT_APARTMENTTHREADED) < 0) return error.ImeComUnavailable;
         errdefer tsf.CoUninitialize();
-        var raw_base: [*c]tsf.ITfInputProcessorProfiles = null;
+        var raw_base: ?*tsf.ITfInputProcessorProfiles = null;
         if (tsf.TF_CreateInputProcessorProfiles(&raw_base) != tsf.S_OK or raw_base == null) return error.ImeProfilesUnavailable;
-        const base: *tsf.ITfInputProcessorProfiles = raw_base;
+        const base: *tsf.ITfInputProcessorProfiles = raw_base.?;
         errdefer release(base);
         var manager: ?*anyopaque = null;
         if (call("QueryInterface", base, .{ &profile_manager_iid, &manager }) != tsf.S_OK or manager == null)
@@ -94,45 +198,9 @@ const Profiles = struct {
     }
 };
 
-const State = struct {
-    foreground: usize,
-    focus: usize,
-    layout: usize,
-    microsoft_ime: bool,
-    open: bool,
-};
-
-const Counts = struct {
-    enter_down: u32 = 0,
-    enter_up: u32 = 0,
-    carriage_or_line_feed: u32 = 0,
-    open_status_notifications: u32 = 0,
-};
-
-const Report = struct {
-    passed: bool = false,
-    probe: bool,
-    failure: ?[]const u8 = null,
-    restore_failure: ?[]const u8 = null,
-    microsoft_ime_enabled: ?bool = null,
-    active_before_is_microsoft: ?bool = null,
-    original_profile_open: ?bool = null,
-    profile_activation_hresult: ?i32 = null,
-    owner_pid: ?u32 = null,
-    window: ?usize = null,
-    edit: ?usize = null,
-    before_open: ?State = null,
-    closed_baseline: ?State = null,
-    opened: ?State = null,
-    after_insert: ?State = null,
-    expected_text: []const u8 = literal,
-    actual_text: ?[]const u8 = null,
-    actual_utf16: ?[]const u16 = null,
-    counts: Counts = .{},
-    restored_open: ?bool = null,
-    restored_profile: ?bool = null,
-    restored_original_open: ?bool = null,
-};
+const State = reports.ImeState;
+const Counts = reports.ImeCounts;
+const Report = reports.ImeReport;
 
 pub fn main() !void {
     const args = try std.process.argsAlloc(alloc);
@@ -147,7 +215,7 @@ pub fn main() !void {
     const owned = arena.allocator();
     try std.fs.cwd().makeDir(args[1]);
     const path = try std.fs.cwd().realpathAlloc(owned, args[1]);
-    var report: Report = .{ .probe = probe };
+    var report: Report = .{ .probe = probe, .expected_text = literal };
     verify(owned, &report) catch |failure| {
         report.failure = @errorName(failure);
     };
@@ -175,7 +243,7 @@ const Fixture = struct {
         const host = win.CreateWindowExW(win.WS_EX_TOOLWINDOW, class, windows.wide("ChatPalette IME 検証"), win.WS_OVERLAPPEDWINDOW, win.CW_USEDEFAULT, win.CW_USEDEFAULT, 500, 192, null, null, wc.hInstance, null) orelse return error.CreateImeFixtureWindow;
         errdefer _ = win.DestroyWindow(host);
         const edit = win.CreateWindowExW(win.WS_EX_CLIENTEDGE, windows.wide("EDIT"), windows.wide(""), win.WS_CHILD | win.WS_VISIBLE | win.ES_MULTILINE, 20, 20, 432, 90, host, null, wc.hInstance, null) orelse return error.CreateImeFixtureEdit;
-        if (win.SetWindowSubclass(edit, editProc, 1, @intFromPtr(counts)) == 0) return error.ObserveImeFixtureEdit;
+        if (windows.SetWindowSubclass(edit, editProc, 1, @intFromPtr(counts)) == 0) return error.ObserveImeFixtureEdit;
         return .{ .host = host, .edit = edit, .pid = win.GetCurrentProcessId(), .thread = win.GetCurrentThreadId() };
     }
 
@@ -199,18 +267,8 @@ const Fixture = struct {
     fn show(self: Fixture) !void {
         if (!self.ownsBoth()) return error.ImeFixtureWindowNotOwned;
         _ = win.ShowWindow(self.host, win.SW_SHOWNORMAL);
-        _ = win.SetForegroundWindow(self.host);
-        if (win.GetForegroundWindow() != self.host) {
-            const other = win.GetWindowThreadProcessId(win.GetForegroundWindow(), null);
-            const linked = other != 0 and other != self.thread and win.AttachThreadInput(self.thread, other, 1) != 0;
-            defer if (linked) {
-                _ = win.AttachThreadInput(self.thread, other, 0);
-            };
-            if (!self.ownsBoth()) return error.ImeFixtureWindowNotOwned;
-            _ = win.BringWindowToTop(self.host);
-            _ = win.SetForegroundWindow(self.host);
-        }
-        if (win.GetForegroundWindow() != self.host) return error.ImeFixtureFocusChanged;
+        harness.activateOwnedWindow(self.host, self.pid, harness.step_timeout_ms) catch return error.ImeFixtureFocusChanged;
+        if (!self.ownsBoth()) return error.ImeFixtureWindowNotOwned;
         _ = win.SetFocus(self.edit);
         try self.front();
     }
@@ -262,9 +320,9 @@ fn verify(owned: std.mem.Allocator, report: *Report) !void {
         return;
     }
 
-    var raw_thread_mgr: [*c]tsf.ITfThreadMgr = null;
+    var raw_thread_mgr: ?*tsf.ITfThreadMgr = null;
     if (tsf.TF_CreateThreadMgr(&raw_thread_mgr) != tsf.S_OK or raw_thread_mgr == null) return error.ImeThreadManagerUnavailable;
-    const thread_mgr: *tsf.ITfThreadMgr = raw_thread_mgr;
+    const thread_mgr: *tsf.ITfThreadMgr = raw_thread_mgr.?;
     defer release(thread_mgr);
     var client_id: tsf.TfClientId = 0;
     if (call("Activate", thread_mgr, .{&client_id}) != tsf.S_OK) return error.ImeThreadManagerInactive;
@@ -308,7 +366,7 @@ fn verify(owned: std.mem.Allocator, report: *Report) !void {
     if (!report.opened.?.open or !report.opened.?.microsoft_ime) return error.MicrosoftImeDidNotOpen;
 
     try fixture.front();
-    try input.insert(alloc, fixture.host, literal);
+    try keyboard.insert(alloc, @ptrCast(fixture.host), literal);
     var buffer: [128]u16 = undefined;
     const deadline = win.GetTickCount64() + 4500;
     while (win.GetTickCount64() < deadline) {
@@ -343,7 +401,7 @@ fn restoreProfile(fixture: Fixture, profiles: Profiles, previous: tsf.TF_INPUTPR
     if (!fixture.ownsBoth()) return error.ImeFixtureWindowNotOwned;
     if (switched) {
         if (profiles.selectPrevious(previous) != tsf.S_OK) return error.ImeProfileNotRestored;
-        if (win.GetForegroundWindow() == fixture.host) try dispatchFor(fixture, 125);
+        if (win.GetForegroundWindow() == fixture.host and win.GetFocus() == fixture.edit) try dispatchFor(fixture, 125);
     }
     const current = try profiles.active();
     report.restored_profile = current.dwProfileType == previous.dwProfileType and current.langid == previous.langid and
@@ -392,27 +450,12 @@ fn editProc(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.L
         win.WM_IME_NOTIFY => if (wparam == tsf.IMN_SETOPENSTATUS) {
             counts.open_status_notifications += 1;
         },
-        win.WM_NCDESTROY => _ = win.RemoveWindowSubclass(hwnd, editProc, id),
+        win.WM_NCDESTROY => _ = windows.RemoveWindowSubclass(hwnd, editProc, id),
         else => {},
     }
-    return win.DefSubclassProc(hwnd, message, wparam, lparam);
+    return windows.DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
 fn equal(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
-}
-
-test "provider selection validates both Microsoft identifiers and the Japanese profile type" {
-    var value = std.mem.zeroes(tsf.TF_INPUTPROCESSORPROFILE);
-    value.langid = ja;
-    value.dwProfileType = tsf.TF_PROFILETYPE_INPUTPROCESSOR;
-    value.clsid = microsoft_ime;
-    value.guidProfile = japanese_profile;
-    try std.testing.expect(knownIme(value));
-    value.guidProfile.Data1 +%= 1;
-    try std.testing.expect(!knownIme(value));
-}
-
-test {
-    _ = input;
 }

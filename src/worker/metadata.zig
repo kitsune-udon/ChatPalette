@@ -1,7 +1,11 @@
 const std = @import("std");
-const sdk = @import("windows.zig").sdk;
+const builtin = @import("builtin");
+const domain = @import("domain");
+const win = @import("windows.zig");
+const sdk = win.sdk;
 const Video = @import("uia.zig").Video;
-const resolution = @import("../resolve_deadline.zig");
+const resolution = @import("resolve_deadline");
+const channelKey = domain.youtube.channelKey;
 
 pub const Metadata = struct {
     author: []const u8,
@@ -13,15 +17,24 @@ pub const Metadata = struct {
     }
 };
 
-const Entry = struct { time: i64, result: anyerror!Metadata };
+const Entry = struct {
+    fetched_at: i64,
+    last_used: i64,
+    result: anyerror!Metadata,
+};
 const Fetch = *const fn (std.mem.Allocator, Video, u64) anyerror!Metadata;
 const Clock = *const fn () i64;
+
+fn monotonicMillis() i64 {
+    return @intCast(resolution.now());
+}
 
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(Video, Entry) = .empty,
-    fetch: Fetch = fetchMetadata,
-    clock: Clock = std.time.milliTimestamp,
+    sessions: HttpSessions = .{},
+    fetch: ?Fetch = null,
+    clock: Clock = monotonicMillis,
 
     pub fn deinit(self: *Cache) void {
         var it = self.entries.valueIterator();
@@ -29,68 +42,86 @@ pub const Cache = struct {
             if (entry.result) |value| value.deinit(self.allocator) else |_| {}
         }
         self.entries.deinit(self.allocator);
+        self.sessions.deinit();
+    }
+
+    fn isExpired(entry: Entry, now_ms: i64) bool {
+        const available = if (entry.result) |_| true else |_| false;
+        const lifetime: i64 = if (available) 12 * 60 * 60 * 1000 else 5 * 1000;
+        return now_ms < entry.fetched_at or now_ms - entry.fetched_at >= lifetime;
     }
 
     pub fn resolve(self: *Cache, video: Video, deadline: u64, target: anytype) !?Metadata {
         try resolution.check(deadline);
         const now_ms = self.clock();
-        var expired: std.ArrayList(Video) = .empty;
-        defer expired.deinit(self.allocator);
-        var it = self.entries.iterator();
-        var oldest: ?Video = null;
-        var oldest_time: i64 = now_ms;
-        var success_count: usize = 0;
-        var failure_count: usize = 0;
-        while (it.next()) |item| {
-            const entry = item.value_ptr.*;
-            const available = if (entry.result) |_| true else |_| false;
-            const lifetime: i64 = if (available) 12 * 60 * 60 * 1000 else 5 * 1000;
-            if (now_ms < entry.time or now_ms - entry.time >= lifetime) {
-                try expired.append(self.allocator, item.key_ptr.*);
-                continue;
+        if (self.entries.getPtr(video)) |entry| {
+            if (!isExpired(entry.*, now_ms)) {
+                entry.last_used = now_ms;
+                const current = try target.confirm(true);
+                try resolution.check(deadline);
+                if (!current) return null;
+                return try entry.result;
             }
-            if (available) {
-                success_count += 1;
-                if (oldest == null or entry.time < oldest_time) {
-                    oldest = item.key_ptr.*;
-                    oldest_time = entry.time;
-                }
-            } else failure_count += 1;
-        }
-        for (expired.items) |id| self.remove(id);
-        if (self.entries.get(video)) |entry| {
-            const current = try target.confirm(if (entry.result) |_| true else |_| false);
-            try resolution.check(deadline);
-            if (!current) return null;
-            return try entry.result;
+            self.remove(video);
         }
 
-        const value = self.fetch(self.allocator, video, deadline);
-        if (value) |_| {} else |failure| if (failure == error.ResolveDeadlineExceeded) return failure;
+        const value = if (self.fetch) |custom_fetch|
+            custom_fetch(self.allocator, video, deadline)
+        else
+            fetchMetadata(self.allocator, &self.sessions, video, deadline);
+        if (value) |_| {} else |failure| switch (failure) {
+            error.ResolveDeadlineExceeded,
+            error.OutOfMemory,
+            error.HttpOpenFailed,
+            error.HttpSetupFailed,
+            error.HttpConnectionFailed,
+            error.HttpRequestFailed,
+            error.HttpReadFailed,
+            => return failure,
+            else => {},
+        }
         errdefer if (value) |meta| meta.deinit(self.allocator) else |_| {};
         try resolution.check(deadline);
-        const current = try target.confirm(if (value) |_| true else |_| false);
+        const current = try target.confirm(false);
         try resolution.check(deadline);
         if (!current) {
             if (value) |meta| meta.deinit(self.allocator) else |_| {}
             return null;
         }
-        if (value) |_| {
-            if (success_count >= 128) self.remove(oldest.?);
-        } else |_| {
-            if (failure_count >= 128) {
-                expired.clearRetainingCapacity();
-                it = self.entries.iterator();
-                while (it.next()) |entry| {
-                    if (entry.value_ptr.result) |_| {} else |_| try expired.append(self.allocator, entry.key_ptr.*);
-                }
-                for (expired.items) |id| self.remove(id);
-            }
+        if (self.entries.count() >= 128) {
+            self.pruneBeforeInsert(self.clock());
         }
         try resolution.check(deadline);
-        try self.entries.put(self.allocator, video, .{ .time = self.clock(), .result = value });
+        const stored_at = self.clock();
+        try self.entries.put(self.allocator, video, .{ .fetched_at = stored_at, .last_used = stored_at, .result = value });
         // From this point the cache owns the successful fetch.
         return if (value) |meta| meta else |failure| failure;
+    }
+
+    fn pruneBeforeInsert(self: *Cache, now_ms: i64) void {
+        var expired: [128]Video = undefined;
+        var expired_len: usize = 0;
+        var lru_victim: ?Video = null;
+        var lru_time: i64 = std.math.maxInt(i64);
+        var it = self.entries.iterator();
+        while (it.next()) |item| {
+            const entry = item.value_ptr.*;
+            if (isExpired(entry, now_ms)) {
+                if (expired_len < expired.len) {
+                    expired[expired_len] = item.key_ptr.*;
+                    expired_len += 1;
+                }
+                continue;
+            }
+            if (lru_victim == null or entry.last_used < lru_time) {
+                lru_victim = item.key_ptr.*;
+                lru_time = entry.last_used;
+            }
+        }
+        for (expired[0..expired_len]) |id| self.remove(id);
+        if (self.entries.count() >= 128) {
+            if (lru_victim) |victim| self.remove(victim);
+        }
     }
 
     fn remove(self: *Cache, video: Video) void {
@@ -100,55 +131,54 @@ pub const Cache = struct {
     }
 };
 
-fn channelKey(allocator: std.mem.Allocator, address: []const u8) ![]const u8 {
-    if (std.mem.indexOfAny(u8, address, "\r\n\t\\") != null) return error.InvalidChannel;
-    const uri = try std.Uri.parse(address);
-    const host = (uri.host orelse return error.InvalidChannel).percent_encoded;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or
-        !(std.ascii.eqlIgnoreCase(host, "youtube.com") or std.ascii.eqlIgnoreCase(host, "www.youtube.com"))) return error.InvalidChannel;
-    const raw = try uri.path.toRawMaybeAlloc(allocator);
-    const key = std.mem.trimEnd(u8, raw, "/");
-    for ([_][]const u8{ "/@", "/channel/", "/user/", "/c/" }) |prefix| {
-        if (!std.ascii.startsWithIgnoreCase(key, prefix)) continue;
-        const segment = key[prefix.len..];
-        if (segment.len != 0 and std.mem.indexOfAny(u8, segment, "/\r\n\x00") == null) return key;
-    }
-    return error.InvalidChannel;
-}
-
 fn copyMetadata(allocator: std.mem.Allocator, json: []const u8) !Metadata {
-    var arena = std.heap.ArenaAllocator.init(allocator);
+    var stack = std.heap.stackFallback(4096, allocator);
+    var arena = std.heap.ArenaAllocator.init(stack.get());
     defer arena.deinit();
     const scratch = arena.allocator();
-    const payload = try std.json.parseFromSliceLeaky(struct {
+    const payload = std.json.parseFromSliceLeaky(struct {
         author_name: []const u8,
         author_url: []const u8,
-    }, scratch, json, .{ .ignore_unknown_fields = true });
+    }, scratch, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidMetadata,
+    };
     if (payload.author_name.len == 0) return error.MissingAuthor;
+    if (!std.unicode.utf8ValidateSlice(payload.author_name) or std.mem.indexOfScalar(u8, payload.author_name, 0) != null)
+        return error.InvalidMetadata;
     const key = try channelKey(scratch, payload.author_url);
     const author = try allocator.dupe(u8, payload.author_name);
     errdefer allocator.free(author);
     return .{ .author = author, .channel = try allocator.dupe(u8, key) };
 }
 
+var test_live_request_states: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+
 const RequestState = struct {
+    allocator: std.mem.Allocator,
     event: sdk.HANDLE,
     refs: std.atomic.Value(u32) = .init(1),
     completion: std.atomic.Value(u32) = .init(0),
     read_count: std.atomic.Value(u32) = .init(0),
     chunk: [4096]u8 = undefined,
 
-    fn create() !*RequestState {
-        const state = try std.heap.page_allocator.create(RequestState);
-        errdefer std.heap.page_allocator.destroy(state);
-        state.* = .{ .event = sdk.CreateEventW(null, 0, 0, null) orelse return error.HttpSetupFailed };
+    fn create(allocator: std.mem.Allocator) !*RequestState {
+        const state = try allocator.create(RequestState);
+        errdefer allocator.destroy(state);
+        state.* = .{
+            .allocator = allocator,
+            .event = sdk.CreateEventW(null, 0, 0, null) orelse return error.HttpSetupFailed,
+        };
+        if (builtin.is_test) _ = test_live_request_states.fetchAdd(1, .monotonic);
         return state;
     }
 
     fn release(self: *RequestState) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         _ = sdk.CloseHandle(self.event);
-        std.heap.page_allocator.destroy(self);
+        const allocator = self.allocator;
+        allocator.destroy(self);
+        if (builtin.is_test) _ = test_live_request_states.fetchSub(1, .release);
     }
 
     fn register(self: *RequestState, request: sdk.HINTERNET) !void {
@@ -197,50 +227,150 @@ const RequestState = struct {
     }
 };
 
-fn fetchMetadata(allocator: std.mem.Allocator, video: Video, deadline: u64) !Metadata {
+fn fetchMetadata(allocator: std.mem.Allocator, sessions: *HttpSessions, video: Video, deadline: u64) !Metadata {
     const wide = std.unicode.utf8ToUtf16LeStringLiteral;
     var path: [112]u8 = undefined;
     const uri = try std.fmt.bufPrint(&path, "/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{s}", .{&video});
     var uri_wide: [113]u16 = undefined;
     for (uri, 0..) |ch, i| uri_wide[i] = ch;
     uri_wide[uri.len] = 0;
-    return fetchHttp(allocator, wide("www.youtube.com"), sdk.INTERNET_DEFAULT_HTTPS_PORT, uri_wide[0..uri.len :0], sdk.WINHTTP_FLAG_SECURE, sdk.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, deadline);
+    return fetchHttp(allocator, sessions, wide("www.youtube.com"), sdk.INTERNET_DEFAULT_HTTPS_PORT, uri_wide[0..uri.len :0], sdk.WINHTTP_FLAG_SECURE, sdk.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, deadline);
 }
 
-fn fetchHttp(allocator: std.mem.Allocator, host: [:0]const u16, port: u16, path: [*:0]const u16, flags: u32, proxy: u32, deadline: u64) !Metadata {
+const youtube_host = std.unicode.utf8ToUtf16LeStringLiteral("www.youtube.com");
+
+const HttpSessions = struct {
+    auto_proxy: win.WinHttpHandle = .{},
+    no_proxy: win.WinHttpHandle = .{},
+    youtube_conn: win.WinHttpHandle = .{},
+
+    const Acquired = struct {
+        session: sdk.HINTERNET,
+        conn: sdk.HINTERNET,
+        owned_session: win.WinHttpHandle = .{},
+        owned_conn: win.WinHttpHandle = .{},
+
+        fn deinit(self: *Acquired) void {
+            self.owned_conn.deinit();
+            self.owned_session.deinit();
+        }
+    };
+
+    fn acquireSession(self: *HttpSessions, proxy: u32) !struct { handle: sdk.HINTERNET, owned: win.WinHttpHandle = .{} } {
+        const slot: ?*win.WinHttpHandle = switch (proxy) {
+            sdk.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY => &self.auto_proxy,
+            sdk.WINHTTP_ACCESS_TYPE_NO_PROXY => &self.no_proxy,
+            else => null,
+        };
+        if (slot) |cached| {
+            if (cached.get()) |session| return .{ .handle = session };
+        }
+        var session = win.WinHttpHandle.fromOwned(sdk.WinHttpOpen(std.unicode.utf8ToUtf16LeStringLiteral("ChatPalette"), proxy, null, null, sdk.WINHTTP_FLAG_ASYNC));
+        if (session.get() == null) return error.HttpOpenFailed;
+        errdefer session.deinit();
+        const http_timeout_ms: i32 = @intCast(resolution.total_ms / 2);
+        if (sdk.WinHttpSetTimeouts(session.get().?, http_timeout_ms, http_timeout_ms, http_timeout_ms, http_timeout_ms) == sdk.FALSE) return error.HttpSetupFailed;
+        if (slot) |cached| {
+            cached.* = session;
+            return .{ .handle = cached.get().? };
+        }
+        return .{ .handle = session.get().?, .owned = session };
+    }
+
+    fn acquireConnection(self: *HttpSessions, proxy: u32, host: [:0]const u16, port: u16) !Acquired {
+        var session = try self.acquireSession(proxy);
+        errdefer session.owned.deinit();
+        const cache_youtube = proxy == sdk.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY and
+            port == sdk.INTERNET_DEFAULT_HTTPS_PORT and
+            std.mem.eql(u16, host, youtube_host);
+        if (cache_youtube) {
+            if (self.youtube_conn.get()) |conn| {
+                return .{ .session = session.handle, .conn = conn };
+            }
+        }
+        var conn = win.WinHttpHandle.fromOwned(sdk.WinHttpConnect(session.handle, host, port, 0));
+        if (conn.get() == null) return error.HttpConnectionFailed;
+        if (cache_youtube) {
+            self.youtube_conn = conn;
+            return .{ .session = session.handle, .conn = self.youtube_conn.get().? };
+        }
+        return .{ .session = session.handle, .conn = conn.get().?, .owned_session = session.owned, .owned_conn = conn };
+    }
+
+    fn resetOnError(self: *HttpSessions, proxy: u32, host: [:0]const u16, port: u16) void {
+        const is_youtube = proxy == sdk.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY and
+            port == sdk.INTERNET_DEFAULT_HTTPS_PORT and
+            std.mem.eql(u16, host, youtube_host);
+        // Transient network errors only drop the cached connection handle, preserving the WinHTTP session & proxy cache.
+        if (is_youtube) {
+            self.youtube_conn.deinit();
+        }
+    }
+
+    fn deinit(self: *HttpSessions) void {
+        self.youtube_conn.deinit();
+        self.auto_proxy.deinit();
+        self.no_proxy.deinit();
+    }
+};
+
+fn fetchHttp(allocator: std.mem.Allocator, sessions: *HttpSessions, host: [:0]const u16, port: u16, path: [*:0]const u16, flags: u32, proxy: u32, deadline: u64) !Metadata {
     try resolution.check(deadline);
-    const session = sdk.WinHttpOpen(std.unicode.utf8ToUtf16LeStringLiteral("ChatPalette"), proxy, null, null, sdk.WINHTTP_FLAG_ASYNC) orelse
-        return error.HttpOpenFailed;
-    defer _ = sdk.WinHttpCloseHandle(session);
-    if (sdk.WinHttpSetTimeouts(session, 4000, 4000, 4000, 4000) == sdk.FALSE) return error.HttpSetupFailed;
-    const conn = sdk.WinHttpConnect(session, host, port, 0) orelse return error.HttpConnectionFailed;
-    defer _ = sdk.WinHttpCloseHandle(conn);
-    const state = try RequestState.create();
+    var acquired = try sessions.acquireConnection(proxy, host, port);
+    var connection_broken = false;
+    defer {
+        acquired.deinit();
+        if (connection_broken) sessions.resetOnError(proxy, host, port);
+    }
+    const state = try RequestState.create(allocator);
     defer state.release();
-    const request = sdk.WinHttpOpenRequest(conn, std.unicode.utf8ToUtf16LeStringLiteral("GET"), path, null, null, null, flags) orelse
+    var request = win.WinHttpHandle.fromOwned(sdk.WinHttpOpenRequest(acquired.conn, std.unicode.utf8ToUtf16LeStringLiteral("GET"), path, null, null, null, flags));
+    if (request.get() == null) {
+        connection_broken = true;
         return error.HttpRequestFailed;
-    defer _ = sdk.WinHttpCloseHandle(request);
+    }
+    defer request.deinit();
+    const req_handle = request.get().?;
     // Keep the request on the known HTTPS origin, which is also the only
     // oEmbed destination exposed by the UI.
     var redirect: u32 = sdk.WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    if (sdk.WinHttpSetOption(request, sdk.WINHTTP_OPTION_REDIRECT_POLICY, &redirect, @sizeOf(u32)) == sdk.FALSE)
+    if (sdk.WinHttpSetOption(req_handle, sdk.WINHTTP_OPTION_REDIRECT_POLICY, &redirect, @sizeOf(u32)) == sdk.FALSE)
         return error.HttpSetupFailed;
-    try state.register(request);
+    try state.register(req_handle);
     try resolution.check(deadline);
-    if (sdk.WinHttpSendRequest(request, null, 0, null, 0, 0, @intFromPtr(state)) == sdk.FALSE) return error.HttpRequestFailed;
-    try state.awaitCompletion(sdk.WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, deadline, error.HttpRequestFailed);
-    if (sdk.WinHttpReceiveResponse(request, null) == sdk.FALSE) return error.HttpRequestFailed;
-    try state.awaitCompletion(sdk.WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, deadline, error.HttpRequestFailed);
+    if (sdk.WinHttpSendRequest(req_handle, null, 0, null, 0, 0, @intFromPtr(state)) == sdk.FALSE) {
+        connection_broken = true;
+        return error.HttpRequestFailed;
+    }
+    state.awaitCompletion(sdk.WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, deadline, error.HttpRequestFailed) catch |err| {
+        if (err == error.HttpRequestFailed or err == error.ResolveDeadlineExceeded) connection_broken = true;
+        return err;
+    };
+    if (sdk.WinHttpReceiveResponse(req_handle, null) == sdk.FALSE) {
+        connection_broken = true;
+        return error.HttpRequestFailed;
+    }
+    state.awaitCompletion(sdk.WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, deadline, error.HttpRequestFailed) catch |err| {
+        if (err == error.HttpRequestFailed or err == error.ResolveDeadlineExceeded) connection_broken = true;
+        return err;
+    };
     var status: u32 = 0;
     var status_size: u32 = @sizeOf(u32);
-    if (sdk.WinHttpQueryHeaders(request, sdk.WINHTTP_QUERY_STATUS_CODE | sdk.WINHTTP_QUERY_FLAG_NUMBER, null, &status, &status_size, null) == sdk.FALSE or
+    if (sdk.WinHttpQueryHeaders(req_handle, sdk.WINHTTP_QUERY_STATUS_CODE | sdk.WINHTTP_QUERY_FLAG_NUMBER, null, &status, &status_size, null) == sdk.FALSE or
         status != 200) return error.HttpResponseFailed;
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
+    try body.ensureTotalCapacity(allocator, 2048);
     while (true) {
         try resolution.check(deadline);
-        if (sdk.WinHttpReadData(request, &state.chunk, state.chunk.len, null) == sdk.FALSE) return error.HttpReadFailed;
-        try state.awaitCompletion(sdk.WINHTTP_CALLBACK_STATUS_READ_COMPLETE, deadline, error.HttpReadFailed);
+        if (sdk.WinHttpReadData(req_handle, &state.chunk, state.chunk.len, null) == sdk.FALSE) {
+            connection_broken = true;
+            return error.HttpReadFailed;
+        }
+        state.awaitCompletion(sdk.WINHTTP_CALLBACK_STATUS_READ_COMPLETE, deadline, error.HttpReadFailed) catch |err| {
+            if (err == error.HttpReadFailed or err == error.ResolveDeadlineExceeded) connection_broken = true;
+            return err;
+        };
         const count = state.read_count.load(.monotonic);
         if (count == 0) break;
         if (body.items.len + count > 256 * 1024) return error.MetadataTooLarge;
@@ -257,7 +387,9 @@ test "channel links are bound to HTTPS YouTube and the known path types" {
     try std.testing.expectEqualStrings("/@日本語", try channelKey(temp, "https://www.youtube.com/@%E6%97%A5%E6%9C%AC%E8%AA%9E/"));
     try std.testing.expectError(error.InvalidChannel, channelKey(temp, "https://www.youtube.com.example.com/@name"));
     try std.testing.expectError(error.InvalidChannel, channelKey(temp, "https://youtube.com/channel/foo%2fbar"));
+    try std.testing.expectError(error.InvalidChannel, channelKey(temp, "https://youtube.com/@%ff"));
     try std.testing.expectError(error.InvalidChannel, channelKey(temp, "http://youtube.com/@name"));
+    try std.testing.expectError(error.InvalidMetadata, copyMetadata(temp, "{\"author_name\":\"a\\u0000b\",\"author_url\":\"https://youtube.com/@name\"}"));
 }
 
 const Counter = struct {
@@ -377,16 +509,29 @@ test "WinHTTP cancels a slow streaming response and can fetch again" {
     const host = std.unicode.utf8ToUtf16LeStringLiteral("127.0.0.1");
     const path = std.unicode.utf8ToUtf16LeStringLiteral("/oembed");
     const alloc = std.testing.allocator;
+    var sessions: HttpSessions = .{};
+    defer sessions.deinit();
     const thread = try std.Thread.spawn(.{}, Fixture.run, .{ &server, &failure });
     {
         defer thread.join();
         const start = resolution.now();
-        try std.testing.expectError(error.ResolveDeadlineExceeded, fetchHttp(alloc, host, port, path, 0, sdk.WINHTTP_ACCESS_TYPE_NO_PROXY, start + 750));
+        try std.testing.expectError(error.ResolveDeadlineExceeded, fetchHttp(alloc, &sessions, host, port, path, 0, sdk.WINHTTP_ACCESS_TYPE_NO_PROXY, start + 750));
         try std.testing.expect(resolution.now() - start < 1750);
-        const meta = try fetchHttp(alloc, host, port, path, 0, sdk.WINHTTP_ACCESS_TYPE_NO_PROXY, resolution.now() + 5000);
+        const meta = try fetchHttp(alloc, &sessions, host, port, path, 0, sdk.WINHTTP_ACCESS_TYPE_NO_PROXY, resolution.now() + 5000);
         defer meta.deinit(alloc);
         try std.testing.expectEqualStrings("Test", meta.author);
         try std.testing.expectEqualStrings("/@name", meta.channel);
     }
+    sessions.deinit();
+    const wait_deadline = resolution.now() + 2000;
+    while (test_live_request_states.load(.acquire) != 0 and resolution.now() < wait_deadline) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(usize, 0), test_live_request_states.load(.acquire));
     if (failure) |err| return err;
+}
+
+test "copyMetadata normalizes malformed JSON errors to error.InvalidMetadata" {
+    try std.testing.expectError(error.InvalidMetadata, copyMetadata(std.testing.allocator, "{not-json"));
+    try std.testing.expectError(error.InvalidMetadata, copyMetadata(std.testing.allocator, "{\"author_name\":\"OnlyName\"}"));
 }

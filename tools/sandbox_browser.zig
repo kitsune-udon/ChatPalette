@@ -1,23 +1,25 @@
 const std = @import("std");
-const browser = @import("browser.zig");
+const win32 = @import("win32.zig");
 const Browser = @import("fixture_browser.zig").Browser;
 const files = @import("files.zig");
+const manifest = @import("manifest.zig");
 const process = @import("process.zig");
+const reports = @import("reports.zig");
 const sandbox = @import("sandbox.zig");
-const test_runner = @import("test_runner.zig");
+const sandbox_common = @import("sandbox_common.zig");
 
-const app_name = "ChatPalette.exe";
-const fixture_name = "chatpalette-browser-fixture.exe";
+const app_name = manifest.app_name;
+const fixture_name = manifest.testCaseByName("browser-fixture").executable;
 const selection_name = "browser-inputs.json";
 const observations_name = "browser-observations.json";
-const fixture_deadline_ms = 180_000;
-const guest_deadline_ms = 240_000;
-// Sandbox logon tasks can take the foreground after the browser is ready.
-const guest_startup_ms = 35_000;
+const fixture_deadline_ms = manifest.testCaseByName("browser-fixture").timeout_ms;
+const guest_deadline_ms = manifest.sandbox_browser_guest_deadline_ms;
+const guest_startup_ms = sandbox_common.guest_startup_ms;
 
 const Pins = struct {
     application: files.HexDigest,
     fixture: files.HexDigest,
+    controller: files.HexDigest,
     browser: Browser,
     browser_executable: files.HexDigest,
     runtime_dll: files.HexDigest,
@@ -30,6 +32,7 @@ const Report = struct {
     fixture: ?process.Result = null,
     browser_version: ?[]const u8 = null,
     pins: ?Pins = null,
+    observations_sha256: ?files.HexDigest = null,
     desktop_wait_ms: ?u64 = null,
 };
 
@@ -46,13 +49,13 @@ pub fn host(allocator: std.mem.Allocator, app: []const u8, fixture: []const u8, 
     const resolved_browser = try cwd.realpathAlloc(alloc, browser_path);
     const selected = try Browser.fromPath(resolved_browser);
     const browser_name = selected.executable();
-    const version = try browser.executableVersion(alloc, resolved_browser);
+    const version = try win32.executableVersion(alloc, resolved_browser);
     const runtime = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(resolved_browser).?, version });
     var source = try cwd.openDir(runtime, .{ .no_follow = true, .iterate = true });
     defer source.close();
-    const absolute_output = try std.fs.path.resolve(alloc, &.{ try std.process.getCwdAlloc(alloc), output });
-    const parent = try cwd.realpathAlloc(alloc, std.fs.path.dirname(absolute_output) orelse return error.InvalidSandboxBrowserOutput);
-    const destination = try std.fs.path.join(alloc, &.{ parent, std.fs.path.basename(absolute_output) });
+    const prepared = try files.prepareNewOutputPath(alloc, output);
+    const parent = try cwd.realpathAlloc(alloc, prepared.parent);
+    const destination = try std.fs.path.join(alloc, &.{ parent, std.fs.path.basename(prepared.absolute) });
     const relative_output = try std.fs.path.relative(alloc, runtime, destination);
     if (!std.fs.path.isAbsolute(relative_output)) {
         var components = try std.fs.path.componentIterator(relative_output);
@@ -60,63 +63,61 @@ pub fn host(allocator: std.mem.Allocator, app: []const u8, fixture: []const u8, 
         if (!std.mem.eql(u8, first.name, "..")) return error.SandboxBrowserOutputInsideRuntime;
     }
 
+    const sealed_browser = try files.SealedFile.open(alloc, resolved_browser);
+    defer sealed_browser.close();
+
     const layout = try sandbox.Layout.create(alloc, destination);
     var input = try cwd.openDir(layout.input, .{ .no_follow = true });
     defer input.close();
-    try cwd.copyFile(app, input, app_name, .{});
-    try cwd.copyFile(fixture, input, fixture_name, .{});
-    try cwd.copyFile(try std.fs.selfExePathAlloc(alloc), input, sandbox.tool_name, .{});
-    try cwd.copyFile(resolved_browser, input, browser_name, .{});
-    const staged_version = try browser.executableVersion(alloc, try std.fs.path.join(alloc, &.{ layout.input, browser_name }));
+    const core = try sandbox_common.StagedHostCore.stage(alloc, input, layout.input, app, app_name, fixture, fixture_name);
+    defer core.close();
+    const mounted_browser = try sealed_browser.copyVerifiedSealed(alloc, input, layout.input, browser_name);
+    defer mounted_browser.close();
+    const staged_version = try win32.executableVersion(alloc, mounted_browser.path);
     if (!std.mem.eql(u8, staged_version, version)) return error.SandboxInputChanged;
 
     try copyRuntime(source, input, version, selected);
-    const expected = try readPins(alloc, input, version, selected);
+    const mounted_dll = try files.SealedFile.open(alloc, try std.fs.path.join(alloc, &.{ layout.input, version, selected.runtimeDll() }));
+    defer mounted_dll.close();
+    const expected: Pins = .{
+        .application = files.hex(core.app.digest),
+        .fixture = files.hex(core.runner.digest),
+        .controller = files.hex(core.tool.digest),
+        .browser = selected,
+        .browser_executable = files.hex(mounted_browser.digest),
+        .runtime_dll = files.hex(mounted_dll.digest),
+    };
     try files.writeNew(input, selection_name, try std.json.Stringify.valueAlloc(alloc, expected, .{ .whitespace = .indent_2 }));
     try layout.configure(alloc, .browser);
     if (try session.run(Report, alloc, layout, guest_deadline_ms)) |report| {
-        if (!report.passed or report.fixture == null or !guestImagesMatch(report, version, expected))
+        const fixture_result = report.fixture orelse return error.SandboxBrowserFailed;
+        const expected_obs = report.observations_sha256 orelse return error.SandboxBrowserFailed;
+        if (!report.passed or report.failure != null or report.cleanup_failure != null or
+            !fixture_result.passed() or !guestImagesMatch(report, version, expected))
             return error.SandboxBrowserFailed;
-        var results = try cwd.openDir(layout.evidence, .{ .no_follow = true });
-        defer results.close();
-        try test_runner.validateBrowserReport(alloc, try results.readFileAlloc(alloc, observations_name, 4 * 1024 * 1024), expected.application);
+        const obs = try sandbox_common.verifyHostPostRun(
+            alloc,
+            layout.evidence,
+            observations_name,
+            &.{ core.app, core.runner, core.tool, mounted_browser, mounted_dll },
+        );
+        if (!std.mem.eql(u8, &files.hex(files.digest(obs)), &expected_obs))
+            return error.SandboxBrowserEvidenceChanged;
+        try reports.validateBrowserReport(alloc, obs, expected.application);
     }
+}
+
+fn skipBrowserRuntimeDir(selected: Browser, name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "Installer") or
+        (selected == .brave and std.ascii.eqlIgnoreCase(name, "BraveVpnWireguardService"));
 }
 
 fn copyRuntime(source: std.fs.Dir, destination: std.fs.Dir, version: []const u8, selected: Browser) !void {
     try destination.makeDir(version);
     var output = try destination.openDir(version, .{ .no_follow = true });
     defer output.close();
-    try copyTree(source, output, selected);
-}
-
-fn copyTree(source: std.fs.Dir, destination: std.fs.Dir, root_browser: ?Browser) !void {
-    var iterator = source.iterate();
-    while (try iterator.next()) |entry| {
-        if (root_browser != null and (std.ascii.eqlIgnoreCase(entry.name, "Installer") or (root_browser == .brave and std.ascii.eqlIgnoreCase(entry.name, "BraveVpnWireguardService")))) continue;
-        switch (entry.kind) {
-            .file => try source.copyFile(entry.name, destination, entry.name, .{}),
-            .directory => {
-                var nested = try source.openDir(entry.name, .{ .no_follow = true, .iterate = true });
-                defer nested.close();
-                try destination.makeDir(entry.name);
-                var local = try destination.openDir(entry.name, .{ .no_follow = true });
-                defer local.close();
-                try copyTree(nested, local, null);
-            },
-            else => return error.UnexpectedBrowserBundleEntry,
-        }
-    }
-}
-
-fn readPins(alloc: std.mem.Allocator, dir: std.fs.Dir, version: []const u8, selected: Browser) !Pins {
-    return .{
-        .application = files.hex(try files.readDigest(dir, app_name)),
-        .fixture = files.hex(try files.readDigest(dir, fixture_name)),
-        .browser = selected,
-        .browser_executable = files.hex(try files.readDigest(dir, selected.executable())),
-        .runtime_dll = files.hex(try files.readDigest(dir, try std.fs.path.join(alloc, &.{ version, selected.runtimeDll() }))),
-    };
+    files.copyTree(source, output, selected, skipBrowserRuntimeDir) catch |err|
+        return if (err == error.UnexpectedTreeEntry) error.UnexpectedBrowserBundleEntry else err;
 }
 
 fn guestImagesMatch(report: Report, version: []const u8, expected: Pins) bool {
@@ -125,66 +126,96 @@ fn guestImagesMatch(report: Report, version: []const u8, expected: Pins) bool {
 }
 
 pub fn guest(allocator: std.mem.Allocator, input: []const u8, output: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var evidence = try std.fs.cwd().openDir(output, .{ .no_follow = true });
-    defer evidence.close();
-    try files.writeNew(evidence, "sandbox-browser.started", "");
-    var report: Report = .{};
-    runFixture(alloc, input, output, evidence, &report) catch |failure| {
-        report.failure = @errorName(failure);
-    };
-    report.passed = report.failure == null and report.cleanup_failure == null;
-    try process.saveResult(alloc, output, report);
-    if (!report.passed) return error.SandboxBrowserFailed;
+    return sandbox_common.runGuestEntry(
+        Report,
+        allocator,
+        input,
+        output,
+        "sandbox-browser.started",
+        observations_name,
+        error.SandboxBrowserEvidenceExists,
+        error.SandboxBrowserFailed,
+        runFixture,
+    );
 }
 
 fn runFixture(alloc: std.mem.Allocator, input_path: []const u8, output_path: []const u8, evidence: std.fs.Dir, report: *Report) !void {
-    var startup = try std.time.Timer.start();
     const cwd = std.fs.cwd();
     var input = try cwd.openDir(input_path, .{ .no_follow = true });
     defer input.close();
-    const selection = try input.readFileAlloc(alloc, selection_name, 4096);
-    const expected = try std.json.parseFromSliceLeaky(Pins, alloc, selection, .{});
-    const work_path = try files.newDirectory(alloc, try std.process.getEnvVarOwned(alloc, "TEMP"), "ChatPaletteBrowser-");
+    const expected = try sandbox_common.readGuestPins(Pins, alloc, input, selection_name);
+    const work_path = try sandbox_common.createGuestWorkDir(alloc, "ChatPaletteBrowser-");
     var work = try cwd.openDir(work_path, .{ .no_follow = true });
     defer work.close();
     const selected = expected.browser;
     const browser_name = selected.executable();
-    for ([_][]const u8{ app_name, fixture_name, browser_name }) |name| try input.copyFile(name, work, name, .{});
-    const browser_exe = try std.fs.path.join(alloc, &.{ work_path, browser_name });
-    const version = try browser.executableVersion(alloc, browser_exe);
-    var source = try input.openDir(version, .{ .no_follow = true, .iterate = true });
-    defer source.close();
-    try copyRuntime(source, work, version, selected);
+    // Copy only writable app & fixture binaries to `%TEMP%`; launch browser directly from read-only
+    // mapped input (with `--user-data-dir` in `%TEMP%`) to avoid duplicating ~300 MB of Chromium runtime.
+    const core = try sandbox_common.StagedGuestCore.stage(alloc, input, work, work_path, app_name, fixture_name);
+    defer core.close();
+    const mapped_browser = try files.SealedFile.open(alloc, try std.fs.path.join(alloc, &.{ input_path, browser_name }));
+    defer mapped_browser.close();
+    const version = try win32.executableVersion(alloc, mapped_browser.path);
+    const mapped_dll = try files.SealedFile.open(alloc, try std.fs.path.join(alloc, &.{ input_path, version, selected.runtimeDll() }));
+    defer mapped_dll.close();
     report.browser_version = version;
-    report.pins = try readPins(alloc, work, version, selected);
+    report.pins = .{
+        .application = files.hex(core.app.digest),
+        .fixture = files.hex(core.runner.digest),
+        .controller = files.hex(core.controller.digest),
+        .browser = selected,
+        .browser_executable = files.hex(mapped_browser.digest),
+        .runtime_dll = files.hex(mapped_dll.digest),
+    };
     if (!std.meta.eql(report.pins.?, expected)) return error.SandboxInputChanged;
 
-    const startup_remaining = guest_startup_ms * std.time.ns_per_ms -| startup.read();
-    if (startup_remaining != 0) std.Thread.sleep(startup_remaining);
-    report.desktop_wait_ms = startup_remaining / std.time.ns_per_ms;
+    // Start the guest shell-wait timer AFTER hashing the ~300 MB browser runtime so slow I/O cannot skip shell settle.
+    var startup = try std.time.Timer.start();
+    report.desktop_wait_ms = sandbox_common.waitGuestStartup(&startup, guest_startup_ms);
 
     try sandbox.silenceGuest(alloc, input_path, output_path, evidence);
     const raw = try std.fs.path.join(alloc, &.{ work_path, "fixture" });
     const observed = process.observe(alloc, &.{
-        try std.fs.path.join(alloc, &.{ work_path, fixture_name }),
-        try std.fs.path.join(alloc, &.{ work_path, app_name }),
+        core.runner.path,
+        core.app.path,
         raw,
-        browser_exe,
+        mapped_browser.path,
     }, work_path, evidence, fixture_deadline_ms);
     report.fixture = observed.result;
-    if (observed.cleanup_failure) |failure| report.cleanup_failure = @errorName(failure);
-    const path = try std.fs.path.join(alloc, &.{ raw, "result.json" });
-    const text = cwd.readFileAlloc(alloc, path, 4 * 1024 * 1024) catch |failure| switch (failure) {
-        error.FileNotFound => null,
-        else => return failure,
+    const text = try sandbox_common.finishGuestObservation(
+        alloc,
+        raw,
+        evidence,
+        observations_name,
+        observed,
+        &report.cleanup_failure,
+        &.{ core.app, core.runner, mapped_browser, mapped_dll, core.controller },
+        error.BrowserFixtureDidNotStart,
+        error.BrowserFixtureFailed,
+        error.BrowserFixtureEvidenceMissing,
+    );
+    report.observations_sha256 = files.hex(files.digest(text));
+    try reports.validateBrowserReport(alloc, text, expected.application);
+}
+
+test "sandbox browser filters installer dirs and matches pinned images" {
+    const t = std.testing;
+    try t.expect(skipBrowserRuntimeDir(.brave, "Installer"));
+    try t.expect(skipBrowserRuntimeDir(.brave, "BraveVpnWireguardService"));
+    try t.expect(!skipBrowserRuntimeDir(.chrome, "BraveVpnWireguardService"));
+    try t.expect(!skipBrowserRuntimeDir(.brave, "Locales"));
+
+    const hash = files.hex(files.digest("pin"));
+    const pins: Pins = .{
+        .application = hash,
+        .fixture = hash,
+        .controller = hash,
+        .browser = .brave,
+        .browser_executable = hash,
+        .runtime_dll = hash,
     };
-    if (text) |data| try files.writeNew(evidence, observations_name, data);
-    if (observed.failure) |failure| return failure;
-    const result = observed.result orelse return error.BrowserFixtureDidNotStart;
-    if (result.exit_code != 0 or result.timed_out) return error.BrowserFixtureFailed;
-    try test_runner.validateBrowserReport(alloc, text orelse return error.BrowserFixtureEvidenceMissing, expected.application);
-    if (result.stderr_bytes != 0) return error.UnexpectedTestStderr;
+    const ok: Report = .{ .passed = true, .browser_version = "130.0.0.1", .pins = pins };
+    try t.expect(guestImagesMatch(ok, "130.0.0.1", pins));
+    try t.expect(!guestImagesMatch(ok, "130.0.0.2", pins));
+    try t.expect(!guestImagesMatch(.{ .passed = true, .browser_version = "130.0.0.1", .pins = null }, "130.0.0.1", pins));
 }
