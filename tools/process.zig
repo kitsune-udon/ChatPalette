@@ -1,17 +1,19 @@
+//! Unified Win32 Job-Object child process launcher, stdio capture, and atomic JSON result writer.
 const std = @import("std");
 const files = @import("files.zig");
-const win32 = @import("win32.zig");
+const abi = @import("win_abi_core");
+const tools_abi = abi.tools;
 const win = std.os.windows;
 
-const CreateJobObjectW = win32.CreateJobObjectW;
-const SetInformationJobObject = win32.SetInformationJobObject;
-const QueryInformationJobObject = win32.QueryInformationJobObject;
-const AssignProcessToJobObject = win32.AssignProcessToJobObject;
-const TerminateJobObject = win32.TerminateJobObject;
-const ResumeThread = win32.ResumeThread;
+const CreateJobObjectW = abi.CreateJobObjectW;
+const SetInformationJobObject = abi.SetInformationJobObject;
+const QueryInformationJobObject = abi.QueryInformationJobObject;
+const AssignProcessToJobObject = abi.AssignProcessToJobObject;
+const TerminateJobObject = abi.TerminateJobObject;
+const ResumeThread = abi.ResumeThread;
 
-const ExtendedLimits = win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
-const Accounting = win32.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
+const ExtendedLimits = abi.JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+const Accounting = abi.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
 
 pub const Result = struct {
     exit_code: u32,
@@ -56,7 +58,7 @@ fn commandLine(allocator: std.mem.Allocator, argv: []const []const u8) ![:0]u16 
 
 fn jobCount(job: win.HANDLE) !u32 {
     var account: Accounting = undefined;
-    if (QueryInformationJobObject(job, win32.JobObjectBasicAccountingInformation, &account, @sizeOf(Accounting), null) == 0) {
+    if (QueryInformationJobObject(job, abi.JobObjectBasicAccountingInformation, &account, @sizeOf(Accounting), null) == 0) {
         return error.CouldNotQueryTestJob;
     }
     return account.ActiveProcesses;
@@ -76,75 +78,200 @@ fn newKillOnCloseJob() !win.HANDLE {
     const job = CreateJobObjectW(null, null) orelse return error.CouldNotCreateTestJob;
     errdefer win.CloseHandle(job);
     var limits: ExtendedLimits = .{};
-    limits.BasicLimitInformation.LimitFlags = win32.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (SetInformationJobObject(job, win32.JobObjectExtendedLimitInformation, &limits, @sizeOf(ExtendedLimits)) == 0)
+    limits.BasicLimitInformation.LimitFlags = abi.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (SetInformationJobObject(job, abi.JobObjectExtendedLimitInformation, &limits, @sizeOf(ExtendedLimits)) == 0)
         return error.CouldNotSetTestJobLimits;
     return job;
 }
 
-pub const SandboxConnector = struct {
-    handle: win.HANDLE,
-    job: win.HANDLE,
+fn cleanupUnassigned(handle: win.HANDLE) !void {
+    try win.TerminateProcess(handle, 125);
+    try win.WaitForSingleObject(handle, 5000);
+}
 
-    pub fn start(alloc: std.mem.Allocator, argv: []const []const u8) !SandboxConnector {
-        const job = try newKillOnCloseJob();
-        errdefer win.CloseHandle(job);
-        var child = std.process.Child.init(argv, alloc);
-        child.stdin_behavior = .Ignore;
-        child.stdout_behavior = .Ignore;
-        child.stderr_behavior = .Ignore;
-        child.start_suspended = true;
-        try child.spawn();
-        defer win.CloseHandle(child.thread_handle);
-        errdefer {
-            cleanupUnassigned(child.id) catch |err| std.debug.print("Sandbox接続プロセスの後始末 {s}\n", .{@errorName(err)});
-            win.CloseHandle(child.id);
-        }
-        if (AssignProcessToJobObject(job, child.id) == 0) return error.CouldNotAssignSandboxConnector;
-        if (ResumeThread(child.thread_handle) == std.math.maxInt(u32)) return error.CouldNotResumeSandboxConnector;
-        return .{ .handle = child.id, .job = job };
-    }
-
-    pub fn stop(self: SandboxConnector) !void {
-        try stopJob(self.job);
-    }
-
-    pub fn close(self: SandboxConnector) void {
-        win.CloseHandle(self.job);
-        win.CloseHandle(self.handle);
-    }
-};
-
-/// Runs a child process with inherited standard I/O inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-/// Job Object so interrupting or terminating the parent never leaves orphaned sibling tools or descendants.
-pub fn runInherited(allocator: std.mem.Allocator, argv: []const []const u8) !u32 {
-    if (argv.len == 0) return error.InvalidProcessArgument;
-    const job = try newKillOnCloseJob();
-    defer win.CloseHandle(job);
-    var child = std.process.Child.init(argv, allocator);
-    child.stdin_behavior = .Inherit;
-    child.stdout_behavior = .Inherit;
-    child.stderr_behavior = .Inherit;
-    child.start_suspended = true;
-    try child.spawn();
-    defer win.CloseHandle(child.thread_handle);
-    defer win.CloseHandle(child.id);
-    var assigned = false;
-    var stop_attempted = false;
-    defer if (!stop_attempted) {
-        const cleanup = if (assigned) stopJob(job) else cleanupUnassigned(child.id);
-        cleanup catch {};
+fn openNullDevice(access: win.DWORD, open_err: anyerror) !win.HANDLE {
+    var attributes = win.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = win.TRUE,
     };
-    if (AssignProcessToJobObject(job, child.id) == 0) return error.CouldNotAssignTestJob;
-    assigned = true;
-    if (ResumeThread(child.thread_handle) == std.math.maxInt(u32)) return error.CouldNotResumeTest;
-    try win.WaitForSingleObject(child.id, win.INFINITE);
-    var exit_code: u32 = 1;
-    if (win.kernel32.GetExitCodeProcess(child.id, &exit_code) == 0)
-        return error.CouldNotReadTestExitCode;
-    stop_attempted = true;
-    try stopJob(job);
-    return exit_code;
+    const handle = win.kernel32.CreateFileW(
+        std.unicode.utf8ToUtf16LeStringLiteral("NUL"),
+        access,
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE,
+        &attributes,
+        win.OPEN_EXISTING,
+        0,
+        null,
+    );
+    if (handle == win.INVALID_HANDLE_VALUE) return open_err;
+    return handle;
+}
+
+fn nullInput() !win.HANDLE {
+    return openNullDevice(win.GENERIC_READ, error.CouldNotOpenNullInput);
+}
+
+fn nullOutput() !win.HANDLE {
+    return openNullDevice(win.GENERIC_WRITE, error.CouldNotOpenNullOutput);
+}
+
+/// Creates an inheritable temporary file in `%TEMP%` with `FILE_FLAG_DELETE_ON_CLOSE` so the OS
+/// removes it automatically once the last handle closes (zero thread spawn, zero disk leaks).
+fn createDeleteOnCloseTemp(allocator: std.mem.Allocator, prefix: []const u8) !win.HANDLE {
+    const temp_dir = try std.process.getEnvVarOwned(allocator, "TEMP");
+    defer allocator.free(temp_dir);
+    var nonce: [8]u8 = undefined;
+    var attributes = win.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = win.TRUE,
+    };
+    const flags: win.DWORD = win.FILE_ATTRIBUTE_TEMPORARY | win.FILE_FLAG_DELETE_ON_CLOSE;
+    for (0..16) |_| {
+        std.crypto.random.bytes(&nonce);
+        const name = try std.fmt.allocPrint(allocator, "{s}-{x}.tmp", .{ prefix, &nonce });
+        defer allocator.free(name);
+        const full = try std.fs.path.join(allocator, &.{ temp_dir, name });
+        defer allocator.free(full);
+        const full_w = try files.toExtendedWinPathW(allocator, full);
+        defer allocator.free(full_w);
+        const handle = win.kernel32.CreateFileW(
+            full_w.ptr,
+            win.GENERIC_READ | win.GENERIC_WRITE,
+            win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+            &attributes,
+            win.CREATE_NEW,
+            flags,
+            null,
+        );
+        if (handle != win.INVALID_HANDLE_VALUE) return handle;
+        if (win.GetLastError() != .FILE_EXISTS) return error.CouldNotCreateTempCapture;
+    }
+    return error.CouldNotCreateTempCapture;
+}
+
+fn readHandleFromStart(allocator: std.mem.Allocator, handle: win.HANDLE, max_bytes: usize, truncate: bool) ![]u8 {
+    const file: std.fs.File = .{ .handle = handle };
+    try file.seekTo(0);
+    const end_pos = try file.getEndPos();
+    if (!truncate and end_pos > max_bytes) return error.StreamTooLong;
+    const to_read: usize = @intCast(@min(end_pos, @as(u64, max_bytes)));
+    const buf = try allocator.alloc(u8, to_read);
+    errdefer allocator.free(buf);
+    var filled: usize = 0;
+    while (filled < to_read) {
+        const n = try file.read(buf[filled..]);
+        if (n == 0) break;
+        filled += n;
+    }
+    return if (filled == to_read) buf else allocator.realloc(buf, filled);
+}
+
+fn spawnSuspended(
+    allocator: std.mem.Allocator,
+    exe: []const u8,
+    argv: []const []const u8,
+    cwd: []const u8,
+    visible: bool,
+    inherit_handles: abi.BOOL,
+    startup: *abi.STARTUPINFOW,
+) !abi.PROCESS_INFORMATION {
+    const exe_w = try files.toExtendedWinPathW(allocator, exe);
+    defer allocator.free(exe_w);
+    const cwd_w = try files.toExtendedWinPathW(allocator, cwd);
+    defer allocator.free(cwd_w);
+    const cmd_w = try commandLine(allocator, argv);
+    defer allocator.free(cmd_w);
+    var info: abi.PROCESS_INFORMATION = std.mem.zeroes(abi.PROCESS_INFORMATION);
+    var creation_flags: u32 = abi.CREATE_SUSPENDED;
+    if (!visible) creation_flags |= abi.CREATE_NO_WINDOW;
+
+    if (inherit_handles != 0 and (startup.dwFlags & win.STARTF_USESTDHANDLES) != 0) {
+        // Confine handle inheritance strictly to the child's stdio handles via
+        // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so concurrent parallel spawns never inherit sibling handles.
+        var handle_list: [3]abi.HANDLE = undefined;
+        var list_len: usize = 0;
+        for ([_]abi.HANDLE{ startup.hStdInput, startup.hStdOutput, startup.hStdError }) |maybe_h| {
+            const h = maybe_h orelse continue;
+            if (h == win.INVALID_HANDLE_VALUE) continue;
+            var duplicate = false;
+            for (handle_list[0..list_len]) |existing| {
+                if (existing == h) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                handle_list[list_len] = h;
+                list_len += 1;
+            }
+        }
+        if (list_len != 0) {
+            var attr_size: usize = 0;
+            _ = tools_abi.InitializeProcThreadAttributeList(null, 1, 0, &attr_size);
+            if (attr_size == 0) return error.CouldNotInitProcThreadAttributes;
+            const attr_buf = try allocator.alignedAlloc(u8, .of(usize), attr_size);
+            defer allocator.free(attr_buf);
+            if (tools_abi.InitializeProcThreadAttributeList(attr_buf.ptr, 1, 0, &attr_size) == 0)
+                return error.CouldNotInitProcThreadAttributes;
+            defer tools_abi.DeleteProcThreadAttributeList(attr_buf.ptr);
+            if (tools_abi.UpdateProcThreadAttribute(
+                attr_buf.ptr,
+                0,
+                tools_abi.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                @ptrCast(&handle_list),
+                list_len * @sizeOf(abi.HANDLE),
+                null,
+                null,
+            ) == 0) return error.CouldNotUpdateProcThreadAttributes;
+
+            var startup_ex: tools_abi.STARTUPINFOEXW = .{
+                .StartupInfo = startup.*,
+                .lpAttributeList = attr_buf.ptr,
+            };
+            startup_ex.StartupInfo.cb = @sizeOf(tools_abi.STARTUPINFOEXW);
+            if (abi.CreateProcessW(
+                exe_w.ptr,
+                cmd_w.ptr,
+                null,
+                null,
+                1,
+                creation_flags | tools_abi.EXTENDED_STARTUPINFO_PRESENT,
+                null,
+                cwd_w.ptr,
+                &startup_ex.StartupInfo,
+                &info,
+            ) == 0) return mapCreateProcessError(exe);
+            return info;
+        }
+    }
+    if (abi.CreateProcessW(
+        exe_w.ptr,
+        cmd_w.ptr,
+        null,
+        null,
+        inherit_handles,
+        creation_flags,
+        null,
+        cwd_w.ptr,
+        startup,
+        &info,
+    ) == 0) return mapCreateProcessError(exe);
+    return info;
+}
+
+fn mapCreateProcessError(exe: []const u8) anyerror {
+    const last_err = win.GetLastError();
+    return switch (last_err) {
+        .FILE_NOT_FOUND, .PATH_NOT_FOUND => error.FileNotFound,
+        .ACCESS_DENIED => error.AccessDenied,
+        .INVALID_NAME => error.InvalidExe,
+        else => {
+            std.debug.print("CreateProcessW 失敗 (Win32 error {d}): {s}\n", .{ @intFromEnum(last_err), exe });
+            return error.Unexpected;
+        },
+    };
 }
 
 const CapturedStdio = struct {
@@ -152,7 +279,7 @@ const CapturedStdio = struct {
     stderr: ?std.fs.File = null,
     stdin: ?win.HANDLE = null,
 
-    fn open(dir: std.fs.Dir, startup: *win.STARTUPINFOW) !CapturedStdio {
+    fn open(dir: std.fs.Dir, startup: *abi.STARTUPINFOW) !CapturedStdio {
         var self: CapturedStdio = .{};
         errdefer self.close();
         self.stdout = try dir.createFile("stdout.txt", .{ .exclusive = true, .read = true });
@@ -174,145 +301,187 @@ const CapturedStdio = struct {
     }
 };
 
-pub const EnvOverride = struct {
-    key: []const u8,
-    value: []const u8,
-};
-
-fn buildWindowsEnvBlock(allocator: std.mem.Allocator, overrides: []const EnvOverride) ![]u16 {
-    var env_map = try std.process.getEnvMap(allocator);
-    defer env_map.deinit();
-    for (overrides) |entry| {
-        try env_map.put(entry.key, entry.value);
-    }
-    return std.process.createWindowsEnvBlock(allocator, &env_map);
-}
-
-fn spawnSuspended(
-    allocator: std.mem.Allocator,
-    exe: []const u8,
-    argv: []const []const u8,
-    cwd: []const u8,
-    visible: bool,
-    inherit_handles: win.BOOL,
-    env_overrides: []const EnvOverride,
-    startup: *win.STARTUPINFOW,
-) !win.PROCESS_INFORMATION {
-    const exe_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, exe);
-    defer allocator.free(exe_w);
-    const cwd_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, cwd);
-    defer allocator.free(cwd_w);
-    const cmd_w = try commandLine(allocator, argv);
-    defer allocator.free(cmd_w);
-    const env_block: ?[]u16 = if (env_overrides.len != 0) try buildWindowsEnvBlock(allocator, env_overrides) else null;
-    defer if (env_block) |block| allocator.free(block);
-    var info: win.PROCESS_INFORMATION = undefined;
-    try win.CreateProcessW(exe_w.ptr, cmd_w.ptr, null, null, inherit_handles, .{
-        .create_suspended = true,
-        .create_no_window = !visible,
-        .create_unicode_environment = env_block != null,
-    }, if (env_block) |block| block.ptr else null, cwd_w.ptr, startup, &info);
-    return info;
-}
-
-pub const ManagedChild = struct {
+/// Unified suspended-spawn + Kill-On-Close Job-Object child process handle.
+pub const Child = struct {
     handle: win.HANDLE,
     pid: u32,
-    job: win.HANDLE,
+    job: ?win.HANDLE,
 
-    pub const Options = struct {
-        visible: bool = false,
-        output: ?std.fs.Dir = null,
+    pub const Stdio = enum {
+        inherit,
+        null_dev,
     };
 
-    pub fn start(allocator: std.mem.Allocator, argv: []const []const u8, cwd: []const u8, options: Options) !ManagedChild {
-        if (argv.len == 0) return error.InvalidProcessArgument;
-        var startup = std.mem.zeroes(win.STARTUPINFOW);
-        startup.cb = @sizeOf(win.STARTUPINFOW);
-        var stdio: CapturedStdio = .{};
-        defer stdio.close();
-        const inherit: win.BOOL = if (options.output) |dir| blk: {
-            stdio = try CapturedStdio.open(dir, &startup);
-            break :blk win.TRUE;
-        } else win.FALSE;
+    pub const Options = struct {
+        cwd: ?[]const u8 = null,
+        visible: bool = false,
+        stdio: Stdio = .inherit,
+        assign_err: anyerror = error.CouldNotAssignTestJob,
+        resume_err: anyerror = error.CouldNotResumeTest,
+    };
 
-        const job = try newKillOnCloseJob();
-        errdefer win.CloseHandle(job);
-        const info = try spawnSuspended(allocator, argv[0], argv, cwd, options.visible, inherit, &.{}, &startup);
-        defer win.CloseHandle(info.hThread);
+    const SpawnOptions = struct {
+        exe: []const u8,
+        argv: []const []const u8,
+        cwd: []const u8,
+        visible: bool = false,
+        use_job: bool = true,
+        inherit_handles: abi.BOOL = 0,
+        startup: *abi.STARTUPINFOW,
+        assign_err: anyerror = error.CouldNotAssignTestJob,
+        resume_err: anyerror = error.CouldNotResumeTest,
+    };
+
+    const WaitOutcome = struct {
+        exit_code: u32,
+        timed_out: bool,
+    };
+
+    fn spawnInternal(allocator: std.mem.Allocator, opts: SpawnOptions) !Child {
+        const job: ?win.HANDLE = if (opts.use_job) try newKillOnCloseJob() else null;
+        errdefer if (job) |j| win.CloseHandle(j);
+
+        const info = try spawnSuspended(allocator, opts.exe, opts.argv, opts.cwd, opts.visible, opts.inherit_handles, opts.startup);
+        const h_thread = info.hThread orelse return opts.resume_err;
+        const h_process = info.hProcess orelse return opts.assign_err;
+        defer win.CloseHandle(h_thread);
+        var assigned = false;
         errdefer {
-            cleanupUnassigned(info.hProcess) catch {};
-            win.CloseHandle(info.hProcess);
+            if (assigned) {
+                stopJob(job.?) catch {};
+            } else {
+                cleanupUnassigned(h_process) catch {};
+            }
+            win.CloseHandle(h_process);
         }
-        if (AssignProcessToJobObject(job, info.hProcess) == 0) return error.CouldNotAssignTestJob;
-        if (ResumeThread(info.hThread) == std.math.maxInt(u32)) return error.CouldNotResumeTest;
-        return .{ .handle = info.hProcess, .pid = info.dwProcessId, .job = job };
+        if (job) |j| {
+            if (AssignProcessToJobObject(j, h_process) == 0) return opts.assign_err;
+            assigned = true;
+        }
+        if (ResumeThread(h_thread) == std.math.maxInt(u32)) return opts.resume_err;
+        return .{ .handle = h_process, .pid = info.dwProcessId, .job = job };
     }
 
-    pub fn finishJob(self: ManagedChild) !void {
-        try stopJob(self.job);
+    pub fn start(allocator: std.mem.Allocator, argv: []const []const u8, options: Options) !Child {
+        if (argv.len == 0) return error.InvalidProcessArgument;
+        var startup = std.mem.zeroes(abi.STARTUPINFOW);
+        startup.cb = @sizeOf(abi.STARTUPINFOW);
+        var null_in: ?win.HANDLE = null;
+        defer if (null_in) |h| win.CloseHandle(h);
+        var null_out: ?win.HANDLE = null;
+        defer if (null_out) |h| win.CloseHandle(h);
+
+        const inherit: abi.BOOL = switch (options.stdio) {
+            .inherit => 0,
+            .null_dev => blk: {
+                null_in = try nullInput();
+                null_out = try nullOutput();
+                startup.dwFlags = win.STARTF_USESTDHANDLES;
+                startup.hStdInput = null_in.?;
+                startup.hStdOutput = null_out.?;
+                startup.hStdError = null_out.?;
+                break :blk 1;
+            },
+        };
+
+        const owned_cwd: ?[]u8 = if (options.cwd == null) try std.process.getCwdAlloc(allocator) else null;
+        defer if (owned_cwd) |c| allocator.free(c);
+        return spawnInternal(allocator, .{
+            .exe = argv[0],
+            .argv = argv,
+            .cwd = options.cwd orelse owned_cwd.?,
+            .visible = options.visible,
+            .use_job = true,
+            .inherit_handles = inherit,
+            .startup = &startup,
+            .assign_err = options.assign_err,
+            .resume_err = options.resume_err,
+        });
     }
 
-    pub fn close(self: ManagedChild) void {
-        win.CloseHandle(self.job);
+    fn finishCleanup(self: Child, exited: bool) !void {
+        if (self.job) |j| {
+            try stopJob(j);
+        } else if (!exited) {
+            try cleanupUnassigned(self.handle);
+        }
+    }
+
+    fn waitAndStop(self: Child, timeout_ms: u32, cleanup_failure: ?*?anyerror) !WaitOutcome {
+        var exited = false;
+        var stop_attempted = false;
+        defer if (!stop_attempted) {
+            self.finishCleanup(exited) catch |failure| {
+                if (cleanup_failure) |slot| slot.* = failure;
+            };
+        };
+        const timed_out = wait_single: {
+            win.WaitForSingleObject(self.handle, timeout_ms) catch |err| {
+                if (err == error.WaitTimeOut) break :wait_single true;
+                return err;
+            };
+            break :wait_single false;
+        };
+        exited = !timed_out;
+        var exit_code: u32 = 124;
+        if (exited and win.kernel32.GetExitCodeProcess(self.handle, &exit_code) == 0)
+            return error.CouldNotReadTestExitCode;
+        stop_attempted = true;
+        self.finishCleanup(exited) catch |failure| {
+            if (cleanup_failure) |slot| {
+                slot.* = failure;
+            } else {
+                return failure;
+            }
+        };
+        return .{ .exit_code = exit_code, .timed_out = timed_out };
+    }
+
+    pub fn stop(self: Child) !void {
+        try self.finishCleanup(false);
+    }
+
+    pub fn close(self: Child) void {
+        if (self.job) |j| win.CloseHandle(j);
         win.CloseHandle(self.handle);
+    }
+
+    pub fn fromHandleForTest(handle: win.HANDLE, pid: u32) Child {
+        if (!@import("builtin").is_test) @compileError("Child.fromHandleForTest is test-only");
+        return .{ .handle = handle, .pid = pid, .job = null };
     }
 };
 
-fn nullInput() !win.HANDLE {
-    var attributes = win.SECURITY_ATTRIBUTES{
-        .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
-        .lpSecurityDescriptor = null,
-        .bInheritHandle = win.TRUE,
+pub const Mode = enum {
+    canonical,
+    /// App Execution Aliases are Windows reparse points resolved by CreateProcessW.
+    app_execution_alias,
+    /// The Sandbox broker can be started by the CLI and must outlive that command.
+    sandbox_start,
+};
+
+fn resolveExecutable(allocator: std.mem.Allocator, argv: []const []const u8, timeout_ms: u32, mode: Mode) !struct { path: []const u8, owned: bool } {
+    if (argv.len == 0 or timeout_ms == 0 or timeout_ms == win.INFINITE) return error.InvalidProcessArgument;
+    const exe: []const u8 = switch (mode) {
+        .canonical => try std.fs.cwd().realpathAlloc(allocator, argv[0]),
+        .app_execution_alias, .sandbox_start => if (std.fs.path.isAbsolute(argv[0])) argv[0] else return error.ExpectedAbsoluteAppExecutionAlias,
     };
-    const handle = win.kernel32.CreateFileW(
-        std.unicode.utf8ToUtf16LeStringLiteral("NUL"),
-        win.GENERIC_READ,
-        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE,
-        &attributes,
-        win.OPEN_EXISTING,
-        0,
-        null,
-    );
-    if (handle == win.INVALID_HANDLE_VALUE) return error.CouldNotOpenNullInput;
-    return handle;
+    errdefer if (mode == .canonical) allocator.free(exe);
+    if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(exe), ".exe")) return error.ExpectedExecutable;
+    return .{ .path = exe, .owned = mode == .canonical };
 }
 
-/// Run a test in a new Job Object. The child thread starts only after assignment so its
-/// descendants cannot escape the deadline and cleanup between spawn and assignment.
+/// Run a test in a new Job Object (except `.sandbox_start`). The child thread starts only after
+/// assignment so its descendants cannot escape the deadline and cleanup between spawn and assignment.
 pub fn run(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
     cwd: []const u8,
     output: std.fs.Dir,
     timeout_ms: u32,
+    mode: Mode,
 ) !Result {
-    return requireResult(observe(allocator, argv, cwd, output, timeout_ms));
-}
-
-/// App Execution Aliases are Windows reparse points and are resolved by CreateProcessW.
-pub fn runAppExecutionAlias(
-    allocator: std.mem.Allocator,
-    argv: []const []const u8,
-    cwd: []const u8,
-    output: std.fs.Dir,
-    timeout_ms: u32,
-) !Result {
-    return requireResult(observeWithMode(allocator, argv, cwd, output, timeout_ms, .app_execution_alias, &.{}));
-}
-
-/// The Sandbox broker can be started by the CLI and must outlive that command.
-pub fn runSandboxStart(
-    allocator: std.mem.Allocator,
-    argv: []const []const u8,
-    cwd: []const u8,
-    output: std.fs.Dir,
-    timeout_ms: u32,
-) !Result {
-    return requireResult(observeWithMode(allocator, argv, cwd, output, timeout_ms, .sandbox_start, &.{}));
-}
-
-fn requireResult(observation: Observation) !Result {
+    const observation = observe(allocator, argv, cwd, output, timeout_ms, mode);
     if (observation.failure) |failure| {
         if (observation.cleanup_failure) |cleanup| {
             std.debug.print("子プロセスの後始末 {s}\n", .{@errorName(cleanup)});
@@ -329,43 +498,67 @@ pub fn observe(
     cwd: []const u8,
     output: std.fs.Dir,
     timeout_ms: u32,
-) Observation {
-    return observeWithMode(allocator, argv, cwd, output, timeout_ms, .canonical, &.{});
-}
-
-pub fn observeWithEnv(
-    allocator: std.mem.Allocator,
-    argv: []const []const u8,
-    cwd: []const u8,
-    output: std.fs.Dir,
-    timeout_ms: u32,
-    env_overrides: []const EnvOverride,
-) Observation {
-    return observeWithMode(allocator, argv, cwd, output, timeout_ms, .canonical, env_overrides);
-}
-
-const ImagePath = enum { canonical, app_execution_alias, sandbox_start };
-
-fn observeWithMode(
-    allocator: std.mem.Allocator,
-    argv: []const []const u8,
-    cwd: []const u8,
-    output: std.fs.Dir,
-    timeout_ms: u32,
-    image_path: ImagePath,
-    env_overrides: []const EnvOverride,
+    mode: Mode,
 ) Observation {
     var observation: Observation = .{};
-    observation.result = execute(allocator, argv, cwd, output, timeout_ms, image_path, env_overrides, &observation.cleanup_failure) catch |failure| {
+    observation.result = execute(allocator, argv, cwd, output, timeout_ms, mode, &observation.cleanup_failure) catch |failure| {
         observation.failure = failure;
         return observation;
     };
     return observation;
 }
 
-fn cleanupUnassigned(handle: win.HANDLE) !void {
-    try win.TerminateProcess(handle, 125);
-    try win.WaitForSingleObject(handle, 5000);
+/// Runs an App Execution Alias (e.g. `wsb.exe list --raw`) inside a Job Object and captures
+/// stdout (and up to 4 KiB of stderr for non-zero exit diagnostics) via `FILE_FLAG_DELETE_ON_CLOSE`
+/// temporary handles — zero extra threads, zero pipe deadlock, zero disk residue.
+pub fn captureStdout(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    cwd: []const u8,
+    timeout_ms: u32,
+    max_stdout_bytes: usize,
+) ![]u8 {
+    const resolved = try resolveExecutable(allocator, argv, timeout_ms, .app_execution_alias);
+    defer if (resolved.owned) allocator.free(resolved.path);
+
+    const stdout_h = try createDeleteOnCloseTemp(allocator, "cp-out");
+    defer win.CloseHandle(stdout_h);
+    const stderr_h = try createDeleteOnCloseTemp(allocator, "cp-err");
+    defer win.CloseHandle(stderr_h);
+    const null_in = try nullInput();
+    defer win.CloseHandle(null_in);
+
+    var startup = std.mem.zeroes(abi.STARTUPINFOW);
+    startup.cb = @sizeOf(abi.STARTUPINFOW);
+    startup.dwFlags = win.STARTF_USESTDHANDLES;
+    startup.hStdInput = null_in;
+    startup.hStdOutput = stdout_h;
+    startup.hStdError = stderr_h;
+
+    const child = try Child.spawnInternal(allocator, .{
+        .exe = resolved.path,
+        .argv = argv,
+        .cwd = cwd,
+        .visible = false,
+        .use_job = true,
+        .inherit_handles = 1,
+        .startup = &startup,
+    });
+    defer child.close();
+
+    const outcome = try child.waitAndStop(timeout_ms, null);
+    if (outcome.timed_out) return error.ProcessTimedOut;
+    if (outcome.exit_code != 0) {
+        if (readHandleFromStart(allocator, stderr_h, 4096, true)) |err_bytes| {
+            defer allocator.free(err_bytes);
+            const trimmed = std.mem.trim(u8, err_bytes, " \r\n\t");
+            if (trimmed.len != 0) {
+                std.debug.print("コマンド失敗 (exit={d}): {s}\n", .{ outcome.exit_code, trimmed });
+            }
+        } else |_| {}
+        return error.ProcessExitedNonZero;
+    }
+    return readHandleFromStart(allocator, stdout_h, max_stdout_bytes, false);
 }
 
 fn execute(
@@ -374,64 +567,33 @@ fn execute(
     cwd: []const u8,
     output: std.fs.Dir,
     timeout_ms: u32,
-    image_path: ImagePath,
-    env_overrides: []const EnvOverride,
+    mode: Mode,
     cleanup_failure: *?anyerror,
 ) !Result {
-    if (argv.len == 0 or timeout_ms == 0 or timeout_ms == win.INFINITE) return error.InvalidProcessArgument;
-    const exe = switch (image_path) {
-        .canonical => try std.fs.cwd().realpathAlloc(allocator, argv[0]),
-        .app_execution_alias, .sandbox_start => if (std.fs.path.isAbsolute(argv[0])) argv[0] else return error.ExpectedAbsoluteAppExecutionAlias,
-    };
-    defer if (image_path == .canonical) allocator.free(exe);
-    if (!std.ascii.eqlIgnoreCase(std.fs.path.extension(exe), ".exe")) return error.ExpectedExecutable;
+    const resolved = try resolveExecutable(allocator, argv, timeout_ms, mode);
+    defer if (resolved.owned) allocator.free(resolved.path);
 
-    var startup = std.mem.zeroes(win.STARTUPINFOW);
-    startup.cb = @sizeOf(win.STARTUPINFOW);
+    var startup = std.mem.zeroes(abi.STARTUPINFOW);
+    startup.cb = @sizeOf(abi.STARTUPINFOW);
     const stdio = try CapturedStdio.open(output, &startup);
     defer stdio.close();
 
-    const job: ?win.HANDLE = if (image_path == .sandbox_start) null else try newKillOnCloseJob();
-    defer if (job) |handle| win.CloseHandle(handle);
-
     var timer = try std.time.Timer.start();
-    const info = try spawnSuspended(allocator, exe, argv, cwd, false, win.TRUE, env_overrides, &startup);
-    defer win.CloseHandle(info.hThread);
-    defer win.CloseHandle(info.hProcess);
-    var assigned = false;
-    var exited = false;
-    var stop_attempted = false;
-    defer if (!stop_attempted) {
-        const cleanup = if (assigned) stopJob(job.?) else if (!exited) cleanupUnassigned(info.hProcess) else {};
-        cleanup catch |failure| {
-            cleanup_failure.* = failure;
-        };
-    };
+    const child = try Child.spawnInternal(allocator, .{
+        .exe = resolved.path,
+        .argv = argv,
+        .cwd = cwd,
+        .visible = false,
+        .use_job = mode != .sandbox_start,
+        .inherit_handles = 1,
+        .startup = &startup,
+    });
+    defer child.close();
 
-    if (job) |handle| {
-        if (AssignProcessToJobObject(handle, info.hProcess) == 0) return error.CouldNotAssignTestJob;
-        assigned = true;
-    }
-    if (ResumeThread(info.hThread) == std.math.maxInt(u32)) return error.CouldNotResumeTest;
-    const timed_out = wait: {
-        win.WaitForSingleObject(info.hProcess, timeout_ms) catch |err| {
-            if (err == error.WaitTimeOut) break :wait true;
-            return err;
-        };
-        break :wait false;
-    };
-    exited = !timed_out;
-    var exit_code: u32 = 124;
-    if (!timed_out and win.kernel32.GetExitCodeProcess(info.hProcess, &exit_code) == 0)
-        return error.CouldNotReadTestExitCode;
-    stop_attempted = true;
-    const cleanup = if (job) |handle| stopJob(handle) else if (timed_out) cleanupUnassigned(info.hProcess) else {};
-    cleanup catch |failure| {
-        cleanup_failure.* = failure;
-    };
+    const outcome = try child.waitAndStop(timeout_ms, cleanup_failure);
     return .{
-        .exit_code = exit_code,
-        .timed_out = timed_out,
+        .exit_code = outcome.exit_code,
+        .timed_out = outcome.timed_out,
         .stderr_bytes = try stdio.stderr.?.getEndPos(),
         .elapsed_ms = timer.read() / std.time.ns_per_ms,
     };
@@ -478,15 +640,28 @@ test "result publication preserves both a competing final result and another wri
     try std.testing.expectError(error.FileNotFound, temp.dir.access("result.pending.json", .{}));
 }
 
-test "ManagedChild.start closes stdout cleanly without double-closing when stderr creation fails" {
+test "CapturedStdio.open closes stdout cleanly without double-closing when stderr creation fails" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try files.writeNew(temp.dir, "stderr.txt", "existing");
+    var startup = std.mem.zeroes(abi.STARTUPINFOW);
+    startup.cb = @sizeOf(abi.STARTUPINFOW);
+    try std.testing.expectError(error.PathAlreadyExists, CapturedStdio.open(temp.dir, &startup));
+}
+
+test "captureStdout captures stdout via delete-on-close temp handle with zero threads" {
     const alloc = std.testing.allocator;
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     const cwd = try temp.dir.realpathAlloc(alloc, ".");
     defer alloc.free(cwd);
-    try files.writeNew(temp.dir, "stderr.txt", "existing");
-    try std.testing.expectError(
-        error.PathAlreadyExists,
-        ManagedChild.start(alloc, &.{"synthetic-missing.exe"}, cwd, .{ .output = temp.dir }),
+    const out = try captureStdout(
+        alloc,
+        &.{ "C:\\Windows\\System32\\where.exe", "cmd.exe" },
+        cwd,
+        5000,
+        4096,
     );
+    defer alloc.free(out);
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(out, "cmd.exe") != null);
 }

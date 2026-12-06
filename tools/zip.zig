@@ -134,13 +134,17 @@ pub fn create(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []cons
     try out.flush();
 }
 
+pub fn writeManifestLine(w: *std.Io.Writer, digest_val: files.Digest, name: []const u8) !void {
+    try w.print("{s}  {s}\r\n", .{ files.hex(digest_val), name });
+}
+
 pub fn makeManifest(allocator: std.mem.Allocator, entries: []const Entry) ![]u8 {
     try checkNames(allocator, entries);
     var builder = std.Io.Writer.Allocating.init(allocator);
     errdefer builder.deinit();
     for (entries) |entry| {
         if (std.ascii.eqlIgnoreCase(entry.name, manifest_name)) return error.ReservedEntryName;
-        try builder.writer.print("{s}  {s}\r\n", .{ files.hex(files.digest(entry.bytes)), entry.name });
+        try writeManifestLine(&builder.writer, files.digest(entry.bytes), entry.name);
     }
     return builder.toOwnedSlice();
 }
@@ -185,6 +189,28 @@ const PlannedEntry = struct {
     crc32: u32,
     expected_digest: files.Digest,
 };
+
+fn validateLocalHeader(
+    raw_local: *const [@sizeOf(zip.LocalFileHeader)]u8,
+    local_name: []const u8,
+    expected_name: []const u8,
+    expected_size: u64,
+    expected_crc: ?u32,
+    require_utf8_flag: bool,
+) !void {
+    const header: zip.LocalFileHeader = std.mem.bytesToValue(zip.LocalFileHeader, raw_local);
+    if (!std.mem.eql(u8, &header.signature, &zip.local_file_header_sig) or
+        header.compression_method != .store or header.extra_len != 0 or
+        (require_utf8_flag and @as(u16, @bitCast(header.flags)) != utf8_flag) or
+        header.filename_len != expected_name.len or
+        header.compressed_size != expected_size or
+        header.uncompressed_size != expected_size or
+        (expected_crc != null and header.crc32 != expected_crc.?) or
+        !std.mem.eql(u8, expected_name, local_name))
+    {
+        return error.InconsistentLocalHeader;
+    }
+}
 
 fn readExact(file: std.fs.File, dest: []u8) !void {
     const read = try file.readAll(dest);
@@ -248,21 +274,12 @@ pub fn verify(allocator: std.mem.Allocator, file: std.fs.File, manifest: []const
     for (planned[0..count_planned]) |item| {
         var raw_local_header: [@sizeOf(zip.LocalFileHeader)]u8 = undefined;
         try readExact(file, &raw_local_header);
-        const header: zip.LocalFileHeader = std.mem.bytesToValue(zip.LocalFileHeader, &raw_local_header);
-        if (!std.mem.eql(u8, &header.signature, &zip.local_file_header_sig) or
-            header.compression_method != .store or header.extra_len != 0 or
-            @as(u16, @bitCast(header.flags)) != utf8_flag or
-            header.filename_len != item.name.len or
-            header.compressed_size != item.uncompressed_size or
-            header.uncompressed_size != item.uncompressed_size or header.crc32 != item.crc32)
-        {
-            return error.InconsistentLocalHeader;
-        }
         var local_name_buf: [512]u8 = undefined;
-        try readExact(file, local_name_buf[0..item.name.len]);
-        if (!std.mem.eql(u8, item.name, local_name_buf[0..item.name.len])) return error.InconsistentLocalHeader;
+        const local_name = local_name_buf[0..item.name.len];
+        try readExact(file, local_name);
+        try validateLocalHeader(&raw_local_header, local_name, item.name, item.uncompressed_size, item.crc32, true);
         archive_sha.update(&raw_local_header);
-        archive_sha.update(local_name_buf[0..item.name.len]);
+        archive_sha.update(local_name);
 
         var sha = std.crypto.hash.sha2.Sha256.init(.{});
         var crc = std.hash.Crc32.init();
@@ -311,14 +328,10 @@ fn readStoredEntry(allocator: std.mem.Allocator, file: std.fs.File, target_name:
         try reader.seekTo(entry.file_offset);
         var raw_local: [@sizeOf(zip.LocalFileHeader)]u8 = undefined;
         try reader.interface.readSliceAll(&raw_local);
-        const header: zip.LocalFileHeader = std.mem.bytesToValue(zip.LocalFileHeader, &raw_local);
-        if (!std.mem.eql(u8, &header.signature, &zip.local_file_header_sig) or
-            header.compression_method != .store or header.extra_len != 0 or
-            header.filename_len != entry.filename_len or
-            header.uncompressed_size != entry.uncompressed_size) return error.InconsistentLocalHeader;
-        var local_name: [512]u8 = undefined;
-        try reader.interface.readSliceAll(local_name[0..name.len]);
-        if (!std.mem.eql(u8, name, local_name[0..name.len])) return error.InconsistentLocalHeader;
+        var local_name_buf: [512]u8 = undefined;
+        const local_name = local_name_buf[0..name.len];
+        try reader.interface.readSliceAll(local_name);
+        try validateLocalHeader(&raw_local, local_name, name, entry.uncompressed_size, null, false);
         const out = try allocator.alloc(u8, @intCast(entry.uncompressed_size));
         errdefer allocator.free(out);
         try reader.interface.readSliceAll(out);

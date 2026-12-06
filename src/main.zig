@@ -1,22 +1,15 @@
 const std = @import("std");
 const desktop = @import("desktop");
-const worker = @import("worker");
 
 pub fn main() void {
     const allocator = std.heap.page_allocator;
-    const args = std.process.argsAlloc(allocator) catch |err| return fatal(err);
+    const args = std.process.argsAlloc(allocator) catch |err| return fatal(null, err);
     defer std.process.argsFree(allocator, args);
-    const entry = desktop.parseArgs(args[1..]) catch {
-        std.debug.print("起動引数が不正です。引数なし、--smoke、--quiet のいずれかで起動してください。\n", .{});
-        std.process.exit(1);
-    };
-    switch (entry) {
-        .desktop => |mode| desktop.run(mode) catch |err| fatal(err),
-        .worker => |name| worker.run(name) catch |err| fatal(err),
-    }
+    const mode = desktop.parseArgs(if (args.len > 1) args[1..] else &.{}) catch |err| return fatal(null, err);
+    desktop.run(mode) catch |err| fatal(mode, err);
 }
 
-fn fatal(err: anyerror) void {
-    std.debug.print("ChatPalette: {s}\n", .{@errorName(err)});
+fn fatal(mode: ?desktop.Startup, err: anyerror) void {
+    desktop.reportStartupError(mode, err);
     std.process.exit(1);
 }

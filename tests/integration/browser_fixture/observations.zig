@@ -1,5 +1,7 @@
 const std = @import("std");
-const files = @import("tool_support").files;
+const support = @import("tool_support");
+const files = support.files;
+const reports = support.reports;
 const driver = @import("win.zig");
 
 pub const Event = struct {
@@ -24,7 +26,6 @@ pub const State = struct {
     url: []const u8 = "",
     visible: bool = false,
     focused: bool = false,
-    retired_chat: ?[]const u8,
     events: []Event,
     reactions: []Reaction,
     pointers: []Pointer,
@@ -78,18 +79,16 @@ pub const Case = struct {
     failure: ?[]const u8 = null,
     observations: std.ArrayList(Observation) = .empty,
 
-    fn serial(value: Case) Serialized {
-        return .{ .name = value.name, .passed = value.passed, .failure = value.failure, .observations = value.observations.items };
+    pub fn jsonStringify(self: Case, jws: anytype) !void {
+        try jws.write(.{
+            .name = self.name,
+            .passed = self.passed,
+            .failure = self.failure,
+            .observations = self.observations.items,
+        });
     }
-    const Serialized = struct { name: []const u8, passed: bool, failure: ?[]const u8, observations: []Observation };
 };
 
-pub const PageDiagnostic = struct {
-    action: []const u8,
-    stage: []const u8,
-    state: []const u8,
-    worker: []const u8,
-};
 pub const Report = struct {
     passed: bool = false,
     failure: ?[]const u8 = null,
@@ -104,46 +103,15 @@ pub const Report = struct {
     second_browser_exit: ?u32 = null,
     app_exit: ?u32 = null,
     restarted_app_exit: ?u32 = null,
-    previous_worker_exit: ?u32 = null,
-    cases: std.ArrayList(Case) = .empty,
-
-    pub fn serialized(self: Report, alloc: std.mem.Allocator) !Serialized {
-        const run = try alloc.alloc(Case.Serialized, self.cases.items.len);
-        for (self.cases.items, run) |item, *slot| slot.* = item.serial();
-        return .{
-            .passed = self.passed,
-            .failure = self.failure,
-            .cleanup_error = self.cleanup_error,
-            .sha256 = self.sha256,
-            .browser_pid = self.browser_pid,
-            .browser_hwnd = self.browser_hwnd,
-            .devtools_page_attempts = self.devtools_page_attempts,
-            .app_pid = self.app_pid,
-            .restarted_app_pid = self.restarted_app_pid,
-            .browser_exit = self.browser_exit,
-            .second_browser_exit = self.second_browser_exit,
-            .app_exit = self.app_exit,
-            .restarted_app_exit = self.restarted_app_exit,
-            .previous_worker_exit = self.previous_worker_exit,
-            .run = run,
-        };
-    }
-
-    const Serialized = struct {
-        passed: bool,
-        failure: ?[]const u8,
-        cleanup_error: ?[]const u8,
-        sha256: ?files.HexDigest,
-        browser_pid: ?u32,
-        browser_hwnd: ?usize,
-        devtools_page_attempts: u32,
-        app_pid: ?u32,
-        restarted_app_pid: ?u32,
-        browser_exit: ?u32,
-        second_browser_exit: ?u32,
-        app_exit: ?u32,
-        restarted_app_exit: ?u32,
-        previous_worker_exit: ?u32,
-        run: []const Case.Serialized,
-    };
+    run: []const Case = &.{},
 };
+
+comptime {
+    // Keep producer JSON fields in lockstep with `tools/reports.zig` consumer schemas.
+    for (@typeInfo(reports.BrowserCaseResult).@"struct".fields) |f| {
+        if (!@hasField(Case, f.name)) @compileError("observations.Case missing field: " ++ f.name);
+    }
+    for (@typeInfo(reports.BrowserFixtureReport).@"struct".fields) |f| {
+        if (!@hasField(Report, f.name)) @compileError("observations.Report missing field: " ++ f.name);
+    }
+}

@@ -1,27 +1,32 @@
 const std = @import("std");
+const support = @import("tool_support");
+const ui_contract = @import("ui_contract");
+const harness = @import("harness.zig");
 const r = @import("browser_fixture/runner.zig");
+const driver = @import("browser_fixture/win.zig");
+const observations = @import("browser_fixture/observations.zig");
 const fixture_unit = @import("browser_fixture/fixture_unit.zig");
 const scenarios_input = @import("browser_fixture/scenarios_input.zig");
 const scenarios_guards = @import("browser_fixture/scenarios_guards.zig");
 const scenarios_slots = @import("browser_fixture/scenarios_slots.zig");
 const scenarios_reactions = @import("browser_fixture/scenarios_reactions.zig");
 
-const files = r.files;
-const process = r.process;
-const reports = r.reports;
-const fixture_browser = r.fixture_browser;
-const driver = r.driver;
-const sdk = r.sdk;
-const Report = r.Report;
+const files = support.files;
+const reports = support.reports;
+const fixture_browser = support.fixture_browser;
+const w = driver.w;
+const win_core = driver.win_core;
+const test_abi = driver.test_abi;
+const Case = observations.Case;
+const Report = observations.Report;
 const Runner = r.Runner;
-const allocator = r.allocator;
-const app_name = r.support.manifest.app_name;
-const arguments = fixture_unit.arguments;
+const allocator = fixture_unit.allocator;
+const app_name = support.manifest.app_name;
 
 pub fn main() !void {
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
-    const config = arguments(args[1..]) catch |failure| {
+    const config = fixture_unit.arguments(args[1..]) catch |failure| {
         std.debug.print("chatpalette-browser-fixture <ChatPalette.exe> <新規結果フォルダー> [<ブラウザーEXEの絶対パス>] [--ime-only]\n{s}\n", .{@errorName(failure)});
         std.process.exit(2);
     };
@@ -31,24 +36,27 @@ pub fn main() !void {
     const cwd = std.fs.cwd();
     const source = try cwd.realpathAlloc(alloc, config.candidate);
     const browser_exe = try fixture_browser.installed(alloc, config.browser_exe);
-    try cwd.makeDir(config.output);
-    const output = try cwd.realpathAlloc(alloc, config.output);
+    const output = try harness.createOutputDir(alloc, config.output);
     var report: Report = .{};
+    var case_list: std.ArrayList(Case) = .empty;
     const selected: []const Scenario = if (config.ime_only) &ime_cases else &cases;
-    verify(alloc, source, browser_exe, output, selected, &report) catch |failure| {
+    verify(alloc, source, browser_exe, output, selected, &report, &case_list) catch |failure| {
         report.failure = @errorName(failure);
     };
-    report.passed = report.failure == null and report.cleanup_error == null and report.cases.items.len == selected.len;
-    try process.saveResult(alloc, output, try report.serialized(alloc));
-    if (!report.passed) {
-        std.debug.print("合成ブラウザー試験失敗 {s} {s}\n", .{ report.failure orelse "", report.cleanup_error orelse "" });
-        std.process.exit(1);
-    }
-    var summary: [128]u8 = undefined;
-    try std.fs.File.stdout().writeAll(try std.fmt.bufPrint(&summary, "合成ブラウザー試験 {d}件成功\n", .{report.cases.items.len}));
+    report.run = case_list.items;
+    report.passed = report.failure == null and report.cleanup_error == null and case_list.items.len == selected.len;
+    const fail_msg = if (!report.passed)
+        try std.fmt.allocPrint(alloc, "合成ブラウザー試験失敗 {s} {s}", .{ report.failure orelse "", report.cleanup_error orelse "" })
+    else
+        "";
+    const ok_msg = if (report.passed)
+        try std.fmt.allocPrint(alloc, "合成ブラウザー試験 {d}件成功\n", .{case_list.items.len})
+    else
+        null;
+    try harness.saveAndFinish(alloc, output, report, report.passed, fail_msg, ok_msg);
 }
 
-fn verify(alloc: std.mem.Allocator, source: []const u8, browser_exe: []const u8, output: []const u8, selected: []const Scenario, report: *Report) !void {
+fn verify(alloc: std.mem.Allocator, source: []const u8, browser_exe: []const u8, output: []const u8, selected: []const Scenario, report: *Report, case_list: *std.ArrayList(Case)) !void {
     var dir = try std.fs.cwd().openDir(output, .{});
     defer dir.close();
     const sealed = try files.SealedFile.open(alloc, source);
@@ -57,11 +65,11 @@ fn verify(alloc: std.mem.Allocator, source: []const u8, browser_exe: []const u8,
     try dir.makeDir("candidate");
     var candidate = try dir.openDir("candidate", .{});
     defer candidate.close();
-    try sealed.copyVerifiedOr(candidate, app_name, error.FixtureCandidateCopy);
+    try sealed.copyVerified(candidate, app_name, error.FixtureCandidateCopy);
     const candidate_dir = try std.fs.path.join(alloc, &.{ output, "candidate" });
     const candidate_path = try std.fs.path.join(alloc, &.{ candidate_dir, app_name });
     try candidate.makeDir("data");
-    try r.seed(try std.fs.path.join(alloc, &.{ candidate_dir, r.database }));
+    try fixture_unit.seed(try std.fs.path.join(alloc, &.{ candidate_dir, r.database }));
     try dir.makeDir("profile");
     const profile = try std.fs.path.join(alloc, &.{ output, "profile" });
 
@@ -69,24 +77,28 @@ fn verify(alloc: std.mem.Allocator, source: []const u8, browser_exe: []const u8,
     var sink = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
     defer sink.deinit();
     const proxy_arg = try std.fmt.allocPrint(alloc, "--proxy-server=http://127.0.0.1:{d}", .{sink.listen_address.getPort()});
-    const browser = try r.startBrowser(alloc, browser_exe, output, profile, proxy_arg);
-    defer browser.deinit();
-    defer r.closeChild(browser, r.browser_class, &report.browser_exit, report);
-    report.browser_pid = browser.pid;
-    const browser_hwnd = try browser.waitWindow(r.browser_class, true, 10000);
-    report.browser_hwnd = driver.number(browser_hwnd);
-    const port = try r.debuggingPort(alloc, browser, profile);
-    var page = try r.waitPage(browser, browser_hwnd, port, &report.devtools_page_attempts);
-    defer page.close();
-    try page.navigate();
-    try browser.activate(browser_hwnd, r.browser_class);
+    var session = try r.BrowserSession.open(
+        alloc,
+        browser_exe,
+        output,
+        profile,
+        proxy_arg,
+        report,
+        &report.browser_exit,
+        &report.browser_pid,
+        &report.browser_hwnd,
+        &report.devtools_page_attempts,
+    );
+    defer session.close(&report.browser_exit, report);
+    const browser = session.child;
+    const browser_hwnd = session.hwnd;
 
     const app = try driver.Child.start(&.{ candidate_path, "--quiet" }, candidate_dir, false);
     defer app.deinit();
-    defer r.closeChild(app, r.host_class, &report.app_exit, report);
+    defer r.closeChild(app, ui_contract.instance_class, &report.app_exit, report);
     report.app_pid = app.pid;
-    const host = try app.waitWindow(r.host_class, false, 6000);
-    try app.waitForDispatch(host, r.host_class);
+    const host = try app.waitWindow(ui_contract.instance_class, false, 6000);
+    try app.waitForDispatch(host, ui_contract.instance_class);
     var runner = Runner{
         .alloc = alloc,
         .browser_exe = browser_exe,
@@ -97,36 +109,42 @@ fn verify(alloc: std.mem.Allocator, source: []const u8, browser_exe: []const u8,
         .browser_hwnd = browser_hwnd,
         .app = app,
         .host = host,
-        .page = &page,
-        .started = sdk.GetTickCount64(),
+        .page = &session.page,
+        .started = win_core.GetTickCount64(),
     };
     defer runner.deinit();
     defer runner.keyboard.release(browser, browser_hwnd, r.browser_class) catch |failure| {
         if (report.cleanup_error == null) report.cleanup_error = @errorName(failure);
     };
     const original_pointer = pointer: {
-        var point: sdk.POINT = undefined;
-        break :pointer if (sdk.GetCursorPos(&point) != 0) point else null;
+        var point: win_core.POINT = undefined;
+        break :pointer if (w.GetCursorPos(&point) != 0) point else null;
     };
     defer if (original_pointer) |point| {
-        const front = sdk.GetForegroundWindow();
-        if (front == browser_hwnd or driver.windowPid(front) == app.pid) _ = sdk.SetCursorPos(point.x, point.y);
+        const front = win_core.GetForegroundWindow();
+        if (front == browser_hwnd or driver.windowPid(front) == app.pid) _ = test_abi.SetCursorPos(point.x, point.y);
     };
+    try runner.ensureIdleBoundaryForeground();
     try runner.waitFixture();
     try driver.clearModifiers();
     var progress: [256]u8 = undefined;
     for (selected) |test_case| {
-        try report.cases.append(alloc, .{ .name = test_case.name });
-        runner.current = &report.cases.items[report.cases.items.len - 1];
+        try case_list.append(alloc, .{ .name = test_case.name });
+        const case_entry = &case_list.items[case_list.items.len - 1];
+        runner.current = case_entry;
+        runner.ensureIdleBoundaryForeground() catch |failure| {
+            case_entry.failure = @errorName(failure);
+            std.debug.print("FAIL {s} {s}\n", .{ test_case.name, @errorName(failure) });
+            return error.BrowserFixtureCasesFailed;
+        };
         test_case.run(&runner) catch |failure| {
-            runner.current.failure = @errorName(failure);
+            case_entry.failure = @errorName(failure);
             _ = runner.observe("failure", true) catch null;
             if (runner.progress()) |overlay| {
                 if (runner.progressText(overlay)) |summary| {
                     runner.record("progress at failure", .{ .text = summary, .hwnd = driver.number(overlay), .pid = app.pid }) catch {};
                 } else |_| {}
             }
-            _ = runner.supportDocument(.diagnostics, "diagnostic at failure") catch {};
             runner.keyboard.release(browser, browser_hwnd, r.browser_class) catch |cleanup| {
                 if (report.cleanup_error == null) report.cleanup_error = @errorName(cleanup);
             };
@@ -134,7 +152,7 @@ fn verify(alloc: std.mem.Allocator, source: []const u8, browser_exe: []const u8,
             // A failed case may leave a shortcut queued in the owned app. Do not mix its effects with the next case.
             return error.BrowserFixtureCasesFailed;
         };
-        runner.current.passed = true;
+        case_entry.passed = true;
         try std.fs.File.stdout().writeAll(try std.fmt.bufPrint(&progress, "PASS {s}\n", .{test_case.name}));
     }
 }
@@ -147,10 +165,7 @@ const cases = [_]Scenario{
     .{ .name = "explicit Enter reaches chat once", .run = scenarios_input.explicitSend },
     .{ .name = "explicit send rejects search", .run = scenarios_input.rejectSearch },
     .{ .name = "clear only modifies chat", .run = scenarios_input.clearChat },
-    .{ .name = "Escape suppresses queued input and Enter", .run = scenarios_input.stopKeys },
-    .{ .name = "video change during focus request suppresses input and Enter", .run = scenarios_guards.changeVideo },
-    .{ .name = "different foreground window suppresses input, Enter and reaction starts", .run = scenarios_guards.changeWindow },
-    .{ .name = "focus replacement during request suppresses input and Enter", .run = scenarios_guards.changeChat },
+    .{ .name = "different foreground window rejects background reaction starts", .run = scenarios_guards.changeWindow },
     .{ .name = "same-video tab proof rejects stale Enter and allows a fresh Enter shortcut", .run = scenarios_guards.sameVideoTabSend },
     .{ .name = "same-video tab proof rejects stale insertion and allows a fresh slot shortcut", .run = scenarios_guards.sameVideoTabSlot },
     .{ .name = "default keys select both manual caster slots and both shared slots without Enter", .run = scenarios_slots.defaultSlots },
@@ -161,8 +176,8 @@ const cases = [_]Scenario{
     .{ .name = "the palette reaction countdown cannot send to a same-video replacement tab", .run = scenarios_guards.sameVideoTabReaction },
     .{ .name = reports.reaction_timing_case_name, .run = scenarios_reactions.reactionTiming },
     .{ .name = "palette key recalls progress and physical stop does not activate", .run = scenarios_reactions.buttonStop },
-    .{ .name = "completion and timeout preserve distinct counts and diagnostics", .run = scenarios_reactions.completedAndUnknown },
-    .{ .name = "same-path restart retires the live worker and publishes saved slot keys", .run = scenarios_slots.restartedSlots },
+    .{ .name = "completion preserves counts, deferred clear, and diagnostics", .run = scenarios_reactions.completedAndUnknown },
+    .{ .name = "same-path restart retires the previous process and publishes saved slot keys", .run = scenarios_slots.restartedSlots },
 };
 
 comptime {

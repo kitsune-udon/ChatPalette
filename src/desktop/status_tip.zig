@@ -1,6 +1,6 @@
 const std = @import("std");
 const windows = @import("desktop_win");
-const layout_ui = @import("layout.zig");
+const layout_ui = @import("desktop_core").layout;
 const window_shell = @import("window_shell.zig");
 const WindowShell = window_shell.WindowShell;
 const win = windows.api;
@@ -9,16 +9,14 @@ pub const class_name = @import("ui_contract").status_tip_class;
 
 pub const StatusTip = struct {
     window: win.HWND = null,
-    shell: WindowShell = .{},
     deadline: ?u64 = null,
+    shell: WindowShell = .{},
     text_w: ?[:0]u16 = null,
     last_utf8: windows.CachedText = .{},
-    last_utf8_buf: [256]u8 = undefined,
     last_area: ?win.RECT = null,
     measured_text_h: i32 = 0,
 
-    fn onDpiChangedErased(ctx: *anyopaque, hwnd: win.HWND, area: ?win.RECT, lparam: win.LPARAM) void {
-        const self: *StatusTip = @ptrCast(@alignCast(ctx));
+    fn onDpiChanged(self: *StatusTip, hwnd: win.HWND, area: ?win.RECT, lparam: win.LPARAM) void {
         if (self.text_w) |encoded| {
             self.placeInWorkArea(area, encoded, false) catch {};
         } else {
@@ -27,22 +25,12 @@ pub const StatusTip = struct {
         _ = win.InvalidateRect(hwnd, null, 0);
     }
 
-    fn onDestroyErased(ctx: *anyopaque, hwnd: win.HWND) void {
-        const self: *StatusTip = @ptrCast(@alignCast(ctx));
-        if (self.window == hwnd) {
-            self.window = null;
-            self.close();
-        }
-    }
+    const window_hooks = window_shell.makeWindowHooks(StatusTip, .{
+        .onDpiChanged = onDpiChanged,
+        .scrollable = false,
+    });
 
-    const window_hooks: window_shell.WindowHooks = .{
-        .onDpiChanged = onDpiChangedErased,
-        .onDestroy = onDestroyErased,
-        .use_viewport = false,
-    };
-
-    pub fn show(self: *StatusTip, owner: win.HWND, message: []const u8, now: u64, duration_ms: u32) !void {
-        _ = owner;
+    pub fn show(self: *StatusTip, message: []const u8, now: u64, duration_ms: u32) !void {
         if (message.len == 0) {
             self.close();
             return;
@@ -50,12 +38,12 @@ pub const StatusTip = struct {
         const foreground = win.GetForegroundWindow();
         const monitor = windows.monitorInfo(foreground);
         const dpi = monitor.dpi;
+        errdefer self.close();
         if (self.window == null) {
             if (!windows.registerClass(class_name, handle)) return error.RegisterStatusTip;
-            const style = windows.ws_popup | @as(win.DWORD, win.WS_BORDER) | @as(win.DWORD, win.WS_CLIPCHILDREN);
+            const style = win.WS_POPUP | @as(win.DWORD, win.WS_BORDER) | @as(win.DWORD, win.WS_CLIPCHILDREN);
             self.shell.dpi = dpi;
             self.shell.font = try windows.GuiFont.init(dpi);
-            errdefer self.close();
             self.window = win.CreateWindowExW(
                 win.WS_EX_NOACTIVATE | win.WS_EX_TOOLWINDOW | win.WS_EX_LAYERED | win.WS_EX_TRANSPARENT,
                 class_name,
@@ -73,32 +61,20 @@ pub const StatusTip = struct {
             if (win.SetLayeredWindowAttributes(self.window, 0, 255, win.LWA_ALPHA) == 0)
                 return error.StatusTipTransparency;
         }
-        errdefer self.close();
         const area = monitor.work_area orelse return error.StatusTipWorkArea;
         if (self.window != null and self.text_w != null and
             dpi.value == self.shell.dpi.value and
             std.meta.eql(self.last_area, area) and
-            win.IsWindowVisible(self.window) != 0)
+            win.IsWindowVisible(self.window) != 0 and
+            self.last_utf8.matches(message))
         {
-            if (self.last_utf8.matches(&self.last_utf8_buf, message)) {
-                self.deadline = if (duration_ms == 0) null else now + duration_ms;
-                return;
-            }
-            if (message.len > self.last_utf8_buf.len) {
-                var stack = std.heap.stackFallback(512, windows.heap);
-                const scratch = stack.get();
-                const probe = try std.unicode.utf8ToUtf16LeAlloc(scratch, message);
-                defer scratch.free(probe);
-                if (std.mem.eql(u16, self.text_w.?, probe)) {
-                    self.deadline = if (duration_ms == 0) null else now + duration_ms;
-                    return;
-                }
-            }
+            self.deadline = if (duration_ms == 0) null else now + duration_ms;
+            return;
         }
         const encoded = try std.unicode.utf8ToUtf16LeAllocZ(windows.heap, message);
         if (self.text_w) |old| windows.heap.free(old);
         self.text_w = encoded;
-        self.last_utf8.store(&self.last_utf8_buf, message);
+        self.last_utf8.store(message);
         self.last_area = area;
         _ = win.SetWindowTextW(self.window, encoded);
         const PlaceCtx = struct {
@@ -112,7 +88,7 @@ pub const StatusTip = struct {
             }
         };
         var ctx: PlaceCtx = .{ .tip = self, .area = area, .encoded = encoded };
-        const converged = try self.shell.convergeMonitorDpi(self.window, dpi, &ctx, null, PlaceCtx.placeErased);
+        const converged = try self.shell.convergeMonitorDpi(self.window, dpi, self, null, &ctx, PlaceCtx.placeErased);
         if (converged.dpi_changed) _ = win.InvalidateRect(self.window, null, 0);
         self.deadline = if (duration_ms == 0) null else now + duration_ms;
     }
@@ -134,22 +110,20 @@ pub const StatusTip = struct {
         if (area) |work| {
             const x = @max(work.left, work.right - margin - width);
             const y = @max(work.top, work.bottom - margin - height);
-            const z_order = if (show_topmost) win.HWND_TOPMOST else null;
-            const flags: win.UINT = if (show_topmost)
-                win.SWP_NOACTIVATE | win.SWP_SHOWWINDOW
-            else
-                win.SWP_NOZORDER | win.SWP_NOACTIVATE;
-            if (win.SetWindowPos(self.window, z_order, x, y, width, height, flags) == 0)
+            if (!windows.placeTopLevelNoActivate(self.window, x, y, width, height, true, show_topmost))
                 return error.ShowStatusTip;
-        } else if (win.SetWindowPos(self.window, null, 0, 0, width, height, win.SWP_NOMOVE | win.SWP_NOZORDER | win.SWP_NOACTIVATE) == 0) {
+        } else if (!windows.resizeTopLevelNoActivate(self.window, width, height)) {
             return error.ShowStatusTip;
         }
     }
 
     pub fn close(self: *StatusTip) void {
-        self.shell.closeWindow(&self.window);
-        if (self.text_w) |old| windows.heap.free(old);
+        var window = self.window;
+        var shell = self.shell;
+        const text_w = self.text_w;
         self.* = .{};
+        shell.closeWindow(&window);
+        if (text_w) |old| windows.heap.free(old);
     }
 
     pub fn expire(self: *StatusTip, now: u64) void {
@@ -163,7 +137,7 @@ const TipMetrics = struct { text_h: i32, total_h: i32 };
 fn measureTipHeight(font: windows.GuiFont, dpi: windows.Dpi, text_w: [:0]const u16, width: i32) ?TipMetrics {
     const dc = win.GetDC(null) orelse return null;
     defer _ = win.ReleaseDC(null, dc);
-    const previous = if (font.handle != null) win.SelectObject(dc, font.handle) else null;
+    const previous = if (font.handle != null) win.SelectObject(dc, win.gdiObj(font.handle)) else null;
     defer if (previous != null) {
         _ = win.SelectObject(dc, previous);
     };
@@ -176,10 +150,9 @@ fn measureTipHeight(font: windows.GuiFont, dpi: windows.Dpi, text_w: [:0]const u
     return .{ .text_h = text_h, .total_h = text_h + (pad + border_y) * 2 };
 }
 
-fn handle(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) callconv(.winapi) win.LRESULT {
-    const self = windows.bindWindow(StatusTip, hwnd, message, lparam) orelse
-        return WindowShell.handleUnboundWindow(hwnd, message, wparam, lparam, false);
-    if (self.shell.handleCommon(hwnd, message, wparam, lparam, false, self, &StatusTip.window_hooks)) |result| return result;
+const handle = window_shell.makeWndProc(StatusTip, &StatusTip.window_hooks, .{ .track_minimum = false, .unbound_ctl_color = false }, onMessage);
+
+fn onMessage(self: *StatusTip, hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) win.LRESULT {
     switch (message) {
         win.WM_ERASEBKGND => return 1,
         win.WM_SETTEXT => {
@@ -201,7 +174,7 @@ fn handle(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPA
                 .right = @max(pad, rect.right - pad),
                 .bottom = @max(pad + 1, rect.bottom - pad),
             };
-            const previous = if (self.shell.font.handle != null) win.SelectObject(dc, self.shell.font.handle) else null;
+            const previous = if (self.shell.font.handle != null) win.SelectObject(dc, win.gdiObj(self.shell.font.handle)) else null;
             defer if (previous != null) {
                 _ = win.SelectObject(dc, previous);
             };

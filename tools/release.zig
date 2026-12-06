@@ -7,10 +7,10 @@ const zip = @import("zip.zig");
 const max_file_bytes = 256 * 1024 * 1024;
 const manifest_limit = 4 * 1024 * 1024;
 const app_name = project_manifest.app_name;
-pub const source_roots = project_manifest.source_roots;
-pub const isSourceFile = project_manifest.isSourceFile;
-pub const packaged_files = project_manifest.packaged_files;
-pub const validVersion = project_manifest.validVersion;
+const source_roots = project_manifest.source_roots;
+const isSourceFile = project_manifest.isSourceFile;
+const packaged_files = project_manifest.packaged_files;
+const validVersion = project_manifest.validVersion;
 
 fn sourcePaths(alloc: std.mem.Allocator, project: std.fs.Dir) ![]const []const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
@@ -54,59 +54,17 @@ fn sourceManifest(alloc: std.mem.Allocator, project: std.fs.Dir, precomputed: []
             }
             break :frozen try files.readDigest(project, path);
         };
-        try result.writer.print("{s}  {s}\r\n", .{ files.hex(sha), path });
+        try zip.writeManifestLine(&result.writer, sha, path);
     }
     return result.toOwnedSlice();
 }
-
-/// All input paths and the returned manifest belong to the caller's scratch allocator.
-pub fn captureSources(alloc: std.mem.Allocator, project: std.fs.Dir, snapshot: std.fs.Dir) ![]u8 {
-    const paths = try sourcePaths(alloc, project);
-    var manifest = std.Io.Writer.Allocating.init(alloc);
-    for (paths) |path| {
-        if (std.fs.path.dirname(path)) |parent| try snapshot.makePath(parent);
-        const bytes = try project.readFileAlloc(alloc, path, max_file_bytes);
-        defer alloc.free(bytes);
-        const sha = files.digest(bytes);
-        try files.writeNew(snapshot, path, bytes);
-        try manifest.writer.print("{s}  {s}\r\n", .{ files.hex(sha), path });
-    }
-    return manifest.toOwnedSlice();
-}
-
-pub fn requireSources(alloc: std.mem.Allocator, project: std.fs.Dir, expected: []const u8) !void {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const current = try sourceManifest(arena.allocator(), project, &.{});
-    if (!std.mem.eql(u8, expected, current)) return error.CandidateSourcesChanged;
-}
-
-pub const VerifiedEvidence = struct {
-    source_manifest: []const u8,
-    original_source: std.fs.Dir,
-    files: []const zip.Entry,
-    clean_output: []const u8,
-};
 
 pub fn makeCandidate(allocator: std.mem.Allocator, app: []const u8, expected_sha: []const u8, root: []const u8, output: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const expected = files.parseHexDigest(expected_sha) catch return error.InvalidTestedExecutableDigest;
-    return package(alloc, app, expected, root, output, null, files.writeNew);
-}
-
-pub fn makeVerifiedCandidate(
-    allocator: std.mem.Allocator,
-    app: []const u8,
-    expected_sha: files.Digest,
-    root: []const u8,
-    output: []const u8,
-    verified: VerifiedEvidence,
-) !void {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    return package(arena.allocator(), app, expected_sha, root, output, verified, files.writeNew);
+    return package(alloc, app, expected, root, output);
 }
 
 fn package(
@@ -115,8 +73,6 @@ fn package(
     expected: files.Digest,
     root: []const u8,
     output: []const u8,
-    verified: ?VerifiedEvidence,
-    comptime writeRecord: fn (std.fs.Dir, []const u8, []const u8) anyerror!void,
 ) !void {
     var project = try std.fs.cwd().openDir(root, .{});
     defer project.close();
@@ -136,16 +92,13 @@ fn package(
     }
     if (!validVersion(version)) return error.InvalidReleaseVersion;
     var manifest_builder = std.Io.Writer.Allocating.init(alloc);
-    try manifest_builder.writer.print("{s}  {s}\r\n", .{ files.hex(app_sha), app_name });
+    try zip.writeManifestLine(&manifest_builder.writer, app_sha, app_name);
     for (packaged_digests) |item| {
-        try manifest_builder.writer.print("{s}  {s}\r\n", .{ files.hex(item.digest), item.name });
+        try zip.writeManifestLine(&manifest_builder.writer, item.digest, item.name);
     }
     const manifest = try manifest_builder.toOwnedSlice();
     entries[entries.len - 1] = .{ .name = zip.manifest_name, .bytes = manifest };
     const sources = try sourceManifest(alloc, project, &packaged_digests);
-    if (verified) |evidence| {
-        if (!std.mem.eql(u8, sources, evidence.source_manifest)) return error.CandidateSourcesChanged;
-    }
 
     const out_path = try files.prepareNewOutputPath(alloc, output);
     const out_absolute = out_path.absolute;
@@ -153,9 +106,7 @@ fn package(
     errdefer std.debug.print("候補の作業ファイルを保持しました {s}\n", .{stage_path});
 
     const archive_name = try std.fmt.allocPrint(alloc, "ChatPalette-{s}.zip", .{version});
-    const report_name = try std.fmt.allocPrint(alloc, "ChatPalette-{s}.{s}.json", .{
-        version, if (verified != null) "validation" else "rehearsal",
-    });
+    const report_name = try std.fmt.allocPrint(alloc, "ChatPalette-{s}.rehearsal.json", .{version});
     {
         var stage = try std.fs.cwd().openDir(stage_path, .{});
         defer stage.close();
@@ -173,17 +124,6 @@ fn package(
         const archive_sha = try zip.verify(alloc, archive, manifest);
         try files.writeNew(stage, zip.manifest_name, manifest);
         try files.writeNew(stage, "SOURCE-SHA256SUMS", sources);
-        const evidence_digest: ?files.HexDigest = checked: {
-            const evidence = verified orelse break :checked null;
-            try extractVerified(alloc, archive, manifest, evidence.clean_output);
-            try stage.makeDir("evidence");
-            var destination = try stage.openDir("evidence", .{ .no_follow = true });
-            defer destination.close();
-            const checksums = try zip.makeManifest(alloc, evidence.files);
-            for (evidence.files) |proof| try files.writeNew(destination, proof.name, proof.bytes);
-            try files.writeNew(destination, zip.manifest_name, checksums);
-            break :checked files.hex(files.digest(checksums));
-        };
         const archive_hex = files.hex(archive_sha);
         const app_hex = files.hex(app_sha);
         const manifest_hex = files.hex(files.digest(manifest));
@@ -195,14 +135,9 @@ fn package(
             .ExecutableSHA256 = &app_hex,
             .ArchiveManifestSHA256 = &manifest_hex,
             .SourceManifestSHA256 = &sources_hex,
-            .Verification = if (verified != null) "FrozenSourceAutomatedChecks" else "Rehearsal",
-            .TestEvidenceManifestSHA256 = evidence_digest,
+            .Verification = "Rehearsal",
         }, .{ .whitespace = .indent_2 });
-        if (verified) |evidence| {
-            try requireSources(alloc, project, evidence.source_manifest);
-            try requireSources(alloc, evidence.original_source, evidence.source_manifest);
-        }
-        try writeRecord(stage, report_name, report);
+        try files.writeNew(stage, report_name, report);
     }
     try files.publish(alloc, stage_path, out_absolute);
 }
@@ -282,7 +217,7 @@ test "archive validation holds the same immutable Windows handle for verificatio
             writer.close();
             return error.ImmutableArchiveWasWritable;
         } else |_| {}
-        if (files.publish(alloc, archive, replacement)) |_| {
+        if (files.publishWithPolicy(alloc, archive, replacement, .immediate)) |_| {
             return error.ImmutableArchiveWasMovable;
         } else |_| {}
         try std.testing.expectEqual(original, try zip.verify(alloc, file, manifest));
@@ -312,6 +247,7 @@ test "candidate packaging requires tested bytes and excludes the user's data" {
     try temporary.dir.makePath("docs/developer");
     try temporary.dir.makeDir("src");
     try temporary.dir.makeDir("tools");
+    try temporary.dir.makePath("tests/desktop");
     try temporary.dir.makePath("tests/integration");
     try temporary.dir.makePath("tests/.tmp");
     try temporary.dir.makeDir("data");
@@ -320,6 +256,7 @@ test "candidate packaging requires tested bytes and excludes the user's data" {
     try files.writeNew(temporary.dir, "src/app.rc", "1 24 \"app.manifest\"\n");
     try files.writeNew(temporary.dir, "src/app.manifest", "<assembly/>\n");
     try files.writeNew(temporary.dir, "tools/main.zig", "pub fn main() void {}");
+    try files.writeNew(temporary.dir, "tests/desktop/desktop_tests.zig", "test {}\n");
     try files.writeNew(temporary.dir, "tests/integration/startup_test.zig", "pub fn main() void {}");
     try files.writeNew(temporary.dir, "tests/.tmp/old.zig", "old test output");
     try files.writeNew(temporary.dir, "tests/unregistered.zig", "outside integration sources");
@@ -362,104 +299,11 @@ test "candidate packaging requires tested bytes and excludes the user's data" {
     defer alloc.free(copied);
     try std.testing.expectEqualStrings("fixture bytes", copied);
 
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    try temporary.dir.makeDir("snapshot");
-    var snapshot = try temporary.dir.openDir("snapshot", .{});
-    defer snapshot.close();
-    const source_manifest = try captureSources(scratch, temporary.dir, snapshot);
-    try requireSources(scratch, temporary.dir, source_manifest);
-    try std.testing.expectError(error.FileNotFound, snapshot.access("data/settings.db", .{}));
-    try snapshot.access("src/main.zig", .{});
-    try snapshot.access("src/app.rc", .{});
-    try snapshot.access("src/app.manifest", .{});
-    try snapshot.access("tools/main.zig", .{});
-    try snapshot.access("tests/integration/startup_test.zig", .{});
-    try snapshot.access("docs/developer/architecture.md", .{});
-    try std.testing.expect(std.mem.indexOf(u8, source_manifest, "docs/developer/architecture.md") != null);
-    try std.testing.expectError(error.FileNotFound, snapshot.access("tests/.tmp/old.zig", .{}));
-    try std.testing.expectError(error.FileNotFound, snapshot.access("tests/unregistered.zig", .{}));
-    const proved = try std.fs.path.join(scratch, &.{ absolute, "publication", "proved" });
-    const snapshot_path = try std.fs.path.join(scratch, &.{ absolute, "snapshot" });
-    const proof = VerifiedEvidence{
-        .source_manifest = source_manifest,
-        .original_source = temporary.dir,
-        .files = &.{.{ .name = "test-list.json", .bytes = "{}" }},
-        .clean_output = try std.fs.path.join(scratch, &.{ absolute, "proved-clean" }),
-    };
-    const collision = struct {
-        const existing_record = "created by another writer";
-
-        fn write(dir: std.fs.Dir, name: []const u8, bytes: []const u8) !void {
-            try files.writeNew(dir, name, existing_record);
-            try files.writeNew(dir, name, bytes);
-        }
-    };
-    const executable_sha = files.digest("fixture bytes");
-    try std.testing.expectError(error.PathAlreadyExists, package(scratch, app, executable_sha, snapshot_path, proved, proof, collision.write));
-    try std.testing.expectError(error.FileNotFound, temporary.dir.access("publication/proved", .{}));
-    try std.testing.expectEqual(executable_sha, try files.readDigest(temporary.dir, "proved-clean/ChatPalette.exe"));
-    const archive_name = "ChatPalette-1.0.0-rc.1.zip";
-    const record_name = "ChatPalette-1.0.0-rc.1.validation.json";
-    const staged_path = found: {
-        var publication = try temporary.dir.openDir("publication", .{ .iterate = true });
-        defer publication.close();
-        var entries = publication.iterate();
-        const stage = (try entries.next()) orelse return error.MissingFailedStage;
-        try std.testing.expect(stage.kind == .directory and std.mem.startsWith(u8, stage.name, "candidate-"));
-        const path = try publication.realpathAlloc(scratch, stage.name);
-        try std.testing.expect((try entries.next()) == null);
-        break :found path;
-    };
-    var failed_stage = try std.fs.cwd().openDir(staged_path, .{});
-    defer failed_stage.close();
-    const existing_record = try failed_stage.readFileAlloc(scratch, record_name, 1024);
-    try std.testing.expectEqualStrings(collision.existing_record, existing_record);
-    const staged_sha = try files.readDigest(failed_stage, archive_name);
-    const staged_evidence_sha = try files.readDigest(failed_stage, "evidence/SHA256SUMS");
-
-    var retry = proof;
-    retry.clean_output = try std.fs.path.join(scratch, &.{ absolute, "retry-clean" });
-    try makeVerifiedCandidate(alloc, app, executable_sha, snapshot_path, proved, retry);
-    var published = try std.fs.cwd().openDir(proved, .{});
-    defer published.close();
-    const record_bytes = try published.readFileAlloc(scratch, record_name, 4096);
-    const report = try std.json.parseFromSliceLeaky(struct {
-        Verification: []const u8,
-        ArchiveSHA256: []const u8,
-        ExecutableSHA256: []const u8,
-        ArchiveManifestSHA256: []const u8,
-        SourceManifestSHA256: []const u8,
-        TestEvidenceManifestSHA256: []const u8,
-    }, scratch, record_bytes, .{ .ignore_unknown_fields = true });
-    try std.testing.expectEqualStrings("FrozenSourceAutomatedChecks", report.Verification);
-    try std.testing.expectEqual(staged_sha, try files.readDigest(published, archive_name));
-    try std.testing.expectEqual(verified, staged_sha);
-    try std.testing.expectEqualStrings(&files.hex(staged_sha), report.ArchiveSHA256);
-    try std.testing.expectEqual(executable_sha, try files.readDigest(temporary.dir, "retry-clean/ChatPalette.exe"));
-    try std.testing.expectEqualStrings(&files.hex(executable_sha), report.ExecutableSHA256);
-    try std.testing.expectEqualStrings(&files.hex(try files.readDigest(published, zip.manifest_name)), report.ArchiveManifestSHA256);
-    try std.testing.expectEqualStrings(&files.hex(try files.readDigest(published, "SOURCE-SHA256SUMS")), report.SourceManifestSHA256);
-    try std.testing.expectEqual(staged_evidence_sha, try files.readDigest(published, "evidence/SHA256SUMS"));
-    try std.testing.expectEqualStrings(&files.hex(staged_evidence_sha), report.TestEvidenceManifestSHA256);
-    {
-        const modified = try snapshot.createFile("build.zig", .{ .truncate = true });
-        defer modified.close();
-        try modified.writeAll("// changed after validation\n");
-    }
-    try std.testing.expectError(error.CandidateSourcesChanged, requireSources(scratch, snapshot, source_manifest));
-    {
-        const restored = try snapshot.createFile("build.zig", .{ .truncate = true });
-        restored.close();
-    }
-    try requireSources(scratch, snapshot, source_manifest);
-    try snapshot.deleteFile("src/main.zig");
-    try std.testing.expectError(error.CandidateSourcesChanged, requireSources(scratch, snapshot, source_manifest));
-    try files.writeNew(snapshot, "src/main.zig", "pub fn main() void {}");
-    try files.writeNew(snapshot, "tests/integration/late.zig", "pub const late = true;\n");
-    try std.testing.expectError(error.CandidateSourcesChanged, requireSources(scratch, snapshot, source_manifest));
-    const rejected = try std.fs.path.join(scratch, &.{ absolute, "rejected" });
-    try std.testing.expectError(error.CandidateSourcesChanged, makeVerifiedCandidate(alloc, app, files.digest("fixture bytes"), snapshot_path, rejected, proof));
-    try std.testing.expectError(error.FileNotFound, temporary.dir.access("rejected", .{}));
+    const sources_manifest = try temporary.dir.readFileAlloc(alloc, "candidate/SOURCE-SHA256SUMS", 64 * 1024);
+    defer alloc.free(sources_manifest);
+    try std.testing.expect(std.mem.indexOf(u8, sources_manifest, "src/main.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sources_manifest, "docs/developer/architecture.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sources_manifest, "data/settings.db") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sources_manifest, "tests/.tmp/old.zig") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sources_manifest, "tests/unregistered.zig") == null);
 }

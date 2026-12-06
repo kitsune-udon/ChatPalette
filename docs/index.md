@@ -10,29 +10,17 @@
 | リアクションを準備、実行、停止する | [リアクション](user/reactions.md) |
 | キー・初期値・保存範囲を調べる | [リファレンス](user/reference.md) |
 | 以前の版から更新する、データを保管・復元する | [更新手順](user/maintenance.md#更新を反映する) · [バックアップ](user/maintenance.md#バックアップする) |
-| 起動に失敗し、保管していた設定を戻したい | [DBの控えから復元する](user/maintenance.md#起動できない場合に手動で復元する) · [JSONの控えから復元する](user/maintenance.md#別のフォルダーでjsonから復元する) |
+| 起動に失敗し、保管していた設定を戻したい | [`data/` の控えから復元する](user/maintenance.md#起動できない場合に手動で復元する) · [JSONの控えから復元する](user/maintenance.md#別のフォルダーでjsonから復元する) |
 | アプリが起動しない、キーや入力欄が反応しない | [症状から確認する](user/maintenance.md#症状から確認する) |
 
 ## 開発する
 
 | 目的 | 文書 |
 |---|---|
-| ソースからビルドする、変更箇所を探す | [開発・配布手順](developer/guide.md) |
-| 配布候補を固定し、ZIPと検証結果を照合する | [リリース手順](developer/guide.md#リリース手順) |
-| 生成済みEXEでリポジトリ直下の本体を更新する | [生成済みEXEをルートにコピーする](developer/guide.md#生成済みexeをルートにコピーする) |
-| 本体とワーカーの役割、入力・設定保存の流れを読む | [設計と状態の所有](developer/architecture.md) |
-| デスクトップUIの描画基盤・レイアウト設計と刷新計画を読む | [UI/UX設計と刷新計画（UI_UPDATE_20261123）](developer/UI_UPDATE_20261123.md) |
-| 変更に合う試験を選び、WindowsやSandboxで実行する | [検証ガイド](developer/testing.md) |
-| 0.8.0と現行版に同じ要求を送り、ワーカーの応答や所要時間を比べる | [ワーカーの比較手順](developer/worker-comparison.md) |
+| ソースからビルドする、変更箇所を探す、単体・Sandbox 試験を実行する | [開発・検証・配布ワークフロー](developer/workflow.md) |
+| 配布候補を固定し、ZIPと検証結果を照合する | [リリース手順](developer/workflow.md#3-配布-zip-と-windows-sandbox-検証リリース手順) |
+| 本体とワーカーの役割、入力・設定保存・ロック階層を読む | [設計と状態の所有](developer/architecture.md) |
 
-## 過去の版と移行記録を調べる
+## 過去の版と移行記録
 
-利用者向けの変更点は[変更履歴](../CHANGELOG.md)にあります。次の資料は、AutoHotkey・PowerShell版の0.8.0からZig版の0.9.0に切り替えた時点の計画・試験条件・結果です。いま使っている版を更新する場合は[現在の更新手順](user/maintenance.md#更新を反映する)を参照してください。
-
-| 調べたいこと | 資料 |
-|---|---|
-| 0.8.0以前の動作と性能 | [旧版の検証・計測記録](history/complexity-results.md) |
-| 移行の範囲と合格条件 | [移行計画](history/zig-migration.md) · [計画の独立レビュー](history/zig-migration-review.md) |
-| ワーカーの移植と初回応答時間 | [移植検証](history/worker-verification.md) · [試作時の計測値（JSON）](history/worker-prototype.json) |
-| 旧版の57試験群に対応するZig版の検証結果 | [新旧の照合記録](history/zig-migration-evidence.md#080の57群との照合) |
-| 0.9.0の公開時に照合したZIPとSHA-256 | [公開後の検証記録](history/zig-migration-evidence.md#m7の完了判定) |
+利用者向けの変更点は[変更履歴](../CHANGELOG.md)を参照してください。旧 AutoHotkey 版（0.8.0）から Zig 版（0.9.0）への移行記録や過去の計測ログは Git 履歴およびリリースタグ（`v0.8.0`・`v0.9.0`）に保存しています。いま使っている版を更新する場合は[現在の更新手順](user/maintenance.md#更新を反映する)を参照してください。

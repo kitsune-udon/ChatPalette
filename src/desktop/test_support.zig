@@ -1,261 +1,288 @@
-//! Test-only desktop mock helpers extracted from `host_bridge.zig` so production modules stay lean.
+//! Shared test-only desktop mock helpers, `TempStore`, `AppTestHarness`, `FakeForeground`, and `TestSink`.
 const std = @import("std");
 const windows = @import("desktop_win");
 const win = windows.api;
+const storage = @import("storage");
 const host_bridge = @import("host_bridge.zig");
+const main = @import("main.zig");
+const app_state = @import("app_state.zig");
 
-pub const ReactionChoice = host_bridge.ReactionChoice;
-pub const HostEvent = host_bridge.HostEvent;
-pub const PaletteSink = host_bridge.PaletteSink;
-pub const ManagementSink = host_bridge.ManagementSink;
-pub const EventSink = host_bridge.EventSink;
+const App = app_state.App;
+const HostCommand = host_bridge.HostCommand;
+const HostQuery = host_bridge.HostQuery;
+const HostPort = host_bridge.HostPort;
 
-/// Lightweight mock sink for desktop unit tests covering all three role boundaries.
-pub const TestSink = struct {
-    insert_count: usize = 0,
-    last_insert_index: ?usize = null,
-    stop_count: usize = 0,
-    manage_count: usize = 0,
-    link_count: usize = 0,
-    support_count: usize = 0,
-    last_support_anchor: win.HWND = null,
-    reaction_menu_count: usize = 0,
-    last_reaction_menu_anchor: win.HWND = null,
-    mode_count: usize = 0,
-    last_mode_auto: bool = false,
-    profile_count: usize = 0,
-    last_profile_index: ?usize = null,
-    reaction_count: usize = 0,
-    last_reaction: ?ReactionChoice = null,
-    last_reaction_save: bool = false,
-    changed_count: usize = 0,
-    changed_result: bool = true,
-    back_count: usize = 0,
-    mgmt_support_count: usize = 0,
-    last_mgmt_support_anchor: win.HWND = null,
-    shortcuts_count: usize = 0,
-    edit_allowed_count: usize = 0,
-    edit_allowed_result: bool = true,
-    lookup_count: usize = 0,
-    last_lookup_origin_buf: [256]u8 = undefined,
-    last_lookup_origin_len: usize = 0,
-    last_lookup_return: bool = false,
-    verify_count: usize = 0,
-    verify_result: bool = true,
-    last_verify_editor: win.HWND = null,
-    last_verify_generation: u64 = 0,
-    last_verify_target_buf: [256]u8 = undefined,
-    last_verify_target_len: usize = 0,
-    last_verify_name_buf: [256]u8 = undefined,
-    last_verify_name_len: usize = 0,
-    post_event_count: usize = 0,
-    last_event: ?HostEvent = null,
+pub fn createDummyWindowEx(ex_style: win.DWORD, style: win.DWORD, x: c_int, y: c_int, w: c_int, h: c_int, parent: win.HWND) !win.HWND {
+    return win.CreateWindowExW(
+        ex_style,
+        windows.wide("STATIC"),
+        windows.wide(""),
+        style,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        null,
+        win.GetModuleHandleW(null),
+        null,
+    ) orelse error.CreateTestWindow;
+}
 
-    pub fn lastLookupOrigin(self: *const TestSink) []const u8 {
-        return self.last_lookup_origin_buf[0..self.last_lookup_origin_len];
-    }
-    pub fn lastVerifyTarget(self: *const TestSink) []const u8 {
-        return self.last_verify_target_buf[0..self.last_verify_target_len];
-    }
-    pub fn lastVerifyName(self: *const TestSink) []const u8 {
-        return self.last_verify_name_buf[0..self.last_verify_name_len];
+pub fn createDummyWindow(style: win.DWORD, parent: win.HWND) !win.HWND {
+    return createDummyWindowEx(0, style, 0, 0, 16, 16, parent);
+}
+
+pub const TestHostWindow = struct {
+    class_name: [:0]const u16,
+    instance: win.HINSTANCE,
+    app: *App,
+
+    pub fn open(app: *App, class_name: [:0]const u16) !TestHostWindow {
+        var wc = std.mem.zeroes(win.WNDCLASSW);
+        wc.hInstance = win.GetModuleHandleW(null);
+        wc.lpfnWndProc = main.messageHandler;
+        wc.lpszClassName = class_name;
+        if (win.RegisterClassW(&wc) == 0) return error.RegisterTestHostClass;
+        errdefer _ = win.UnregisterClassW(class_name, wc.hInstance);
+        app.window = win.CreateWindowExW(0, class_name, windows.wide("test"), 0, 0, 0, 0, 0, null, null, wc.hInstance, app) orelse return error.CreateTestHostWindow;
+        return .{ .class_name = class_name, .instance = wc.hInstance, .app = app };
     }
 
-    pub fn paletteSink(self: *TestSink) PaletteSink {
-        return .{ .context = self, .vtable = &palette_vtable };
+    pub fn deinit(self: *TestHostWindow) void {
+        self.app.ui.closeAll();
+        if (self.app.window != null) {
+            _ = win.SetWindowLongPtrW(self.app.window, win.GWLP_USERDATA, 0);
+            _ = win.DestroyWindow(self.app.window);
+            self.app.window = null;
+        }
+        _ = win.UnregisterClassW(self.class_name, self.instance);
     }
-    pub fn managementSink(self: *TestSink) ManagementSink {
-        return .{ .context = self, .vtable = &management_vtable };
-    }
-    pub fn eventSink(self: *TestSink) EventSink {
-        return .{ .context = self, .post_event = onPostEvent };
+};
+
+pub fn expectWindowText(hwnd: win.HWND, expected: []const u8) !void {
+    const actual = try windows.text(hwnd, std.testing.allocator);
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+pub fn expectWindowTextContains(hwnd: win.HWND, needle: []const u8) !void {
+    const actual = try windows.text(hwnd, std.testing.allocator);
+    defer std.testing.allocator.free(actual);
+    try std.testing.expect(std.mem.indexOf(u8, actual, needle) != null);
+}
+
+pub fn keyDownMsg(hwnd: win.HWND, vk: win.WPARAM) win.MSG {
+    var msg = std.mem.zeroes(win.MSG);
+    msg.hwnd = hwnd;
+    msg.message = win.WM_KEYDOWN;
+    msg.wParam = vk;
+    return msg;
+}
+
+pub fn sendDpiChanged(hwnd: win.HWND, dpi: u16, width: i32, height: i32) void {
+    var suggested = win.RECT{ .left = 0, .top = 0, .right = width, .bottom = height };
+    const packed_dpi: win.WPARAM = (@as(usize, dpi) << 16) | dpi;
+    _ = win.SendMessageW(hwnd, win.WM_DPICHANGED, packed_dpi, @bitCast(@intFromPtr(&suggested)));
+}
+
+pub fn resizeClientArea(hwnd: win.HWND, dpi: windows.Dpi, width: i32, height: i32) !void {
+    var outer = win.RECT{ .left = 0, .top = 0, .right = dpi.pixels(width), .bottom = dpi.pixels(height) };
+    const style: u32 = @bitCast(win.GetWindowLongW(hwnd, win.GWL_STYLE));
+    const frame = style & ~@as(u32, win.WS_VSCROLL | win.WS_HSCROLL);
+    const extended: u32 = @bitCast(win.GetWindowLongW(hwnd, win.GWL_EXSTYLE));
+    try std.testing.expect(win.AdjustWindowRectExForDpi(&outer, frame, 0, extended, dpi.value) != 0);
+    const flags = win.SWP_NOACTIVATE | win.SWP_NOZORDER | win.SWP_NOMOVE;
+    try std.testing.expect(win.SetWindowPos(hwnd, null, 0, 0, outer.right - outer.left, outer.bottom - outer.top, flags) != 0);
+}
+
+pub fn selectListViewRow(list: win.HWND, index: usize, state_mask: win.UINT) bool {
+    var row = std.mem.zeroes(win.LVITEMW);
+    row.stateMask = state_mask;
+    row.state = state_mask;
+    return win.SendMessageW(list, win.LVM_SETITEMSTATE, index, @bitCast(@intFromPtr(&row))) != 0;
+}
+
+pub fn clickControl(owner: win.HWND, control: win.HWND) void {
+    _ = win.SendMessageW(owner, win.WM_COMMAND, @intCast(win.GetDlgCtrlID(control)), @bitCast(@intFromPtr(control)));
+}
+
+pub const FakeForeground = struct {
+    pub threadlocal var current: win.HWND = null;
+
+    fn read() callconv(.winapi) win.HWND {
+        return current;
     }
 
-    fn fromCtx(ctx: *anyopaque) *TestSink {
-        return @ptrCast(@alignCast(ctx));
-    }
+    pub const Guard = struct {
+        previous: win.HWND,
+        app: *App,
+        prev_reader: @TypeOf(@as(App, undefined).foreground_reader),
 
-    fn onPaletteInsert(ctx: *anyopaque, index: usize) void {
-        const self = fromCtx(ctx);
-        self.insert_count += 1;
-        self.last_insert_index = index;
-    }
-    fn onPaletteStop(ctx: *anyopaque) void {
-        fromCtx(ctx).stop_count += 1;
-    }
-    fn onPaletteManage(ctx: *anyopaque) void {
-        fromCtx(ctx).manage_count += 1;
-    }
-    fn onPaletteLink(ctx: *anyopaque) void {
-        fromCtx(ctx).link_count += 1;
-    }
-    fn onPaletteSupport(ctx: *anyopaque, anchor: win.HWND) void {
-        const self = fromCtx(ctx);
-        self.support_count += 1;
-        self.last_support_anchor = anchor;
-    }
-    fn onPaletteReactionMenu(ctx: *anyopaque, anchor: win.HWND) void {
-        const self = fromCtx(ctx);
-        self.reaction_menu_count += 1;
-        self.last_reaction_menu_anchor = anchor;
-    }
-    fn onPaletteMode(ctx: *anyopaque, automatic: bool) void {
-        const self = fromCtx(ctx);
-        self.mode_count += 1;
-        self.last_mode_auto = automatic;
-    }
-    fn onPaletteProfile(ctx: *anyopaque, index: usize) void {
-        const self = fromCtx(ctx);
-        self.profile_count += 1;
-        self.last_profile_index = index;
-    }
-    fn onPaletteReaction(ctx: *anyopaque, choice: ReactionChoice, save_defaults: bool) void {
-        const self = fromCtx(ctx);
-        self.reaction_count += 1;
-        self.last_reaction = choice;
-        self.last_reaction_save = save_defaults;
-    }
-    fn onManagementChanged(ctx: *anyopaque) bool {
-        const self = fromCtx(ctx);
-        self.changed_count += 1;
-        return self.changed_result;
-    }
-    fn onManagementBack(ctx: *anyopaque) void {
-        fromCtx(ctx).back_count += 1;
-    }
-    fn onManagementSupport(ctx: *anyopaque, anchor: win.HWND) void {
-        const self = fromCtx(ctx);
-        self.mgmt_support_count += 1;
-        self.last_mgmt_support_anchor = anchor;
-    }
-    fn onManagementShortcuts(ctx: *anyopaque) void {
-        fromCtx(ctx).shortcuts_count += 1;
-    }
-    fn onManagementEditAllowed(ctx: *anyopaque) bool {
-        const self = fromCtx(ctx);
-        self.edit_allowed_count += 1;
-        return self.edit_allowed_result;
-    }
-    fn onManagementStartChannelLookup(ctx: *anyopaque, origin: []const u8, return_to_palette: bool) void {
-        const self = fromCtx(ctx);
-        self.lookup_count += 1;
-        const n = @min(origin.len, self.last_lookup_origin_buf.len);
-        @memcpy(self.last_lookup_origin_buf[0..n], origin[0..n]);
-        self.last_lookup_origin_len = n;
-        self.last_lookup_return = return_to_palette;
-    }
-    fn onManagementStartChannelVerify(ctx: *anyopaque, editor_window: win.HWND, editor_generation: u64, target_id: []const u8, display_name: []const u8) bool {
-        const self = fromCtx(ctx);
-        self.verify_count += 1;
-        self.last_verify_editor = editor_window;
-        self.last_verify_generation = editor_generation;
-        const tn = @min(target_id.len, self.last_verify_target_buf.len);
-        @memcpy(self.last_verify_target_buf[0..tn], target_id[0..tn]);
-        self.last_verify_target_len = tn;
-        const nn = @min(display_name.len, self.last_verify_name_buf.len);
-        @memcpy(self.last_verify_name_buf[0..nn], display_name[0..nn]);
-        self.last_verify_name_len = nn;
-        return self.verify_result;
-    }
-    fn onPostEvent(ctx: *anyopaque, event: HostEvent) void {
-        const self = fromCtx(ctx);
-        self.post_event_count += 1;
-        self.last_event = event;
-    }
-    fn onManagementPopupClosed(ctx: *anyopaque) void {
-        onPostEvent(ctx, .popup_closed);
-    }
-
-    const palette_vtable: PaletteSink.VTable = .{
-        .paletteInsert = onPaletteInsert,
-        .paletteStop = onPaletteStop,
-        .paletteManage = onPaletteManage,
-        .paletteLink = onPaletteLink,
-        .paletteSupport = onPaletteSupport,
-        .paletteReactionMenu = onPaletteReactionMenu,
-        .paletteMode = onPaletteMode,
-        .paletteProfile = onPaletteProfile,
-        .paletteReaction = onPaletteReaction,
-        .paletteNestedLoop = noopBoolBool,
+        pub fn end(self: Guard) void {
+            current = self.previous;
+            self.app.foreground_reader = self.prev_reader;
+        }
     };
 
-    const management_vtable: ManagementSink.VTable = .{
-        .managementChanged = onManagementChanged,
-        .managementBack = onManagementBack,
-        .managementSupport = onManagementSupport,
-        .managementShortcuts = onManagementShortcuts,
-        .managementEditAllowed = onManagementEditAllowed,
-        .managementStartChannelLookup = onManagementStartChannelLookup,
-        .managementStartChannelVerify = onManagementStartChannelVerify,
-        .managementPopupClosed = onManagementPopupClosed,
-        .managementNestedLoop = noopBoolBool,
+    pub fn bindApp(app: *App, hwnd: win.HWND) Guard {
+        const previous = current;
+        const prev_reader = app.foreground_reader;
+        current = hwnd;
+        app.foreground_reader = read;
+        return .{ .previous = previous, .app = app, .prev_reader = prev_reader };
+    }
+};
+
+pub fn testTakeQuitMessage(app: ?*App) ?win.WPARAM {
+    // The queue delivers PostQuitMessage after pending posted messages have been serviced.
+    var message: win.MSG = undefined;
+    while (win.PeekMessageW(&message, null, 0, 0, win.PM_REMOVE) != 0) {
+        if (message.message == win.WM_QUIT) return message.wParam;
+        if (app) |target_app| {
+            main.dispatch(target_app, &message);
+        } else {
+            _ = win.TranslateMessage(&message);
+            _ = win.DispatchMessageW(&message);
+        }
+    }
+    return null;
+}
+
+/// Reusable single-pass temporary `storage.Store` fixture for desktop tests.
+pub const TempStore = struct {
+    alloc: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    path: []u8,
+    db: storage.Store,
+
+    pub const Opened = struct {
+        store: TempStore,
+        snapshot: storage.Snapshot,
     };
 
-    fn noop(_: *anyopaque) void {}
-    fn noopHwnd(_: *anyopaque, _: win.HWND) void {}
-    fn noopBool(_: *anyopaque, _: bool) void {}
-    fn noopBoolBool(_: *anyopaque, _: bool, _: bool) void {}
-    fn noopUsize(_: *anyopaque, _: usize) void {}
-    fn noopReaction(_: *anyopaque, _: ReactionChoice, _: bool) void {}
-    fn retFalse(_: *anyopaque) bool {
-        return false;
-    }
-    fn noopLookup(_: *anyopaque, _: []const u8, _: bool) void {}
-    fn retFalseVerify(_: *anyopaque, _: win.HWND, _: u64, _: []const u8, _: []const u8) bool {
-        return false;
-    }
-
-    pub const PaletteOverrides = struct {
-        paletteInsert: ?@FieldType(PaletteSink.VTable, "paletteInsert") = null,
-        paletteStop: ?@FieldType(PaletteSink.VTable, "paletteStop") = null,
-        paletteManage: ?@FieldType(PaletteSink.VTable, "paletteManage") = null,
-        paletteLink: ?@FieldType(PaletteSink.VTable, "paletteLink") = null,
-        paletteSupport: ?@FieldType(PaletteSink.VTable, "paletteSupport") = null,
-        paletteReactionMenu: ?@FieldType(PaletteSink.VTable, "paletteReactionMenu") = null,
-        paletteMode: ?@FieldType(PaletteSink.VTable, "paletteMode") = null,
-        paletteProfile: ?@FieldType(PaletteSink.VTable, "paletteProfile") = null,
-        paletteReaction: ?@FieldType(PaletteSink.VTable, "paletteReaction") = null,
-        paletteNestedLoop: ?@FieldType(PaletteSink.VTable, "paletteNestedLoop") = null,
-    };
-
-    pub fn paletteVTableWith(overrides: PaletteOverrides) PaletteSink.VTable {
+    pub fn openSeeded(alloc: std.mem.Allocator, filename: []const u8, seed: ?storage.Data) !Opened {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realpathAlloc(alloc, ".");
+        errdefer alloc.free(root);
+        const path = try std.fs.path.join(alloc, &.{ root, filename });
+        errdefer alloc.free(path);
+        if (seed) |data| {
+            try storage.writeSeedFile(alloc, path, data);
+        }
+        const opened = try storage.Store.openAndLoad(alloc, path);
         return .{
-            .paletteInsert = overrides.paletteInsert orelse noopUsize,
-            .paletteStop = overrides.paletteStop orelse noop,
-            .paletteManage = overrides.paletteManage orelse noop,
-            .paletteLink = overrides.paletteLink orelse noop,
-            .paletteSupport = overrides.paletteSupport orelse noopHwnd,
-            .paletteReactionMenu = overrides.paletteReactionMenu orelse noopHwnd,
-            .paletteMode = overrides.paletteMode orelse noopBool,
-            .paletteProfile = overrides.paletteProfile orelse noopUsize,
-            .paletteReaction = overrides.paletteReaction orelse noopReaction,
-            .paletteNestedLoop = overrides.paletteNestedLoop orelse noopBoolBool,
+            .store = .{
+                .alloc = alloc,
+                .tmp = tmp,
+                .root = root,
+                .path = path,
+                .db = opened.store,
+            },
+            .snapshot = opened.snapshot,
         };
     }
 
-    pub const ManagementOverrides = struct {
-        managementChanged: ?@FieldType(ManagementSink.VTable, "managementChanged") = null,
-        managementBack: ?@FieldType(ManagementSink.VTable, "managementBack") = null,
-        managementSupport: ?@FieldType(ManagementSink.VTable, "managementSupport") = null,
-        managementShortcuts: ?@FieldType(ManagementSink.VTable, "managementShortcuts") = null,
-        managementEditAllowed: ?@FieldType(ManagementSink.VTable, "managementEditAllowed") = null,
-        managementStartChannelLookup: ?@FieldType(ManagementSink.VTable, "managementStartChannelLookup") = null,
-        managementStartChannelVerify: ?@FieldType(ManagementSink.VTable, "managementStartChannelVerify") = null,
-        managementPopupClosed: ?@FieldType(ManagementSink.VTable, "managementPopupClosed") = null,
-        managementNestedLoop: ?@FieldType(ManagementSink.VTable, "managementNestedLoop") = null,
-    };
+    pub fn open(alloc: std.mem.Allocator, filename: []const u8) !Opened {
+        return openSeeded(alloc, filename, null);
+    }
 
-    pub fn managementVTableWith(overrides: ManagementOverrides) ManagementSink.VTable {
-        return .{
-            .managementChanged = overrides.managementChanged orelse retFalse,
-            .managementBack = overrides.managementBack orelse noop,
-            .managementSupport = overrides.managementSupport orelse noopHwnd,
-            .managementShortcuts = overrides.managementShortcuts orelse noop,
-            .managementEditAllowed = overrides.managementEditAllowed orelse retFalse,
-            .managementStartChannelLookup = overrides.managementStartChannelLookup orelse noopLookup,
-            .managementStartChannelVerify = overrides.managementStartChannelVerify orelse retFalseVerify,
-            .managementPopupClosed = overrides.managementPopupClosed orelse noop,
-            .managementNestedLoop = overrides.managementNestedLoop orelse noopBoolBool,
+    pub fn readSnapshot(self: *const TempStore) !storage.Snapshot {
+        return storage.readJsonImport(self.alloc, self.path);
+    }
+
+    pub fn reseed(self: *TempStore, data: storage.Data) !storage.Snapshot {
+        const prev_version = self.db.next_version;
+        try storage.writeSeedFile(self.alloc, self.path, data);
+        var opened = try storage.Store.openAndLoad(self.alloc, self.path);
+        self.db.close();
+        self.db = opened.store;
+        self.db.next_version = prev_version + 1;
+        opened.snapshot.setUniformVersion(self.db.next_version);
+        return opened.snapshot;
+    }
+
+    pub fn deinit(self: *TempStore) void {
+        self.db.close();
+        self.alloc.free(self.path);
+        self.alloc.free(self.root);
+        self.tmp.cleanup();
+    }
+};
+
+pub const AppTestHarness = struct {
+    store: TempStore,
+    app: App,
+
+    pub fn init(self: *AppTestHarness) !void {
+        try self.initWith(null);
+    }
+
+    pub fn initWith(self: *AppTestHarness, seed: ?storage.Data) !void {
+        const opened = try TempStore.openSeeded(app_state.allocator, "settings.json", seed);
+        self.store = opened.store;
+        errdefer self.store.deinit();
+        self.app = .{
+            .db = &self.store.db,
+            .snapshot = opened.snapshot,
+        };
+        errdefer self.app.deinit();
+        try main.attachHost(&self.app);
+    }
+
+    pub fn attachDummyHost(self: *AppTestHarness) !win.HWND {
+        const hwnd = try createDummyWindow(0, null);
+        self.app.window = hwnd;
+        return hwnd;
+    }
+
+    pub fn deinit(self: *AppTestHarness) void {
+        self.app.deinit();
+        self.store.deinit();
+    }
+};
+
+/// Lightweight mock `HostPort` for desktop unit tests.
+pub const TestSink = struct {
+    insert_count: usize = 0,
+    last_insert_index: ?usize = null,
+    manage_count: usize = 0,
+    profile_count: usize = 0,
+    reaction_count: usize = 0,
+    changed_count: usize = 0,
+    changed_result: bool = true,
+    shortcut_closed_count: usize = 0,
+
+    pub fn hostPort(self: *TestSink) HostPort {
+        return .{ .context = self, .command_fn = dispatchCommand, .query_fn = dispatchQuery };
+    }
+
+    fn dispatchCommand(ctx: *anyopaque, command: HostCommand) void {
+        const self: *TestSink = @ptrCast(@alignCast(ctx));
+        switch (command) {
+            .palette_insert => |index| {
+                self.insert_count += 1;
+                self.last_insert_index = index;
+            },
+            .palette_manage => self.manage_count += 1,
+            .palette_profile => self.profile_count += 1,
+            .palette_reaction => self.reaction_count += 1,
+            .shortcut_closed => self.shortcut_closed_count += 1,
+            else => {},
+        }
+    }
+
+    fn dispatchQuery(ctx: *anyopaque, query: HostQuery) bool {
+        const self: *TestSink = @ptrCast(@alignCast(ctx));
+        return switch (query) {
+            .management_changed => blk: {
+                self.changed_count += 1;
+                break :blk self.changed_result;
+            },
+            .management_edit_allowed => true,
+            .management_start_channel_verify, .shortcut_save, .management_confirm, .shortcut_confirm => false,
         };
     }
 };

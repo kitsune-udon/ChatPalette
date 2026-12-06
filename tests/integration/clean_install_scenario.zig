@@ -1,34 +1,27 @@
 const std = @import("std");
-const product = @import("chatpalette");
-const windows = product.windows;
+const ui_contract = @import("ui_contract");
+const windows = @import("desktop_win");
+const core = windows.core;
 const win = windows.api;
-const transport = product.worker_client;
-const automation = product.worker.win_api;
-const files = @import("tool_support").files;
-const process = @import("tool_support").process;
-const storage = product.storage;
+const worker_mod = @import("worker");
+const automation = worker_mod.win_api;
+const support = @import("tool_support");
+const files = support.files;
+const process = support.process;
+const reports = support.reports;
+const toolhelp = core.tools;
+const storage = @import("storage");
 const harness = @import("harness.zig");
+const test_abi = @import("test_win_abi.zig");
 const tracing = @import("clean_install_trace.zig");
 const Owned = tracing.Owned;
-const ManagementId = product.management.Id;
-
-const toolhelp = @cImport({
-    @cDefine("WIN32_LEAN_AND_MEAN", "1");
-    @cInclude("windows.h");
-    @cInclude("tlhelp32.h");
-});
-
-const JobPids = extern struct {
-    assigned: u32,
-    len: u32,
-    pids: [16]usize,
-};
+const ManagementId = ui_contract.ManagementId;
+const JobPids = test_abi.JobPids;
 
 const allocator = windows.heap;
-const executable = "ChatPalette.exe";
+const executable = support.manifest.app_name;
 const item_name = "クリーン展開の合成弾幕🎉";
 const item_text = "最初の保存と再起動後の再読を確認";
-const wait_ms: u32 = harness.wait_ms;
 
 const Observation = struct {
     role: []const u8,
@@ -43,11 +36,9 @@ const Report = struct {
     failure: ?[]const u8 = null,
     initial_database_created: bool = false,
     saved_using_management: bool = false,
-    observed_diagnostics: bool = false,
-    diagnostic_clipboard_sha256: ?files.HexDigest = null,
     restart_used_same_executable: bool = false,
     reopened_saved_item: bool = false,
-    named_pipe_reply_state: ?[]const u8 = null,
+    worker_reply_state: ?[]const u8 = null,
     desktop_job_total_processes: ?u32 = null,
     desktop_job_active_processes_after_exit: ?u32 = null,
     job_total_processes: ?u32 = null,
@@ -62,13 +53,25 @@ const Report = struct {
     database_sha256_after_reopen: ?files.HexDigest = null,
 };
 
-pub fn run(scratch: std.mem.Allocator, installed: []const u8, output: []const u8, expected_sha: []const u8, version: []const u8, clipboard: bool) !void {
+comptime {
+    const SummaryChecks = @FieldType(reports.CleanInstallScenarioSummary, "checks");
+    for (@typeInfo(SummaryChecks).@"struct".fields) |field| {
+        if (!@hasField(Report, field.name)) {
+            @compileError("clean_install_scenario.Report missing required summary field: " ++ field.name);
+        }
+        if (@FieldType(Report, field.name) != field.type) {
+            @compileError("clean_install_scenario.Report field type mismatch for: " ++ field.name);
+        }
+    }
+}
+
+pub fn run(scratch: std.mem.Allocator, installed: []const u8, output: []const u8, expected_sha: []const u8) !void {
     var in_job: win.BOOL = 0;
-    if (win.IsProcessInJob(win.GetCurrentProcess(), null, &in_job) == 0 or in_job == 0) return error.ExpectedOwnedTestJob;
+    if (test_abi.IsProcessInJob(test_abi.GetCurrentProcess(), null, &in_job) == 0 or in_job == 0) return error.ExpectedOwnedTestJob;
     var observations: std.ArrayList(Observation) = .empty;
     var desktop_creations: []const tracing.Creation = &.{};
     var report: Report = .{};
-    exercise(scratch, installed, output, expected_sha, version, clipboard, &report, &observations, &desktop_creations) catch |failure| {
+    exercise(scratch, installed, expected_sha, &report, &observations, &desktop_creations) catch |failure| {
         report.failure = @errorName(failure);
     };
     report.passed = report.failure == null;
@@ -76,14 +79,10 @@ pub fn run(scratch: std.mem.Allocator, installed: []const u8, output: []const u8
     if (report.failure != null) return error.ScenarioFailed;
 }
 
-fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u8, expected_sha: []const u8, version: []const u8, clipboard: bool, report: *Report, observations: *std.ArrayList(Observation), desktop_creations: *[]const tracing.Creation) !void {
+fn exercise(scratch: std.mem.Allocator, installed: []const u8, expected_sha: []const u8, report: *Report, observations: *std.ArrayList(Observation), desktop_creations: *[]const tracing.Creation) !void {
     var directory = try std.fs.cwd().openDir(installed, .{});
     defer directory.close();
-    if (directory.access("data", .{})) |_| {
-        return error.InstallationNotEmpty;
-    } else |failure| {
-        if (failure != error.FileNotFound) return failure;
-    }
+    if (!try files.isAbsent(directory, "data")) return error.InstallationNotEmpty;
     const actual_sha = files.hex(try files.readDigest(directory, executable));
     if (!std.mem.eql(u8, &actual_sha, expected_sha)) return error.UnexpectedExecutableHash;
     const exe = try std.fs.path.join(scratch, &.{ installed, executable });
@@ -92,8 +91,8 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
     const windows_root = try windowsDirectory(scratch);
     // Measure the two real desktop launches in their own nested Job. This
     // excludes processes used by UI Automation and the verification supervisor.
-    const desktop_job = win.CreateJobObjectW(null, null) orelse return error.CannotCreateDesktopJob;
-    defer _ = win.CloseHandle(desktop_job);
+    const desktop_job = core.CreateJobObjectW(null, null) orelse return error.CannotCreateDesktopJob;
+    defer _ = core.CloseHandle(desktop_job);
     var trace: tracing.Trace = .{
         .exe = exe_w,
         .command = try std.unicode.utf8ToUtf16LeAllocZ(scratch, try std.fmt.allocPrint(scratch, "\"{s}\"", .{exe})),
@@ -102,51 +101,47 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
     };
     defer trace.deinit();
     const first = try trace.start();
-    const host = try harness.waitWindow(product.instance.class_name, title, first.pid);
-    _ = try harness.waitWindow(product.palette.class, null, first.pid);
+    const host = try harness.waitWindowWatched(ui_contract.instance_class, title, first.pid, first.handle);
+    _ = try harness.waitWindowWatched(ui_contract.palette_class, null, first.pid, first.handle);
     const first_slot = try observe(scratch, observations, report, "first-desktop", first, desktop_job, exe, windows_root);
-    const db_path = try std.fs.path.join(scratch, &.{ installed, "data", "settings.db" });
-    const created = try directory.statFile("data/settings.db");
+    const db_path = try std.fs.path.join(scratch, &.{ installed, "data", "settings.json" });
+    const created = try directory.statFile("data/settings.json");
     if (created.kind != .file or created.size == 0) return error.InitialDatabaseNotCreated;
     try requireItems(db_path, false);
     report.initial_database_created = true;
 
     const manager = try harness.management(host, first.pid);
     try harness.click(manager, @intFromEnum(ManagementId.add));
-    const editor = try harness.waitWindow(product.management.editor_class, null, first.pid);
+    const editor = try harness.waitWindowWatched(ui_contract.management_editor_class, null, first.pid, first.handle);
     try harness.setText(try harness.control(editor, @intFromEnum(ManagementId.name)), item_name);
     try harness.setText(try harness.control(editor, @intFromEnum(ManagementId.body)), item_text);
     try harness.click(editor, win.IDOK);
-    try harness.waitClosed(editor, first.pid);
+    try harness.waitClosedWatched(editor, first.pid, first.handle);
     try countManagementRows(manager, 1);
     try requireItems(db_path, true);
     report.saved_using_management = true;
-    report.database_sha256_after_save = files.hex(try files.readDigest(directory, "data/settings.db"));
+    report.database_sha256_after_save = files.hex(try files.readDigest(directory, "data/settings.json"));
 
-    report.diagnostic_clipboard_sha256 = try displayDiagnostics(scratch, host, first.pid, output, version, installed, clipboard);
-    report.observed_diagnostics = true;
-    const after_diag = try observe(scratch, observations, report, "first-desktop-after-diagnostics", first, desktop_job, exe, windows_root);
-    try menuExit(host, first, "アプリを再起動");
-    observations.items[first_slot].exit_code = try exitCode(first.handle, 0);
-    observations.items[after_diag].exit_code = observations.items[first_slot].exit_code;
+    try menuExit(manager, first, "アプリを再起動");
+    observations.items[first_slot].exit_code = try harness.waitExitCode(first.handle, harness.step_timeout_ms, 0);
 
-    const replacement = try harness.waitWindow(product.instance.class_name, title, null);
+    const replacement = try harness.waitWindow(ui_contract.instance_class, title, null);
     const restarted = try openProcess(replacement);
-    defer _ = win.CloseHandle(restarted.handle);
+    defer _ = core.CloseHandle(restarted.handle);
     if (first.pid == restarted.pid) return error.RestartReusedOriginalProcess;
-    _ = try harness.waitWindow(product.palette.class, null, restarted.pid);
+    _ = try harness.waitWindowWatched(ui_contract.palette_class, null, restarted.pid, restarted.handle);
     const restarted_slot = try observe(scratch, observations, report, "restarted-desktop", restarted, desktop_job, exe, windows_root);
     report.restart_used_same_executable = true;
     const reopened = try harness.management(replacement, restarted.pid);
     try countManagementRows(reopened, 1);
     try requireItems(db_path, true);
-    try menuExit(replacement, restarted, "終了");
-    observations.items[restarted_slot].exit_code = try exitCode(restarted.handle, 0);
-    report.database_sha256_after_reopen = files.hex(try files.readDigest(directory, "data/settings.db"));
+    try menuExit(reopened, restarted, "終了");
+    observations.items[restarted_slot].exit_code = try harness.waitExitCode(restarted.handle, harness.step_timeout_ms, 0);
+    report.database_sha256_after_reopen = files.hex(try files.readDigest(directory, "data/settings.json"));
     if (!std.mem.eql(u8, &report.database_sha256_after_save.?, &report.database_sha256_after_reopen.?)) return error.ReopenChangedDatabase;
     report.reopened_saved_item = true;
 
-    const desktop_accounting = try jobAccounting(desktop_job);
+    const desktop_accounting = try waitJobDrain(desktop_job);
     report.desktop_job_total_processes = desktop_accounting.TotalProcesses;
     report.desktop_job_active_processes_after_exit = desktop_accounting.ActiveProcesses;
     const traced = try trace.finish();
@@ -160,7 +155,7 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
     if (creations.len != 2 or creations[0].pid != first.pid or creations[1].pid != restarted.pid)
         return error.UnexpectedDesktopJobProcesses;
 
-    try probeWorker(scratch, observations, report, exe_w, exe, windows_root);
+    try probeWorker(scratch, report);
     const accounting = try jobAccounting(null);
     report.job_total_processes = accounting.TotalProcesses;
     report.job_active_processes_after_test = accounting.ActiveProcesses;
@@ -177,21 +172,42 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, output: []const u
         return error.UnexpectedJobProcesses;
 }
 
-fn jobAccounting(job: win.HANDLE) !win.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
-    var accounting: win.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
-    if (win.QueryInformationJobObject(job, win.JobObjectBasicAccountingInformation, &accounting, @sizeOf(@TypeOf(accounting)), null) == 0)
+fn jobAccounting(job: win.HANDLE) !core.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+    var accounting: core.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = undefined;
+    if (core.QueryInformationJobObject(job, core.JobObjectBasicAccountingInformation, &accounting, @sizeOf(@TypeOf(accounting)), null) == 0)
         return error.MissingJobAccounting;
     return accounting;
 }
 
+fn waitJobDrain(job: win.HANDLE) !core.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+    const Ctx = struct {
+        job: win.HANDLE,
+        fn probe(ctx: @This()) !?core.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION {
+            const acc = try jobAccounting(ctx.job);
+            return if (acc.ActiveProcesses == 0) acc else null;
+        }
+    };
+    return harness.pollUntil(
+        core.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        2000,
+        harness.default_poll_ms,
+        error.DesktopJobTraceIncomplete,
+        null,
+        Ctx{ .job = job },
+        Ctx.probe,
+    ) catch |err| switch (err) {
+        error.DesktopJobTraceIncomplete => return jobAccounting(job),
+        else => return err,
+    };
+}
+
 fn requireItems(db_path: []const u8, expected: bool) !void {
-    // Load through the production DB5 decoder for the durable verification.
-    var db = try storage.Store.open(allocator, db_path);
-    defer db.close();
-    var snapshot = try db.load(allocator);
-    defer snapshot.deinit();
-    const rows = snapshot.data.shared_items;
-    if (snapshot.data.profiles.len != 0 or snapshot.data.registrations.len != 0) return error.UnexpectedInitialData;
+    // Load through the production JSON2 storage decoder for durable verification.
+    var opened = try storage.Store.openAndLoad(allocator, db_path);
+    defer opened.store.close();
+    defer opened.snapshot.deinit();
+    const rows = opened.snapshot.data.shared_items;
+    if (opened.snapshot.data.profiles.len != 0 or opened.snapshot.data.registrations.len != 0) return error.UnexpectedInitialData;
     if (rows.len != @intFromBool(expected)) return error.UnexpectedItemCount;
     if (expected and (!std.mem.eql(u8, rows[0].name, item_name) or !std.mem.eql(u8, rows[0].text, item_text)))
         return error.SavedItemMismatch;
@@ -200,8 +216,8 @@ fn requireItems(db_path: []const u8, expected: bool) !void {
 fn openProcess(window: win.HWND) !Owned {
     const pid = harness.windowPid(window);
     if (pid == 0) return error.MissingWindowProcess;
-    const handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION | win.SYNCHRONIZE, 0, pid) orelse return error.CannotOpenProductProcess;
-    errdefer _ = win.CloseHandle(handle);
+    const handle = core.OpenProcess(core.PROCESS_QUERY_LIMITED_INFORMATION | core.SYNCHRONIZE, 0, pid) orelse return error.CannotOpenProductProcess;
+    errdefer _ = core.CloseHandle(handle);
     if (harness.windowPid(window) != pid) return error.ProductWindowOwnerChanged;
     return .{ .handle = handle, .pid = pid };
 }
@@ -224,6 +240,7 @@ fn observe(scratch: std.mem.Allocator, observations: *std.ArrayList(Observation)
         }
         if (!std.ascii.startsWithIgnoreCase(module, windows_root) or
             !std.ascii.eqlIgnoreCase(std.fs.path.extension(module), ".dll") or
+            std.ascii.indexOfIgnoreCase(module, "winsqlite3") != null or
             std.ascii.indexOfIgnoreCase(module, "powershell") != null or
             std.ascii.indexOfIgnoreCase(module, "pwsh") != null or
             std.ascii.indexOfIgnoreCase(module, "autohotkey") != null)
@@ -237,19 +254,19 @@ fn observe(scratch: std.mem.Allocator, observations: *std.ArrayList(Observation)
 
 fn jobPids(job: win.HANDLE) !JobPids {
     var ids = std.mem.zeroes(JobPids);
-    if (win.QueryInformationJobObject(job, win.JobObjectBasicProcessIdList, &ids, @sizeOf(JobPids), null) == 0 or ids.len > ids.pids.len)
+    if (core.QueryInformationJobObject(job, test_abi.JobObjectBasicProcessIdList, &ids, @sizeOf(JobPids), null) == 0 or ids.len > ids.pids.len)
         return error.CannotReadJobProcessIds;
     return ids;
 }
 
 fn additionalJobProcesses(scratch: std.mem.Allocator) ![]const []const u8 {
     const pids = try jobPids(null);
-    const self_pid = win.GetCurrentProcessId();
+    const self_pid = core.GetCurrentProcessId();
     var result: std.ArrayList([]const u8) = .empty;
     for (pids.pids[0..pids.len]) |pid| {
         if (pid == self_pid) continue;
-        const handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, 0, @intCast(pid)) orelse return error.CannotReadAdditionalJobProcess;
-        defer _ = win.CloseHandle(handle);
+        const handle = core.OpenProcess(core.PROCESS_QUERY_LIMITED_INFORMATION, 0, @intCast(pid)) orelse return error.CannotReadAdditionalJobProcess;
+        defer _ = core.CloseHandle(handle);
         try result.append(scratch, try harness.processImage(scratch, handle));
     }
     return result.items;
@@ -271,10 +288,10 @@ fn modules(scratch: std.mem.Allocator, owned: Owned, report: *Report) ![]const [
     const deadline = win.GetTickCount64() + 1500;
     var retry = false;
     const snapshot = while (true) {
-        switch (win.WaitForSingleObject(owned.handle, 0)) {
-            win.WAIT_TIMEOUT => {},
-            win.WAIT_OBJECT_0 => return error.ProductExitedBeforeModuleSnapshot,
-            win.WAIT_FAILED => {
+        switch (core.WaitForSingleObject(owned.handle, 0)) {
+            core.WAIT_TIMEOUT => {},
+            core.WAIT_OBJECT_0 => return error.ProductExitedBeforeModuleSnapshot,
+            core.WAIT_FAILED => {
                 report.module_snapshot_error = win.GetLastError();
                 return error.CannotConfirmProductBeforeModuleSnapshot;
             },
@@ -287,27 +304,27 @@ fn modules(scratch: std.mem.Allocator, owned: Owned, report: *Report) ![]const [
             }
             report.module_snapshot_retries += 1;
         }
-        const current = toolhelp.CreateToolhelp32Snapshot(toolhelp.TH32CS_SNAPMODULE | toolhelp.TH32CS_SNAPMODULE32, owned.pid);
+        const current = toolhelp.CreateToolhelp32Snapshot(test_abi.TH32CS_SNAPMODULE | test_abi.TH32CS_SNAPMODULE32, owned.pid);
         if (current != null and @intFromPtr(current) != std.math.maxInt(usize)) break current;
-        const failure = toolhelp.GetLastError();
+        const failure = win.GetLastError();
         // The module list can change while the restarted process loads its UI.
         if (failure != toolhelp.ERROR_BAD_LENGTH or win.GetTickCount64() >= deadline) {
             report.module_snapshot_error = failure;
             return error.CannotEnumerateProductModules;
         }
         retry = true;
-        win.Sleep(25);
+        core.Sleep(25);
     };
-    defer _ = toolhelp.CloseHandle(snapshot);
-    var entry = std.mem.zeroes(toolhelp.MODULEENTRY32W);
+    defer _ = core.CloseHandle(snapshot);
+    var entry = std.mem.zeroes(test_abi.MODULEENTRY32W);
     entry.dwSize = @sizeOf(@TypeOf(entry));
     var result: std.ArrayList([]const u8) = .empty;
-    var more = toolhelp.Module32FirstW(snapshot, &entry);
-    while (more != 0) : (more = toolhelp.Module32NextW(snapshot, &entry)) {
+    var more = test_abi.Module32FirstW(snapshot, &entry);
+    while (more != 0) : (more = test_abi.Module32NextW(snapshot, &entry)) {
         const len = std.mem.indexOfScalar(u16, &entry.szExePath, 0) orelse entry.szExePath.len;
         try result.append(scratch, try std.unicode.utf16LeToUtf8Alloc(scratch, entry.szExePath[0..len]));
     }
-    const enumeration_error = toolhelp.GetLastError();
+    const enumeration_error = win.GetLastError();
     if (enumeration_error != toolhelp.ERROR_NO_MORE_FILES or result.items.len < 2) {
         report.module_snapshot_error = enumeration_error;
         return error.ProductModuleEnumerationIncomplete;
@@ -323,37 +340,19 @@ fn modules(scratch: std.mem.Allocator, owned: Owned, report: *Report) ![]const [
 fn windowsDirectory(scratch: std.mem.Allocator) ![]const u8 {
     const buffer = try scratch.alloc(u16, 32768);
     defer scratch.free(buffer);
-    const length = win.GetWindowsDirectoryW(buffer.ptr, @intCast(buffer.len));
+    const length = test_abi.GetWindowsDirectoryW(buffer.ptr, @intCast(buffer.len));
     if (length == 0 or length >= buffer.len) return error.WindowsDirectoryUnavailable;
     const path = try std.unicode.utf16LeToUtf8Alloc(scratch, buffer[0..length]);
     return try std.fmt.allocPrint(scratch, "{s}\\", .{path});
 }
 
-fn exitCode(handle: win.HANDLE, expected: u32) !u32 {
-    if (win.WaitForSingleObject(handle, wait_ms) != win.WAIT_OBJECT_0) return error.ProductProcessDidNotExit;
-    var code: win.DWORD = undefined;
-    if (win.GetExitCodeProcess(handle, &code) == 0) return error.CannotReadProductExitCode;
-    if (code != expected) return error.UnexpectedProductExit;
-    return code;
-}
-
-fn probeWorker(scratch: std.mem.Allocator, observations: *std.ArrayList(Observation), report: *Report, exe_w: [:0]const u16, exe: []const u8, windows_root: []const u8) !void {
-    var client: transport.Client = .{};
-    defer client.stop() catch {};
-    const response = try client.request(scratch, exe_w, .browser_context, 0, "", &.{}, waitPipe);
+fn probeWorker(scratch: std.mem.Allocator, report: *Report) !void {
+    var w = try worker_mod.Worker.init();
+    defer w.deinit();
+    var response = try w.handle(scratch, scratch, .{ .hwnd = 0, .op = .browser_context }, null, null, null);
     defer response.deinit();
-    if (!response.is("unavailable") or response.field(product.worker_frame.FieldName.video).len != 0) return error.UnexpectedWorkerResponse;
-    report.named_pipe_reply_state = "unavailable";
-    const pid = win.GetProcessId(client.process);
-    const retained = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION | win.SYNCHRONIZE, 0, pid) orelse return error.CannotObserveWorkerProcess;
-    defer _ = win.CloseHandle(retained);
-    const index = try observe(scratch, observations, report, "named-pipe-worker", .{ .handle = retained, .pid = pid }, null, exe, windows_root);
-    try client.stop();
-    observations.items[index].exit_code = try exitCode(retained, 1);
-}
-
-fn waitPipe(event: win.HANDLE, timeout: u32) !void {
-    if (win.WaitForSingleObject(event, timeout) == win.WAIT_FAILED) return error.WaitForPipeWorker;
+    if (!response.isState(.unavailable) or response.video().len != 0) return error.UnexpectedWorkerResponse;
+    report.worker_reply_state = "unavailable";
 }
 
 fn countManagementRows(manager: win.HWND, expected: win.LRESULT) !void {
@@ -361,95 +360,69 @@ fn countManagementRows(manager: win.HWND, expected: win.LRESULT) !void {
 }
 
 const MenuAction = struct {
-    host: win.HWND,
+    manager: win.HWND,
     pid: u32,
     label: []const u8,
+    failed: std.atomic.Value(bool) = .init(false),
     result: anyerror!void = error.MenuNotInvoked,
 
     fn run(self: *MenuAction) void {
         self.result = self.invoke();
+        if (self.result) |_| {} else |_| self.failed.store(true, .release);
     }
 
     fn invoke(self: MenuAction) !void {
-        if (harness.windowPid(self.host) != self.pid or win.PostMessageW(self.host, product.palette.wm_support, 0, 0) == 0)
-            return error.CannotOpenProductMenu;
-        const popup = try harness.waitWindow(windows.wide("#32768"), null, self.pid);
-        errdefer if (harness.windowPid(popup) == self.pid) {
-            _ = win.PostMessageW(popup, win.WM_CANCELMODE, 0, 0);
-        };
-        const uia = try automation.acquire();
-        defer automation.sdk.CoUninitialize();
-        defer automation.release(uia);
-        const root = try automation.object(automation.Element, "ElementFromHandle", uia, .{@as(automation.sdk.UIA_HWND, @ptrFromInt(windows.number(popup)))});
-        defer automation.release(root);
-        const condition = try automation.textCondition(uia, automation.sdk.UIA_NamePropertyId, self.label);
-        defer automation.release(condition);
-        const item = try automation.object(automation.Element, "FindFirst", root, .{ automation.sdk.TreeScope_Descendants, condition });
-        defer automation.release(item);
-        const pattern = (try automation.invoker(item)) orelse return error.MenuItemNotInvokable;
-        defer pattern.releasePattern();
+        var uia_core = try worker_mod.uia_api.UiaCore.init();
+        defer uia_core.deinit();
+        const uia = uia_core.automation.get().?;
+        var condition = try automation.textCondition(uia, automation.sdk.UIA_NamePropertyId, self.label);
+        defer condition.deinit();
+        var attempt: usize = 0;
+        var last_err: anyerror = error.MenuItemNotInvokable;
+        while (attempt < 3) : (attempt += 1) {
+            if (harness.windowPid(self.manager) != self.pid) return error.CannotOpenProductMenu;
+            try harness.activateOwnedWindow(self.manager, self.pid, 2000);
+            const support_btn = try harness.control(self.manager, @intFromEnum(ManagementId.support));
+            if (harness.windowPid(support_btn) != self.pid or win.PostMessageW(support_btn, win.BM_CLICK, 0, 0) == 0)
+                return error.CannotOpenProductMenu;
+            const popup = harness.waitWindow(windows.wide("#32768"), null, self.pid) catch |err| {
+                last_err = err;
+                if (attempt + 1 < 3) std.Thread.sleep(harness.default_poll_ms * std.time.ns_per_ms);
+                continue;
+            };
+            var inner: usize = 0;
+            while (inner < 2) : (inner += 1) {
+                if (tryInvokePopupItem(uia, popup, condition.get().?)) {
+                    return;
+                } else |err| {
+                    last_err = err;
+                    if (inner + 1 < 2) std.Thread.sleep(harness.default_poll_ms * std.time.ns_per_ms);
+                }
+            }
+            if (harness.windowPid(popup) == self.pid) {
+                _ = win.PostMessageW(popup, win.WM_CANCELMODE, 0, 0);
+            }
+            if (attempt + 1 < 3) std.Thread.sleep(harness.default_poll_ms * std.time.ns_per_ms);
+        }
+        return last_err;
+    }
+
+    fn tryInvokePopupItem(uia: *automation.Automation, popup: win.HWND, condition: *automation.Condition) !void {
+        var root = try automation.object(automation.Element, "ElementFromHandle", uia, .{@as(automation.sdk.UIA_HWND, @ptrFromInt(windows.number(popup)))});
+        defer root.deinit();
+        var item = try automation.object(automation.Element, "FindFirst", root.get().?, .{ automation.sdk.TreeScope_Descendants, condition });
+        defer item.deinit();
+        var pattern = (try automation.invoker(item.get().?)) orelse return error.MenuItemNotInvokable;
+        defer pattern.deinit();
         try pattern.operate();
     }
 };
 
-fn displayDiagnostics(scratch: std.mem.Allocator, host: win.HWND, pid: u32, output: []const u8, version: []const u8, installed: []const u8, clipboard: bool) !?files.HexDigest {
-    var action: MenuAction = .{ .host = host, .pid = pid, .label = "診断情報" };
+fn menuExit(manager: win.HWND, instance: Owned, label: []const u8) !void {
+    var action: MenuAction = .{ .manager = manager, .pid = instance.pid, .label = label };
     const thread = try std.Thread.spawn(.{}, MenuAction.run, .{&action});
-    const displayed = readDiagnostics(scratch, pid, output, version, installed, clipboard);
+    const exited = harness.SupervisedProcess.init(instance.pid, instance.handle).waitExitOrAbort(harness.step_timeout_ms, harness.default_poll_ms, &action.failed);
     thread.join();
     try action.result;
-    return displayed;
-}
-
-fn readDiagnostics(scratch: std.mem.Allocator, pid: u32, output: []const u8, version: []const u8, installed: []const u8, clipboard: bool) !?files.HexDigest {
-    const title = windows.wide("診断情報");
-    const dialog = try harness.waitWindow(product.support.document_class_name, title, pid);
-    errdefer _ = win.PostMessageW(dialog, win.WM_CLOSE, 0, 0);
-    const text = try harness.readText(scratch, try harness.control(dialog, product.support.document_id));
-    const version_label = try std.fmt.allocPrint(scratch, "ChatPalette {s}\r\n", .{version});
-    if (!std.mem.startsWith(u8, text, version_label) or
-        std.mem.indexOf(u8, text, "起動時の配布物と一致") == null or
-        std.mem.indexOf(u8, text, "DB形式 5") == null or
-        std.mem.indexOf(u8, text, "現在の展開先") == null or
-        std.ascii.indexOfIgnoreCase(text, installed) != null or
-        std.mem.indexOf(u8, text, item_name) != null or std.mem.indexOf(u8, text, item_text) != null)
-        return error.UnexpectedDiagnosticText;
-    var clipboard_digest: ?files.HexDigest = null;
-    if (clipboard) clipboard_digest = try copyDiagnostics(scratch, dialog, text);
-    const path = try std.fs.path.join(scratch, &.{ output, "diagnostics.txt" });
-    try files.writeNew(std.fs.cwd(), path, text);
-    try harness.click(dialog, win.IDCANCEL);
-    try harness.waitClosed(dialog, pid);
-    return clipboard_digest;
-}
-
-fn copyDiagnostics(scratch: std.mem.Allocator, dialog: win.HWND, text: []const u8) !files.HexDigest {
-    const sequence = toolhelp.GetClipboardSequenceNumber();
-    try harness.click(dialog, product.support.copy_id);
-    if (toolhelp.GetClipboardSequenceNumber() == sequence) return error.DiagnosticClipboardUnchanged;
-    const started = win.GetTickCount64();
-    while (toolhelp.OpenClipboard(null) == 0) {
-        if (win.GetTickCount64() - started >= wait_ms) return error.DiagnosticClipboardUnavailable;
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-    }
-    defer _ = toolhelp.CloseClipboard();
-    const buffer = toolhelp.GetClipboardData(toolhelp.CF_UNICODETEXT) orelse return error.DiagnosticClipboardTextMissing;
-    const bytes = toolhelp.GlobalSize(buffer);
-    if (bytes < @sizeOf(u16) or bytes > 128 * 1024) return error.DiagnosticClipboardTextSize;
-    const locked = toolhelp.GlobalLock(buffer) orelse return error.DiagnosticClipboardLock;
-    defer _ = toolhelp.GlobalUnlock(buffer);
-    const units = @as([*]const u16, @ptrCast(@alignCast(locked)))[0 .. bytes / @sizeOf(u16)];
-    const len = std.mem.indexOfScalar(u16, units, 0) orelse return error.DiagnosticClipboardTextUnterminated;
-    const copied = try std.unicode.utf16LeToUtf8Alloc(scratch, units[0..len]);
-    if (!std.mem.eql(u8, copied, text)) return error.DiagnosticClipboardTextMismatch;
-    return files.hex(files.digest(copied));
-}
-
-fn menuExit(host: win.HWND, instance: Owned, label: []const u8) !void {
-    var action: MenuAction = .{ .host = host, .pid = instance.pid, .label = label };
-    const thread = try std.Thread.spawn(.{}, MenuAction.run, .{&action});
-    const waited = win.WaitForSingleObject(instance.handle, wait_ms);
-    thread.join();
-    try action.result;
-    if (waited != win.WAIT_OBJECT_0) return error.MenuDidNotExitProduct;
+    if (!exited) return error.MenuDidNotExitProduct;
 }

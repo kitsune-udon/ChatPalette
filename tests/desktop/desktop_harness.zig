@@ -1,0 +1,36 @@
+//! Shared desktop test harness re-exporting `test_support` fixtures and desktop modules for `tests/desktop/`.
+pub const windows = @import("desktop_win");
+pub const win = windows.api;
+pub const storage = @import("storage");
+pub const desktop = @import("desktop").test_api;
+pub const shortcuts = desktop.shortcuts;
+pub const operations = desktop.operations;
+pub const feedback = desktop.reaction_progress;
+pub const transport = desktop.worker_host;
+pub const view = desktop.palette;
+pub const management = desktop.management;
+pub const host_bridge = desktop.host_bridge;
+pub const app_state = desktop.app_state;
+pub const Preparation = app_state.Preparation;
+pub const app_ui = desktop.app_ui;
+pub const app_reaction = desktop.app_reaction;
+pub const app_channel = desktop.app_channel;
+pub const main = desktop.main;
+
+const ts = desktop.test_support;
+pub const allocator = app_state.allocator;
+pub const App = app_state.App;
+pub const FakeForeground = ts.FakeForeground;
+pub const TestSink = ts.TestSink;
+pub const TempStore = ts.TempStore;
+pub const AppTestHarness = ts.AppTestHarness;
+pub const createDummyWindow = ts.createDummyWindow;
+pub const createDummyWindowEx = ts.createDummyWindowEx;
+pub const TestHostWindow = ts.TestHostWindow;
+pub const expectWindowText = ts.expectWindowText;
+pub const expectWindowTextContains = ts.expectWindowTextContains;
+pub const keyDownMsg = ts.keyDownMsg;
+pub const sendDpiChanged = ts.sendDpiChanged;
+pub const resizeClientArea = ts.resizeClientArea;
+pub const selectListViewRow = ts.selectListViewRow;
+pub const clickControl = ts.clickControl;

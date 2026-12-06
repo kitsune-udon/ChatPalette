@@ -1,11 +1,12 @@
 const std = @import("std");
 const ui_contract = @import("ui_contract");
 const windows = @import("desktop_win");
+const core = windows.core;
 const win = windows.api;
 
 pub const class_name = ui_contract.instance_class;
-pub const recall = windows.app_msg.instance_recall;
-pub const present = windows.app_msg.instance_present;
+pub const recall = ui_contract.wm_instance_recall;
+pub const present = ui_contract.wm_instance_present;
 pub const Request = enum(usize) { quiet, reveal };
 const session_name = windows.wide("Local\\ChatPalette.Desktop");
 
@@ -38,29 +39,29 @@ pub const Instance = struct {
 };
 
 fn tryLock(name: [:0]const u16) !?win.HANDLE {
-    const mutex = win.CreateMutexW(null, 0, name) orelse return error.CreateInstanceMutex;
-    switch (win.WaitForSingleObject(mutex, 0)) {
-        win.WAIT_OBJECT_0, win.WAIT_ABANDONED => return mutex,
+    const mutex = core.CreateMutexW(null, 0, name) orelse return error.CreateInstanceMutex;
+    switch (core.WaitForSingleObject(mutex, 0)) {
+        core.WAIT_OBJECT_0, core.WAIT_ABANDONED => return mutex,
         else => |state| {
-            _ = win.CloseHandle(mutex);
-            if (state == win.WAIT_TIMEOUT) return null;
+            _ = core.CloseHandle(mutex);
+            if (state == core.WAIT_TIMEOUT) return null;
             return error.WaitForInstanceMutex;
         },
     }
 }
 
 fn unlock(mutex: win.HANDLE) void {
-    _ = win.ReleaseMutex(mutex);
-    _ = win.CloseHandle(mutex);
+    _ = core.ReleaseMutex(mutex);
+    _ = core.CloseHandle(mutex);
 }
 
 fn requestExisting(name: [:0]const u16, request: Request) !void {
     const started = win.GetTickCount64();
     while (win.GetTickCount64() - started < 3000) {
-        if (win.FindWindowW(class_name, name)) |window| {
+        if (core.FindWindowW(class_name, name)) |window| {
             if (request == .reveal) {
                 var pid: win.DWORD = 0;
-                if (win.GetWindowThreadProcessId(window, &pid) != 0) _ = win.AllowSetForegroundWindow(pid);
+                if (win.GetWindowThreadProcessId(window, &pid) != 0) windows.allowProcessForeground(pid);
             }
             var response: win.DWORD_PTR = 0;
             if (win.SendMessageTimeoutW(window, recall, @intFromEnum(request), 0, win.SMTO_ABORTIFHUNG | win.SMTO_BLOCK, 300, &response) != 0 and response == 1)
@@ -77,10 +78,10 @@ pub fn restart(allocator: std.mem.Allocator, executable: [:0]const u16) !void {
     wide[0] = '"';
     @memcpy(wide[1 .. 1 + executable.len], executable);
     wide[1 + executable.len] = '"';
-    var startup = std.mem.zeroes(win.STARTUPINFOW);
-    startup.cb = @sizeOf(win.STARTUPINFOW);
-    var child: win.PROCESS_INFORMATION = undefined;
-    if (win.CreateProcessW(executable, wide, null, null, 0, 0, null, null, &startup, &child) == 0) return error.RestartApplication;
-    _ = win.CloseHandle(child.hThread);
-    _ = win.CloseHandle(child.hProcess);
+    var startup = std.mem.zeroes(core.STARTUPINFOW);
+    startup.cb = @sizeOf(core.STARTUPINFOW);
+    var child: core.PROCESS_INFORMATION = undefined;
+    if (core.CreateProcessW(executable, wide, null, null, 0, 0, null, null, &startup, &child) == 0) return error.RestartApplication;
+    _ = core.CloseHandle(child.hThread);
+    _ = core.CloseHandle(child.hProcess);
 }

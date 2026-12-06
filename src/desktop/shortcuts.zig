@@ -97,6 +97,25 @@ pub const Tracker = struct {
         self.held_len = 0;
     }
 
+    pub fn clearCaptured(self: *Tracker) void {
+        self.captured_vks = std.StaticBitSet(256).initEmpty();
+        self.held_len = 0;
+    }
+
+    /// Reconciles captured keys whose physical KEYUP was lost (e.g., focus moved to an elevated/UAC window).
+    pub fn reconcileReleased(self: *Tracker, isDown: *const fn (u8) bool) void {
+        if (self.captured_vks.count() == 0) return;
+        const snapshot = self.captured_vks;
+        var it = snapshot.iterator(.{});
+        while (it.next()) |bit| {
+            const vk: u8 = @intCast(bit);
+            if (!isDown(vk)) {
+                self.captured_vks.unset(vk);
+                _ = self.takeHeldEvent(vk);
+            }
+        }
+    }
+
     pub fn isBoundVk(self: *const Tracker, vk: u8) bool {
         return self.bound_vks.isSet(vk);
     }
@@ -159,7 +178,6 @@ pub const Tracker = struct {
 };
 
 test "keys run in release order, repeats are swallowed, and stop fires on press" {
-    try @import("test_mode.zig").requireHeadless();
     var tracker = Tracker.init(try validate(default_keys));
     const mods = ctrl | alt;
     try std.testing.expect(!tracker.key('F', false, mods, 10, false, false).consume);
@@ -174,7 +192,6 @@ test "keys run in release order, repeats are swallowed, and stop fires on press"
 }
 
 test "remapping does not leak the release of a swallowed key" {
-    try @import("test_mode.zig").requireHeadless();
     var tracker = Tracker.init(try validate(default_keys));
     _ = tracker.key('F', false, ctrl | alt, 20, true, false);
     tracker.replace(try validate(default_keys));
@@ -183,7 +200,6 @@ test "remapping does not leak the release of a swallowed key" {
 }
 
 test "bound_vks tracks active bindings across init and replace" {
-    try @import("test_mode.zig").requireHeadless();
     var tracker = Tracker.init(try validate(default_keys));
     try std.testing.expect(tracker.isBoundVk('F'));
     try std.testing.expect(tracker.isBoundVk(win.VK_ESCAPE));
@@ -194,4 +210,22 @@ test "bound_vks tracks active bindings across init and replace" {
     try std.testing.expect(!tracker.isBoundVk('F'));
     try std.testing.expect(tracker.isBoundVk('Z'));
     try std.testing.expect(@sizeOf(Tracker) < 1024);
+}
+
+test "reconcileReleased drops orphaned captured keys while keeping physically held ones" {
+    var tracker = Tracker.init(try validate(default_keys));
+    const mods = ctrl | alt;
+    try std.testing.expect(tracker.key('F', false, mods, 20, true, false).consume);
+    try std.testing.expect(tracker.key('3', false, mods, 20, true, false).consume);
+    tracker.reconcileReleased(struct {
+        fn isDown(vk: u8) bool {
+            return vk == '3';
+        }
+    }.isDown);
+    try std.testing.expect(!tracker.isCaptured('F'));
+    try std.testing.expect(tracker.isCaptured('3'));
+    // Uncaptured 'F' is no longer swallowed and does not fire stale event.
+    try std.testing.expect(!tracker.key('F', false, 0, 20, true, false).consume);
+    // Still-held '3' fires normally on release.
+    try std.testing.expectEqual(Event{ .action = .shared1, .window = 20 }, tracker.key('3', true, 0, 20, true, false).event.?);
 }

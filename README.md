@@ -23,7 +23,7 @@ ChatPaletteは、YouTubeのライブチャットや動画のコメント・返�
 |---|---|
 | OS | Windows 11 x64。配布ZIPに同梱のEXEを展開先から起動します |
 | ブラウザー | Chrome・Edge・Firefox・Brave・Opera・Vivaldiを識別します。操作できる範囲は、ブラウザーの版やYouTubeの画面によって変わります |
-| 保存先 | 展開先に書き込み権限が必要です。弾幕や設定は `ChatPalette.exe` と同じフォルダーの `data/settings.db` に保存します |
+| 保存先 | 展開先に書き込み権限が必要です。弾幕や設定は `ChatPalette.exe` と同じフォルダーの `data/settings.json` に保存します |
 
 ## 操作と設定
 

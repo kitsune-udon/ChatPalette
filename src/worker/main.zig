@@ -1,472 +1,448 @@
-//! Level 6 Worker entry point: named-pipe server, request dispatch, and external tool hooks.
+//! In-process Worker entry point: Worker lifecycle, unified operation pipeline, and tool hooks.
 const std = @import("std");
 const builtin = @import("builtin");
 const domain = @import("domain");
-const spec_constants = @import("spec_constants");
-const framing = @import("worker_frame");
-const resolution = @import("resolve_deadline");
+pub const protocol = @import("protocol.zig");
+pub const oembed = @import("oembed.zig");
 const input_ops = @import("input_ops.zig");
-const keyboard = @import("worker_keyboard");
-const metadata = @import("metadata.zig");
-const pages = @import("pages.zig");
-const reaction_ops = @import("reaction_ops.zig");
+const keyboard = @import("keyboard.zig");
 const reactions = @import("reactions.zig");
 const session = @import("session.zig");
-const uia = @import("uia.zig");
+const uia_core = @import("uia_core.zig");
+const uia_chrome = @import("uia_chrome.zig");
 const win = @import("windows.zig");
 
 pub const keyboard_api = keyboard;
-pub const uia_api = uia;
-
-comptime {
-    if (pages.focus_wait_ms != spec_constants.focus_wait_ms) @compileError("focus_wait_ms mismatch");
-    if (uia.default_cold_document_wait_ms != spec_constants.cold_document_wait_ms) @compileError("cold_document_wait_ms mismatch");
-    if (uia.default_cold_document_poll_ms != spec_constants.cold_document_poll_ms) @compileError("cold_document_poll_ms mismatch");
-    if (uia.address_cache_max != spec_constants.address_cache_max) @compileError("address_cache_max mismatch");
-    if (session.chat_cache_slots != spec_constants.chat_cache_slots) @compileError("chat_cache_slots mismatch");
-}
+pub const uia_api = uia_core;
+pub const win_api = win;
+pub const Mode = protocol.Mode;
+pub const Reply = protocol.Reply;
+pub const RegSnapshot = reactions.RegSnapshot;
 
 const eq = std.mem.eql;
 
-const ResolveTarget = struct {
-    worker: *Worker,
-    window: *uia.Window,
-    video: uia.Video,
-    page: ?*win.Element,
-    deadline: u64,
-
-    pub fn confirm(self: ResolveTarget, from_cache: bool) !bool {
-        try resolution.check(self.deadline);
-        if (!from_cache) {
-            if (!try session.sameVideo(&self.worker.client, self.window, self.video)) return false;
-            if (self.page) |doc| {
-                try resolution.check(self.deadline);
-                if (!try self.worker.client.documentIsActive(self.window, doc)) return false;
-            }
-        }
-        return true;
-    }
+/// Declarative per-mode execution specification unifying document binding, focus policy, and page validation.
+pub const OpSpec = struct {
+    doc_binding: ?uia_chrome.DocumentLookup = null,
+    preserve_focus: bool = false,
+    hwnd_zero_state: ?protocol.State = .wrong_window,
+    require_scoped: bool = false,
+    prefer_full_focused: bool = false,
+    observe_fg_when_unbound: bool = false,
+    page_opts: Worker.PageResolveOptions = .{},
 };
 
-/// Internal hooks exposed for development tools and integration fixtures.
-pub const tool_hooks = struct {
-    pub const UiaClientWindow = uia.Window;
-    pub const VideoContext = domain.youtube.VideoContext;
-    pub const pages_api = pages;
-    pub const browserName = reactions.browserName;
-    pub const supportedBrowser = domain.browser.supported;
-};
-// Preserved top-level compatibility alias for tests/integration/clean_install_scenario.zig.
-pub const win_api = win;
+pub const op_specs = std.EnumArray(Mode, OpSpec).init(.{
+    .browser_context = .{
+        .doc_binding = .browser_context,
+        .preserve_focus = true,
+        .hwnd_zero_state = null,
+        .page_opts = .{},
+    },
+    .resolve = .{
+        .doc_binding = .foreground,
+        .preserve_focus = true,
+        .hwnd_zero_state = null,
+        .page_opts = .{},
+    },
+    .chat_focus = .{
+        .doc_binding = .foreground,
+        .prefer_full_focused = true,
+        .observe_fg_when_unbound = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_window,
+            .check_existing_active = true,
+            .reconfirm_new_video = false,
+            .resolve_existing_doc_token = true,
+        },
+    },
+    .reactions_show = .{
+        .doc_binding = .foreground,
+        .observe_fg_when_unbound = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_window,
+            .check_existing_active = true,
+            .reconfirm_new_video = false,
+        },
+    },
+    .reaction_capture = .{
+        .doc_binding = null,
+        .require_scoped = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_window,
+            .check_existing_active = true,
+            .reconfirm_new_video = true,
+            .require_video = true,
+        },
+    },
+    .reaction_check = .{
+        .doc_binding = null,
+        .require_scoped = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_window,
+            .check_existing_active = true,
+            .reconfirm_new_video = true,
+            .require_video = true,
+        },
+    },
+    .reaction_send = .{
+        .doc_binding = .foreground,
+        .require_scoped = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_window,
+            .check_existing_active = true,
+            .reconfirm_new_video = true,
+            .require_video = true,
+        },
+    },
+    .verify_and_insert = .{
+        .doc_binding = .focused_only,
+        .hwnd_zero_state = .wrong_input,
+        .require_scoped = true,
+        .prefer_full_focused = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_input,
+            .check_existing_active = false,
+            .reconfirm_new_video = false,
+            .resolve_existing_doc_token = true,
+        },
+    },
+    .verify_and_enter = .{
+        .doc_binding = .focused_only,
+        .hwnd_zero_state = .wrong_input,
+        .require_scoped = true,
+        .prefer_full_focused = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_input,
+            .check_existing_active = false,
+            .reconfirm_new_video = false,
+            .resolve_existing_doc_token = true,
+        },
+    },
+    .chat_focus_and_clear = .{
+        .doc_binding = .foreground,
+        .require_scoped = true,
+        .prefer_full_focused = true,
+        .observe_fg_when_unbound = true,
+        .page_opts = .{
+            .fg_loss_state = .wrong_window,
+            .check_existing_active = true,
+            .reconfirm_new_video = false,
+            .resolve_existing_doc_token = true,
+        },
+    },
+});
 
-const Handle = win.sdk.HANDLE;
-
-pub const Mode = framing.Mode;
-pub const Request = framing.ParsedRequest;
-pub const Reply = session.Reply;
-pub const chat_cache_slots = session.chat_cache_slots;
-
-pub fn documentBinding(req: Request) ?uia.DocumentLookup {
-    if (!eq(u8, req.page, "bind")) return null;
-    return switch (req.mode.spec().bind_kind) {
-        .none => null,
-        .browser_context => .browser_context,
-        .foreground => .foreground,
-        .focused_only => .focused_only,
-    };
-}
-
-pub fn parseRequest(frame: []const u8) !Request {
-    return framing.ParsedRequest.parse(frame);
-}
-
-fn readExactly(pipe: Handle, buffer: []u8) !void {
-    var offset: usize = 0;
-    while (offset < buffer.len) {
-        var count: u32 = 0;
-        if (win.sdk.ReadFile(pipe, buffer[offset..].ptr, @intCast(buffer.len - offset), &count, null) == 0) {
-            if (win.sdk.GetLastError() == win.sdk.ERROR_BROKEN_PIPE and offset == 0) return error.EndOfStream;
-            return error.ReadFailed;
-        }
-        if (count == 0) return error.EndOfStream;
-        offset += count;
-    }
-}
-
-pub fn frameSize(header: *const framing.Header) !usize {
-    return framing.decodeLength(header) orelse error.InvalidFrame;
-}
-
-fn writeExactly(pipe: Handle, data: []const u8) !void {
-    var offset: usize = 0;
-    while (offset < data.len) {
-        var count: u32 = 0;
-        if (win.sdk.WriteFile(pipe, data[offset..].ptr, @intCast(data.len - offset), &count, null) == 0 or count == 0)
-            return error.WriteFailed;
-        offset += count;
-    }
+pub fn documentBinding(req: protocol.TypedRequest) ?uia_chrome.DocumentLookup {
+    if (req.page != .bind) return null;
+    return op_specs.get(req.mode()).doc_binding;
 }
 
 pub const Worker = struct {
     pub const RequestContext = session.RequestContext;
+    pub const MetadataFetchFn = *const fn (?*anyopaque, std.mem.Allocator, protocol.VideoId, protocol.ExecutionToken) anyerror!oembed.Metadata;
 
-    client: uia.Client,
-    focus: ?session.FocusProof = null,
-    prepared_input: ?session.PreparedInput = null,
-    input_pipe: Handle = null,
+    client: uia_core.UiaCore,
     sessions: session.PageSessionCache = .{},
     registry: reactions.Registry = .{ .allocator = std.heap.c_allocator },
-    cache: metadata.Cache = .{ .allocator = std.heap.c_allocator },
+    http: oembed.HttpClient = .{ .allocator = std.heap.c_allocator },
+    metadata_cache: ?*oembed.SharedMetadataCache = null,
+    oembed_cancel: ?*oembed.CancelSlot = null,
+    resolve_oembed: bool = false,
+    needs_reinit: bool = false,
+    metadata_fetch_fn: if (builtin.is_test) ?MetadataFetchFn else void = if (builtin.is_test) null else {},
+    metadata_fetch_ctx: if (builtin.is_test) ?*anyopaque else void = if (builtin.is_test) null else {},
 
     pub fn init() !Worker {
-        return .{ .client = try uia.Client.init() };
+        return .{
+            .client = try uia_core.UiaCore.init(),
+            .resolve_oembed = true,
+        };
     }
 
     pub fn deinit(self: *Worker) void {
-        if (self.focus) |*focus| focus.deinit();
-        if (self.prepared_input) |*prepared| prepared.deinit();
+        self.http.deinit();
         self.sessions.deinit();
         self.registry.deinit();
-        self.cache.deinit();
         self.client.deinit();
+    }
+
+    /// Tears down all COM-apartment-bound handles (sessions, registry conditions, and UIA core)
+    /// and marks the worker for lazy re-initialization on the next request.
+    pub fn resetComApartment(self: *Worker) void {
+        self.sessions.deinit();
+        self.registry.resetConditions();
+        self.client.deinit();
+        self.needs_reinit = true;
+    }
+
+    fn canResolveMetadata(self: *const Worker) bool {
+        if (self.resolve_oembed) return true;
+        if (builtin.is_test) return self.metadata_fetch_fn != null;
+        return false;
+    }
+
+    fn resolveMetadata(
+        self: *Worker,
+        out_alloc: std.mem.Allocator,
+        video: uia_core.Video,
+        exec: protocol.ExecutionToken,
+    ) anyerror!oembed.Metadata {
+        if (exec.isCancelled()) return error.WorkerRequestCancelled;
+        const deadline = exec.deadline orelse protocol.deadlineAfter(protocol.resolve_total_ms);
+        try protocol.checkDeadline(deadline);
+        if (builtin.is_test) {
+            if (self.metadata_fetch_fn) |fetch_fn| {
+                return fetch_fn(self.metadata_fetch_ctx, out_alloc, video, exec);
+            }
+        }
+        return oembed.SharedMetadataCache.resolveVideo(
+            self.metadata_cache,
+            &self.http,
+            out_alloc,
+            video,
+            deadline,
+            exec.shared,
+            exec.cancel_epoch,
+            self.oembed_cancel,
+        );
+    }
+
+    /// Resolves YouTube oEmbed metadata directly into `out_alloc` with zero intermediate copy.
+    /// If `expected_channel` is non-empty, returns `true` when the channel matches (leaving `reply` untouched)
+    /// and `false` after populating `reply` with `.changed` + resolved payload or error state.
+    fn resolveMetadataIntoReply(
+        self: *Worker,
+        out_alloc: std.mem.Allocator,
+        video: uia_core.Video,
+        exec: protocol.ExecutionToken,
+        expected_channel: ?[]const u8,
+        reply: *Reply,
+    ) !bool {
+        if (self.resolveMetadata(out_alloc, video, exec)) |meta| {
+            if (expected_channel) |expected| {
+                if (std.mem.eql(u8, meta.channel, expected)) {
+                    meta.deinit(out_alloc);
+                    return true;
+                }
+                reply.clearPayload();
+                reply.state = .changed;
+                reply.allocator = out_alloc;
+                reply.payload = .{ .resolved = .{ .author = meta.author, .channel = meta.channel } };
+                return false;
+            }
+            reply.clearPayload();
+            reply.state = .ok;
+            reply.allocator = out_alloc;
+            reply.payload = .{ .resolved = .{ .author = meta.author, .channel = meta.channel } };
+            return true;
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.WorkerRequestCancelled) {
+                reply.state = .cancelled;
+            } else {
+                reply.state = .unavailable;
+                if (protocol.ResolveFailureKind.fromError(err)) |re| reply.payload = .{ .resolve_err = re };
+            }
+            return false;
+        }
+    }
+
+    pub fn setRegistrationSnapshot(self: *Worker, snapshot: ?*reactions.RegSnapshot) !void {
+        if (try self.registry.setSnapshot(snapshot)) {
+            self.sessions.clearAllReactions();
+        }
     }
 
     fn inputRuntime(self: *Worker) input_ops.Runtime {
         return .{
             .client = &self.client,
             .sessions = &self.sessions,
-            .focus = &self.focus,
-            .prepared_input = &self.prepared_input,
         };
     }
 
-    fn reactionRuntime(self: *Worker) reaction_ops.Runtime {
+    fn reactionRuntime(self: *Worker) reactions.Runtime {
         return .{
             .client = &self.client,
+            .sessions = &self.sessions,
             .registry = &self.registry,
         };
     }
 
-    fn consumeFocusProof(self: *Worker, mode: Mode, hwnd: usize) ?session.FocusProof {
-        if (mode.spec().preserves_focus_proof) {
-            if (self.focus) |saved| {
-                if (saved.hwnd != hwnd) {
-                    self.focus = null;
-                    return saved;
-                }
-            }
-            return null;
-        }
-        const saved = self.focus;
-        self.focus = null;
-        return saved;
-    }
+    // ========================================================================
+    // Explicit Execution Primitives
+    // ========================================================================
 
-    const AuthAndProof = struct {
-        binding: ?uia.DocumentLookup,
-        existing: ?*const session.PageProof,
-        requires_focus_proof: bool,
+    const AcquiredWindow = struct {
+        window: *uia_core.Window,
+        video: uia_core.Video,
     };
 
-    /// Phase 1: Validate HWND, page-proof scoping, prepared input, and FocusProof token/HWND once.
-    fn validateAuthAndProof(
+    fn acquireWindow(
         self: *Worker,
-        req: Request,
-        mode_spec: framing.ModeSpec,
-        proof: ?*const session.FocusProof,
-        prepared_input: ?*const session.PreparedInput,
+        allocator: std.mem.Allocator,
+        req: protocol.TypedRequest,
+        policy: OpSpec,
+        has_existing_session: bool,
+        exec: protocol.ExecutionToken,
+        obs: *uia_chrome.RequestObservation,
         reply: *Reply,
-    ) ?AuthAndProof {
-        if (req.hwnd == 0) {
-            if (mode_spec.changesPage()) reply.state = mode_spec.foregroundLossState() orelse .wrong_window;
+    ) !?AcquiredWindow {
+        const fg_loss_state = policy.page_opts.fg_loss_state;
+        if (exec.isCancelled()) {
+            reply.state = .cancelled;
             return null;
         }
-        const requires_focus_proof = req.mode == .verify_chat or req.token.len != 0;
-        if (requires_focus_proof) {
-            const value = proof orelse {
-                reply.state = .wrong_input;
-                return null;
-            };
-            if (value.hwnd != req.hwnd or !eq(u8, req.token, &value.token)) {
-                reply.state = .wrong_input;
+        if (!builtin.is_test and fg_loss_state != null and @intFromPtr(win.core.GetForegroundWindow()) != req.hwnd) {
+            reply.state = fg_loss_state.?;
+            return null;
+        }
+        var evicted_stale_window = false;
+        const window = try uia_chrome.windowForTracked(&self.client, req.hwnd, &evicted_stale_window);
+        if (evicted_stale_window) {
+            self.sessions.evictWindow(req.hwnd);
+            if (has_existing_session) {
+                reply.state = .changed;
                 return null;
             }
         }
-        const scoped = req.page.len != 0;
-        const binding = documentBinding(req);
-        const existing = if (scoped and binding == null) self.sessions.pageProof(req.hwnd, req.page) else null;
-        if (mode_spec.requiresPrepared() and (existing == null or prepared_input == null or
-            !eq(u8, req.page, &prepared_input.?.page_token)))
-        {
-            reply.state = .changed;
-            return null;
-        }
-        if ((mode_spec.requiresScoped() or scoped) and existing == null and binding == null) {
-            reply.state = .changed;
-            return null;
-        }
-        return .{
-            .binding = binding,
-            .existing = existing,
-            .requires_focus_proof = requires_focus_proof,
-        };
-    }
-
-    const AcquiredPage = struct {
-        window: *uia.Window,
-        video: uia.Video,
-        permit: ?keyboard.Authorization = null,
-        new_document: win.ComPtr(win.Element) = .{},
-
-        fn deinit(self: *AcquiredPage) void {
-            self.new_document.deinit();
-            if (self.permit) |*p| p.close();
-        }
-    };
-
-    /// Phase 2: Acquire window, fail-closed foreground & cancel permit checks, read video, and bind document if requested.
-    fn acquireWindowAndPage(
-        self: *Worker,
-        req: Request,
-        mode_spec: framing.ModeSpec,
-        auth: AuthAndProof,
-        obs: *uia.RequestObservation,
-        reply: *Reply,
-    ) !?AcquiredPage {
-        // Reject background foreground-required requests before touching the Window LRU cache.
-        if (!builtin.is_test and mode_spec.requiresForeground() and @intFromPtr(win.sdk.GetForegroundWindow()) != req.hwnd) {
-            reply.state = mode_spec.foregroundLossState() orelse .wrong_input;
-            return null;
-        }
-        const window = try self.client.windowFor(req.hwnd);
-        if (mode_spec.requiresForeground()) {
-            // Fail closed before readVideo / OpenEventW / SHM mapping when target window is not foreground.
-            // For PageToken=bind on changesPage, findDocumentObserved validates foreground focus ownership in one cached call.
-            const fg_ok = if (mode_spec.changesPage() and auth.existing == null and auth.binding == null)
-                try self.client.foregroundObserved(window, obs)
+        if (fg_loss_state) |fg_loss| {
+            const fg_ok = if (policy.observe_fg_when_unbound and req.page == .none)
+                try uia_chrome.foregroundObserved(&self.client, window, obs)
             else
                 window.isForeground();
             if (!fg_ok) {
-                reply.state = mode_spec.foregroundLossState() orelse .wrong_input;
+                reply.state = fg_loss;
                 return null;
             }
         }
-        var acquired: AcquiredPage = .{ .window = window, .video = undefined };
-        errdefer acquired.deinit();
-        if (mode_spec.requiresCancelToken()) {
-            const opened = keyboard.Authorization.open(req.cancel_token, self.input_pipe) catch {
-                reply.state = .cancelled;
-                return null;
-            };
-            acquired.permit = opened;
-            if (!opened.live()) {
-                acquired.deinit();
-                reply.state = .cancelled;
-                return null;
-            }
+        if (exec.isCancelled()) {
+            reply.state = .cancelled;
+            return null;
         }
-        const permit_ptr: ?*const keyboard.Authorization = if (acquired.permit) |*p| p else null;
-        // Reading the browser chrome first also makes its accessibility tree available on a cold request.
-        acquired.video = try self.client.readVideo(window) orelse {
-            if (self.focus) |*saved| {
-                saved.deinit();
-                self.focus = null;
-            }
-            acquired.deinit();
+        const video = try uia_chrome.readVideoObserved(&self.client, window, obs, allocator) orelse {
+            self.sessions.clearFocus();
             return null;
         };
-        if (self.focus) |*saved| {
-            if (!eq(u8, &saved.video, &acquired.video)) {
-                saved.deinit();
-                self.focus = null;
-            }
-        }
-        reply.video = acquired.video;
-        if (auth.binding) |lookup| {
-            const doc_budget: uia.WaitBudget = .{
-                .resolve_deadline = req.resolve_deadline,
-                .permit = permit_ptr,
-                .max_wait_ms = self.client.cold_document_wait_ms,
-                .poll_ms = self.client.cold_document_poll_ms,
-            };
-            switch (try self.client.findDocumentObservedBudgeted(window, lookup, obs, doc_budget)) {
-                .document => |doc| acquired.new_document = doc,
+        self.sessions.clearFocusIfVideoDiffers(video);
+        reply.video_id = video;
+        return .{ .window = window, .video = video };
+    }
+
+    pub const PageResolveOptions = struct {
+        fg_loss_state: ?protocol.State = null,
+        check_existing_active: bool = true,
+        reconfirm_new_video: bool = true,
+        resolve_existing_doc_token: bool = false,
+        require_video: bool = false,
+    };
+
+    fn resolvePage(
+        self: *Worker,
+        allocator: std.mem.Allocator,
+        window: *uia_core.Window,
+        video: uia_core.Video,
+        req_video: ?protocol.VideoId,
+        owned_doc: *win.ComPtr(win.Element),
+        initial_page: session.BoundPage,
+        exec: protocol.ExecutionToken,
+        opts: PageResolveOptions,
+        obs: *uia_chrome.RequestObservation,
+        reply: *Reply,
+    ) !?session.BoundPage {
+        var page = initial_page;
+        if (page.lookup) |lookup| {
+            const doc_budget = protocol.WaitBudget.fromToken(exec, self.client.cold_document_wait_ms, self.client.cold_document_poll_ms);
+            const budgeted = try uia_chrome.findDocumentObservedBudgeted(&self.client, window, lookup, obs, doc_budget);
+            switch (budgeted.result) {
+                .document => |doc| {
+                    owned_doc.* = doc;
+                    page.document = owned_doc.get().?;
+                    page.polled = budgeted.polled;
+                },
                 .wrong_window => {
-                    if (mode_spec.requiresForeground()) {
-                        acquired.deinit();
-                        reply.state = mode_spec.foregroundLossState() orelse .wrong_input;
+                    if (opts.fg_loss_state) |fg_loss| {
+                        reply.state = fg_loss;
                         return null;
                     }
                 },
                 .cancelled => {
-                    acquired.deinit();
                     reply.state = .cancelled;
                     return null;
                 },
                 .no_focused_document => {
-                    acquired.deinit();
-                    reply.state = mode_spec.foregroundLossState() orelse .wrong_input;
+                    reply.state = opts.fg_loss_state orelse .wrong_input;
                     return null;
                 },
                 .changed => {},
             }
         }
-        if (permit_ptr) |p| {
-            if (!p.live()) {
-                acquired.deinit();
-                reply.state = .cancelled;
-                return null;
-            }
+        if (exec.isCancelled()) {
+            reply.state = .cancelled;
+            return null;
         }
-        return acquired;
-    }
-
-    /// Phase 4: Single post-success page-binding point for all modes (including `.resolve`),
-    /// sharing `State.bindsPageProof` as the SSOT with the Desktop side.
-    fn commitPageBinding(self: *Worker, ctx: RequestContext, resolved_doc_token: bool, reply: *Reply) !void {
-        const doc = ctx.page orelse return;
-        if (!reply.state.bindsPageProof(ctx.mode)) return;
-        const known_tok = ctx.page_token orelse if (!resolved_doc_token)
-            try self.sessions.resolveDocToken(&self.client, ctx.window.hwnd, doc, ctx.video)
-        else
-            null;
-        const tok = if (known_tok) |existing_tok| blk: {
-            if (ctx.verified_chat) |chat_slot| {
-                if (chat_slot.get()) |chat_el| {
-                    self.sessions.storeChat(ctx.window.hwnd, existing_tok, ctx.video, chat_el);
-                }
-            }
-            if (ctx.existing == null) self.sessions.promoteUnboundChat(&self.client, ctx.window, doc, ctx.video, existing_tok);
-            break :blk existing_tok;
-        } else blk: {
-            const inserted = try self.sessions.insertPageProof(&self.client, ctx.window, doc, ctx.video, ctx.req.resolve_deadline);
-            if (ctx.verified_chat) |chat_slot| {
-                if (chat_slot.get()) |chat_el| {
-                    self.sessions.storeChat(ctx.window.hwnd, inserted, ctx.video, chat_el);
-                }
-            }
-            break :blk inserted;
-        };
-        reply.page = tok;
-    }
-
-    fn onPageProofEvicted(ctx: *anyopaque, hwnd: usize, token: [32]u8) void {
-        const reg: *reactions.Registry = @ptrCast(@alignCast(ctx));
-        reg.evictPage(hwnd, token);
-    }
-
-    pub fn execute(self: *Worker, allocator: std.mem.Allocator, req: Request, reply: *Reply) !void {
-        self.sessions.evict_hook = .{ .ctx = &self.registry, .onEvict = onPageProofEvicted };
-        defer self.sessions.evict_hook = null;
-        const mode = req.mode;
-        const mode_spec = mode.spec();
-        var prepared_input: @TypeOf(self.prepared_input) = null;
-        if (!mode_spec.preserves_focus_proof) {
-            prepared_input = self.prepared_input;
-            self.prepared_input = null;
-        }
-        defer if (prepared_input) |*prepared| prepared.deinit();
-        if (req.resolve_deadline) |deadline| try resolution.check(deadline);
-        if (mode == .reaction_configure) {
-            try self.registry.configure(req.payload);
-            reply.state = .configured;
-            return;
-        }
-        var proof = self.consumeFocusProof(mode, req.hwnd);
-        defer if (proof) |*value| value.deinit();
-
-        const auth = self.validateAuthAndProof(
-            req,
-            mode_spec,
-            if (proof) |*p| p else null,
-            if (prepared_input) |*p| p else null,
-            reply,
-        ) orelse return;
-
-        var obs: uia.RequestObservation = .{};
-        defer obs.deinit();
-        var acquired = (try self.acquireWindowAndPage(req, mode_spec, auth, &obs, reply)) orelse return;
-        defer acquired.deinit();
-
-        var verified_chat: win.ComPtr(win.Element) = .{};
-        defer verified_chat.deinit();
-        const page = if (auth.existing) |saved| saved.element.get() else acquired.new_document.get();
-        var ctx: RequestContext = .{
-            .mode = mode,
-            .req = req,
-            .window = acquired.window,
-            .video = acquired.video,
-            .binding = auth.binding,
-            .existing = auth.existing,
-            .page = page,
-            .page_token = if (auth.existing) |saved| saved.token else null,
-            .proof = if (proof) |*p| p else null,
-            .prepared_input = if (prepared_input) |*p| p else null,
-            .committed_state = mode_spec.input_outcome,
-            .permit = if (acquired.permit) |*p| p else null,
-            .obs = &obs,
-            .verified_chat = &verified_chat,
-        };
-        if (!try self.validatePageContext(ctx, reply)) return;
-        if (auth.requires_focus_proof and !eq(u8, &ctx.proof.?.video, &ctx.video)) {
-            reply.state = .wrong_input;
-            return;
-        }
-        // Delay `resolveDocToken` until after `validatePageContext` passes; pre-resolve for all modes that look up `chat_cache`.
-        var resolved_doc_token = auth.existing != null;
-        if (!resolved_doc_token and (mode == .chat_focus or mode == .chat_focus_and_clear or
-            mode == .verify_and_insert or mode == .verify_and_enter or
-            mode == .verify_input or mode == .verify_chat))
-        {
-            if (ctx.page) |doc| {
-                ctx.page_token = try self.sessions.resolveDocToken(&self.client, ctx.window.hwnd, doc, ctx.video);
-                resolved_doc_token = true;
-            }
-        }
-        if (mode == .resolve) {
-            try self.handleResolve(ctx.window, ctx.video, req.resolve_deadline.?, ctx.page, reply);
-        } else {
-            try self.dispatchMode(allocator, ctx, reply);
-        }
-        try self.commitPageBinding(ctx, resolved_doc_token, reply);
-    }
-
-    pub fn validatePageContext(self: *Worker, ctx: RequestContext, reply: *Reply) !bool {
-        if (ctx.req.page.len != 0 and ctx.page == null) {
+        if (page.lookup != null and page.document == null) {
             reply.state = .changed;
-            return false;
+            return null;
         }
-        if (ctx.existing) |saved| {
-            if (!eq(u8, &saved.video, &ctx.video)) {
-                // Do not evict `saved.token` here: switching to another tab in the same browser window
-                // changes the address-bar video while `saved.element` remains alive in its own tab.
-                // True same-document SPA eviction is performed by `resolveDocToken` once `client.same` is proven.
+        const ctx: RequestContext = .{
+            .window = window,
+            .video = video,
+            .page = page,
+            .fg_loss_state = opts.fg_loss_state orelse .wrong_window,
+            .exec = exec,
+            .obs = obs,
+            .scratch = allocator,
+        };
+        if (!try self.validateResolvedPage(allocator, ctx, req_video, opts, reply)) return null;
+        if (opts.resolve_existing_doc_token and !page.token_resolved) {
+            if (page.document) |doc| {
+                page.token = try self.sessions.resolveDocToken(&self.client, window.hwnd, doc, video);
+                page.token_resolved = true;
+            }
+        }
+        return page;
+    }
+
+    pub fn validateResolvedPage(
+        self: *Worker,
+        allocator: std.mem.Allocator,
+        ctx: RequestContext,
+        req_video: ?protocol.VideoId,
+        opts: PageResolveOptions,
+        reply: *Reply,
+    ) !bool {
+        if (ctx.page.saved_video) |saved_vid| {
+            if (!eq(u8, &saved_vid, &ctx.video)) {
                 reply.state = .changed;
                 return false;
             }
         }
-        const mode_spec = ctx.mode.spec();
-        const require_video = mode_spec.video_policy == .required or
-            (mode_spec.video_policy == .optional and ctx.req.video.len != 0);
-        if (require_video and !eq(u8, &ctx.video, ctx.req.video)) {
+        if (req_video) |expected| {
+            if (!eq(u8, &ctx.video, &expected)) {
+                reply.state = .changed;
+                return false;
+            }
+        } else if (opts.require_video) {
             reply.state = .changed;
             return false;
         }
-        if (ctx.page) |doc| {
-            if (ctx.binding) |lookup| {
+        if (ctx.page.document) |doc| {
+            if (ctx.page.lookup) |lookup| {
                 if (lookup == .foreground and !ctx.window.isForeground()) {
-                    reply.state = mode_spec.foregroundLossState() orelse .changed;
+                    reply.state = opts.fg_loss_state orelse .changed;
                     return false;
                 }
-                if (!mode_spec.defersReconfirm() and !try session.sameVideo(&self.client, ctx.window, ctx.video)) {
+                const video_still_fresh = !ctx.page.polled and ctx.obs.matchesKnownVideo(ctx.video);
+                if (opts.reconfirm_new_video and !video_still_fresh and !try session.sameVideoObserved(&self.client, ctx.window, ctx.video, ctx.obs, allocator)) {
                     reply.state = .changed;
                     return false;
                 }
-            } else if (!mode_spec.validatesDocInHandler()) {
-                switch (try self.client.documentActiveStateObserved(ctx.window, doc, ctx.obs)) {
+            } else if (opts.check_existing_active) {
+                switch (try uia_chrome.documentActiveStateObserved(&self.client, ctx.window, doc, ctx.obs)) {
                     .active => {},
                     .wrong_window => {
-                        reply.state = mode_spec.foregroundLossState() orelse .wrong_window;
+                        reply.state = opts.fg_loss_state orelse .wrong_window;
                         return false;
                     },
                     .changed => {
@@ -479,212 +455,350 @@ pub const Worker = struct {
         return true;
     }
 
-    fn handleResolve(
+    fn commitPageBinding(
         self: *Worker,
-        window: *uia.Window,
-        video: uia.Video,
-        deadline: u64,
-        page: ?*win.Element,
+        mode: Mode,
+        ctx: RequestContext,
+        resolve_deadline: ?u64,
+        verified_input: ?*const session.VerifiedInput,
+        pending_reactions: ?*session.ReactionGroupSlot,
         reply: *Reply,
     ) !void {
-        const value = try self.cache.resolve(video, deadline, ResolveTarget{
-            .worker = self,
-            .window = window,
-            .video = video,
-            .page = page,
-            .deadline = deadline,
-        }) orelse {
-            reply.state = .changed;
-            return;
+        const doc = ctx.page.document orelse return;
+        if (!reply.state.bindsPageProof(mode)) return;
+        self.commitPageBindingInner(mode, ctx, doc, resolve_deadline, verified_input, pending_reactions, reply) catch |failure| {
+            if (reply.state.bindsPageProof(mode)) {
+                reply.state = if (mode.retainsOutcome()) .unknown else .unavailable;
+            }
+            if (mode == .chat_focus) self.sessions.clearFocusIfUnbound(ctx.window.hwnd);
+            return failure;
         };
-        reply.state = .ok;
-        reply.author = value.author;
-        reply.channel = value.channel;
     }
 
-    fn dispatchMode(self: *Worker, allocator: std.mem.Allocator, ctx: RequestContext, reply: *Reply) !void {
-        switch (ctx.mode) {
-            .browser_context => reply.state = .ok,
-            .verify_input, .verify_chat => {
-                // Focus proof (hwnd, token, video) has already been validated in Worker.execute.
-                const expected_el = if (ctx.mode == .verify_chat) ctx.proof.?.element.get() else null;
-                _ = try input_ops.verify(
-                    self.inputRuntime(),
-                    ctx.window,
-                    ctx.video,
-                    expected_el,
-                    ctx.mode == .verify_chat,
-                    ctx.page,
-                    ctx.page_token,
-                    ctx.existing != null,
-                    ctx.permit,
-                    ctx.obs,
-                    ctx.verified_chat,
-                    reply,
-                );
-            },
-            .chat_enter, .chat_clear, .input_insert => try input_ops.commitInput(self.inputRuntime(), allocator, ctx, reply),
-            .verify_and_insert, .verify_and_enter => try input_ops.verifyAndCommit(self.inputRuntime(), allocator, ctx, reply),
-            .chat_focus_and_clear => try input_ops.chatFocusAndClear(self.inputRuntime(), allocator, ctx, reply),
-            .chat_focus => try input_ops.moveFocus(self.inputRuntime(), allocator, ctx.window, ctx.video, ctx.page, ctx.page_token, ctx.obs, ctx.verified_chat, reply),
-            .reactions_show => try self.hover(ctx.window, ctx.video, ctx.page, ctx.obs, reply),
-            .reaction_capture => try reaction_ops.captureReaction(self.reactionRuntime(), allocator, ctx.window, ctx.video, ctx.req, ctx.page, ctx.obs, reply),
-            .reaction_check, .reaction_send => try self.react(allocator, ctx.window, ctx.video, ctx.req, if (ctx.existing) |saved|
-                .{ .document = saved.element.get().?, .token = saved.token }
-            else
-                null, ctx.obs, reply),
-            .resolve, .reaction_configure => unreachable,
+    fn commitPageBindingInner(
+        self: *Worker,
+        mode: Mode,
+        ctx: RequestContext,
+        doc: *win.Element,
+        resolve_deadline: ?u64,
+        verified_input: ?*const session.VerifiedInput,
+        pending_reactions: ?*session.ReactionGroupSlot,
+        reply: *Reply,
+    ) !void {
+        const known_tok = ctx.page.token orelse if (!ctx.page.token_resolved)
+            try self.sessions.resolveDocToken(&self.client, ctx.window.hwnd, doc, ctx.video)
+        else
+            null;
+        const tok = known_tok orelse try self.sessions.insertPageSession(ctx.window.hwnd, doc, ctx.video, resolve_deadline);
+        if (verified_input) |vi| {
+            if (vi.element.get()) |el| {
+                if (!vi.stored) self.sessions.storeInput(ctx.window.hwnd, tok, ctx.video, el, vi.kind);
+            }
         }
+        if (pending_reactions) |vr| {
+            if (vr.isSet()) {
+                const browser = vr.browser();
+                const group = vr.group;
+                vr.group = @splat(.{});
+                vr.browser_len = 0;
+                self.sessions.storeReactions(ctx.window.hwnd, tok, ctx.video, browser, group);
+            }
+        }
+        if (mode == .chat_focus) self.sessions.bindFocusPageToken(ctx.window.hwnd, tok);
+        reply.page = tok;
     }
 
-    pub fn moveFocus(
+    // ========================================================================
+    // Public Entry Points & Unified Operation Pipeline
+    // ========================================================================
+
+    /// Execute a request and return an owned `protocol.Reply` allocated directly in `out_alloc`.
+    pub fn handle(
+        self: *Worker,
+        out_alloc: std.mem.Allocator,
+        scratch_alloc: std.mem.Allocator,
+        req: protocol.TypedRequest,
+        work_deadline: ?u64,
+        shared: ?*protocol.SharedState,
+        cancel_epoch: ?u32,
+    ) !protocol.Reply {
+        var reply: Reply = .{ .window_num = req.hwnd };
+        errdefer reply.deinit();
+        if (self.needs_reinit) {
+            self.client.reinit() catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (req.op == .resolve) {
+                    reply = Reply.initResolveError(req.hwnd, protocol.ResolveFailureKind.fromError(err) orelse .automation, "", null);
+                } else {
+                    reply.state = .unavailable;
+                }
+                return reply;
+            };
+            self.needs_reinit = false;
+        }
+        if (!self.client.isReady()) {
+            reply.state = .unavailable;
+            return reply;
+        }
+        self.executeWithAllocators(out_alloc, scratch_alloc, req, .{
+            .deadline = work_deadline,
+            .shared = shared,
+            .cancel_epoch = cancel_epoch,
+        }, &reply) catch |failure| {
+            if (failure == error.OutOfMemory) return error.OutOfMemory;
+            if (failure == error.AutomationDisconnected) {
+                self.sessions.evictWindow(req.hwnd);
+                self.client.windows.evict(req.hwnd);
+                // Only tear down the entire COM/MTA apartment if IUIAutomation itself is disconnected;
+                // a single crashed browser tab/window should only evict its own window/session cache.
+                if (self.client.com_initialized and !self.isAutomationProxyHealthy()) {
+                    self.resetComApartment();
+                }
+            } else if (failure == error.AutomationUnavailable) {
+                self.sessions.evictWindow(req.hwnd);
+                self.client.windows.evict(req.hwnd);
+            }
+            if (!req.mode().retainsOutcome()) {
+                reply.deinit();
+                reply = .{ .window_num = req.hwnd };
+            } else {
+                reply.clearPayload();
+            }
+            if (reply.state == .unavailable) {
+                if (protocol.ResolveFailureKind.fromError(failure)) |re| {
+                    reply.payload = .{ .resolve_err = re };
+                }
+            }
+        };
+        if (req.op == .resolve and reply.state != .ok and reply.state != .cancelled) {
+            if (work_deadline) |deadline| {
+                protocol.checkDeadline(deadline) catch {
+                    reply.deinit();
+                    reply = Reply.initResolveError(req.hwnd, .deadline, "", null);
+                };
+            }
+        }
+        return reply;
+    }
+
+    fn isAutomationProxyHealthy(self: *const Worker) bool {
+        const auto = self.client.automation.get() orelse return false;
+        var cond = win.objectOrNull(win.Condition, "get_ControlViewCondition", auto, .{}) catch return false;
+        cond.deinit();
+        return true;
+    }
+
+    pub fn execute(self: *Worker, allocator: std.mem.Allocator, req: protocol.TypedRequest, reply: *Reply) !void {
+        return self.executeWithAllocators(allocator, allocator, req, .{}, reply);
+    }
+
+    pub fn executeWithContext(
         self: *Worker,
         allocator: std.mem.Allocator,
-        window: *uia.Window,
-        video: uia.Video,
-        page: ?*win.Element,
-        page_token: ?[32]u8,
-        obs: *uia.RequestObservation,
+        req: protocol.TypedRequest,
+        exec: protocol.ExecutionToken,
         reply: *Reply,
     ) !void {
-        return input_ops.moveFocus(self.inputRuntime(), allocator, window, video, page, page_token, obs, null, reply);
+        return self.executeWithAllocators(allocator, allocator, req, exec, reply);
     }
 
-    pub fn hover(self: *Worker, window: *uia.Window, video: uia.Video, page: ?*win.Element, obs: *uia.RequestObservation, reply: *Reply) !void {
-        return reaction_ops.hover(self.reactionRuntime(), window, video, page, obs, reply);
-    }
+    fn executeWithAllocators(
+        self: *Worker,
+        out_alloc: std.mem.Allocator,
+        allocator: std.mem.Allocator,
+        req: protocol.TypedRequest,
+        exec: protocol.ExecutionToken,
+        reply: *Reply,
+    ) !void {
+        self.sessions.pruneDeadSessions();
+        const mode = req.mode();
+        const policy = op_specs.get(mode);
+        if (exec.isCancelled()) {
+            reply.state = .cancelled;
+            return;
+        }
+        if (exec.deadline) |d| try protocol.checkDeadline(d);
 
-    pub fn react(self: *Worker, allocator: std.mem.Allocator, window: *uia.Window, video: uia.Video, req: Request, scope: ?reactions.Scope, obs: *uia.RequestObservation, reply: *Reply) !void {
-        return reaction_ops.react(self.reactionRuntime(), allocator, window, video, req, scope, obs, reply);
+        var proof = self.sessions.consumeFocus(policy.preserve_focus, req.hwnd);
+        defer if (proof) |*p| p.deinit();
+
+        if (req.hwnd == 0) {
+            if (policy.hwnd_zero_state) |st| reply.state = st;
+            return;
+        }
+
+        // Validate focus_token proof upfront for verify_and_insert / verify_and_enter.
+        var expected_input: ?*win.Element = null;
+        var expected_focus_video: ?uia_core.Video = null;
+        const focus_token: ?protocol.FocusToken = switch (req.op) {
+            .verify_and_insert => |r| r.focus_token,
+            .verify_and_enter => |r| r.focus_token,
+            else => null,
+        };
+        if (focus_token) |tok| {
+            const value = proof orelse {
+                reply.state = .wrong_input;
+                return;
+            };
+            const pid_ok = (builtin.is_test and value.window_pid == 0) or
+                (value.window_pid != 0 and win.windowProcessId(req.hwnd) == value.window_pid);
+            if (value.hwnd != req.hwnd or !pid_ok or !eq(u8, &tok, &value.token)) {
+                reply.state = .wrong_input;
+                return;
+            }
+            expected_input = value.element.get();
+            expected_focus_video = value.video;
+        }
+
+        // Validate page-target preconditions fail-fast before any COM/UIA lookup.
+        var owned_doc: win.ComPtr(win.Element) = .{};
+        defer owned_doc.deinit();
+        const initial_page: session.BoundPage = switch (req.page) {
+            .none => blk: {
+                if (policy.require_scoped) {
+                    reply.state = .changed;
+                    return;
+                }
+                break :blk .{};
+            },
+            .bind => blk: {
+                const lookup = documentBinding(req) orelse {
+                    reply.state = .changed;
+                    return;
+                };
+                break :blk .{ .lookup = lookup };
+            },
+            .token => |tok| blk: {
+                const saved = self.sessions.pageProof(req.hwnd, tok) orelse {
+                    reply.state = .changed;
+                    return;
+                };
+                owned_doc = saved.element.clone();
+                break :blk .{
+                    .document = owned_doc.get().?,
+                    .token = saved.token,
+                    .token_resolved = true,
+                    .saved_video = saved.video,
+                };
+            },
+        };
+
+        var obs: uia_chrome.RequestObservation = .{ .prefer_full_focused = policy.prefer_full_focused };
+        defer obs.deinit();
+
+        const win_ctx = (try self.acquireWindow(
+            allocator,
+            req,
+            policy,
+            initial_page.token != null,
+            exec,
+            &obs,
+            reply,
+        )) orelse return;
+
+        if (expected_focus_video) |expected_vid| {
+            if (!eq(u8, &expected_vid, &win_ctx.video)) {
+                reply.state = .wrong_input;
+                return;
+            }
+        }
+
+        const bound_page = (try self.resolvePage(
+            allocator,
+            win_ctx.window,
+            win_ctx.video,
+            req.video,
+            &owned_doc,
+            initial_page,
+            exec,
+            policy.page_opts,
+            &obs,
+            reply,
+        )) orelse return;
+
+        if (exec.isCancelled()) {
+            reply.state = .cancelled;
+            return;
+        }
+        if (exec.deadline) |d| try protocol.checkDeadline(d);
+
+        // Single-roundtrip auto-mode channel gate before touching focus/keyboard.
+        if (req.op == .verify_and_insert and req.op.verify_and_insert.expected_channel.len != 0 and self.canResolveMetadata()) {
+            if (!try self.resolveMetadataIntoReply(out_alloc, win_ctx.video, exec, req.op.verify_and_insert.expected_channel, reply)) {
+                return;
+            }
+            // Invalidate pre-network focus/video observations so commit always re-verifies live browser state.
+            obs.reset();
+        }
+
+        var verified_input: session.VerifiedInput = .{};
+        defer verified_input.deinit();
+        var pending_reactions: session.ReactionGroupSlot = .{};
+        defer pending_reactions.clear();
+
+        const ctx: RequestContext = .{
+            .window = win_ctx.window,
+            .video = win_ctx.video,
+            .page = bound_page,
+            .fg_loss_state = policy.page_opts.fg_loss_state orelse .wrong_window,
+            .exec = exec,
+            .obs = &obs,
+            .scratch = allocator,
+        };
+
+        switch (req.op) {
+            .browser_context => reply.state = .ok,
+            .resolve => {
+                if (self.canResolveMetadata()) {
+                    _ = try self.resolveMetadataIntoReply(out_alloc, win_ctx.video, exec, null, reply);
+                } else {
+                    reply.state = .ok;
+                }
+            },
+            .chat_focus => try input_ops.moveFocus(self.inputRuntime(), allocator, ctx, &verified_input, reply),
+            .reactions_show => try reactions.hover(self.reactionRuntime(), allocator, ctx, reply),
+            .reaction_capture => |r| try reactions.captureReaction(self.reactionRuntime(), out_alloc, allocator, ctx, .{ .x = r.x, .y = r.y }, reply),
+            .reaction_check => try reactions.react(self.reactionRuntime(), allocator, ctx, null, &pending_reactions, reply),
+            .reaction_send => |r| try reactions.react(self.reactionRuntime(), allocator, ctx, r.reaction, &pending_reactions, reply),
+            .verify_and_insert => |r| try input_ops.verifyAndCommit(
+                self.inputRuntime(),
+                allocator,
+                ctx,
+                .{ .insert = r.text },
+                .inserted,
+                expected_input,
+                expected_input != null,
+                &verified_input,
+                reply,
+            ),
+            .verify_and_enter => try input_ops.verifyAndCommit(
+                self.inputRuntime(),
+                allocator,
+                ctx,
+                .enter,
+                .enter_sent,
+                expected_input,
+                true,
+                &verified_input,
+                reply,
+            ),
+            .chat_focus_and_clear => try input_ops.chatFocusAndClear(self.inputRuntime(), allocator, ctx, &verified_input, reply),
+        }
+
+        try self.commitPageBinding(mode, ctx, exec.deadline, &verified_input, &pending_reactions, reply);
     }
 };
 
-fn readFrame(pipe: Handle, buffer: *framing.Buffer) ![]const u8 {
-    // Single-ReadFile lookahead: request-reply protocol never pipelines a second frame, so one ReadFile reads header + body.
-    var count: u32 = 0;
-    if (win.sdk.ReadFile(pipe, buffer.ptr, @intCast(buffer.len), &count, null) == 0) {
-        if (win.sdk.GetLastError() == win.sdk.ERROR_BROKEN_PIPE) return error.EndOfStream;
-        return error.ReadFailed;
-    }
-    if (count == 0) return error.EndOfStream;
-    var total: usize = count;
-    if (total < framing.header_bytes) {
-        try readExactly(pipe, buffer[total..framing.header_bytes]);
-        total = framing.header_bytes;
-    }
-    const size = try frameSize(buffer[0..framing.header_bytes]);
-    const frame_total = framing.header_bytes + size;
-    if (total > frame_total) return error.InvalidFrame;
-    if (total < frame_total) {
-        try readExactly(pipe, buffer[total..frame_total]);
-    }
-    return buffer[framing.header_bytes..frame_total];
-}
-
-fn serve(pipe: Handle, ready: Handle) !void {
-    const alloc = std.heap.c_allocator;
-    var worker = try Worker.init();
-    defer worker.deinit();
-    worker.input_pipe = pipe;
-    // Separate request and reply buffers ensure parsed request slices never alias reply encoding.
-    const req_buf = try alloc.create(framing.Buffer);
-    defer alloc.destroy(req_buf);
-    const reply_buf = try alloc.create(framing.Buffer);
-    defer alloc.destroy(reply_buf);
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    // Signal readiness only after COM/UIA worker initialization and IPC buffers are ready.
-    if (win.sdk.SetEvent(ready) == 0) return error.SignalFailed;
-    while (true) {
-        defer _ = arena.reset(if (arena.queryCapacity() > 256 * 1024) .free_all else .retain_capacity);
-        // The legacy worker exits with code 1 when its owner closes the pipe.
-        const body = try readFrame(pipe, req_buf);
-        const req = try parseRequest(body);
-        const result = executeRequest(&worker, arena.allocator(), req);
-        try writeExactly(pipe, try encodeReplyFor(reply_buf, req.seq_num, req.hwnd, result));
-    }
-}
-
-fn executeRequest(worker: *Worker, allocator: std.mem.Allocator, req: Request) Reply {
-    var result: Reply = .{};
-    worker.execute(allocator, req, &result) catch |failure| {
-        if (!req.mode.spec().retainsOutcome()) result = .{};
-        result.detail = @errorName(failure);
-    };
-    if (req.resolve_deadline) |deadline| {
-        resolution.check(deadline) catch return .{ .detail = "ResolveDeadlineExceeded" };
-    }
-    return result;
-}
-
-pub fn serializeReply(buffer: *framing.Buffer, req: Request, result: *const Reply) ![]const u8 {
-    return serializeReplyFor(buffer, req.seq_num, req.hwnd, result);
-}
-
-fn serializeReplyFor(buffer: *framing.Buffer, seq_num: u64, hwnd: usize, result: *const Reply) ![]const u8 {
-    return framing.formatBinaryReply(
-        buffer,
-        seq_num,
-        hwnd,
-        result.state,
-        if (result.video) |*v| v else "",
-        result.author,
-        result.channel,
-        result.detail,
-        if (result.page) |*tok| tok else null,
-    );
-}
-
-pub fn encodeReply(buffer: *framing.Buffer, req: Request, result: Reply) ![]const u8 {
-    return encodeReplyFor(buffer, req.seq_num, req.hwnd, result);
-}
-
-fn encodeReplyFor(buffer: *framing.Buffer, seq_num: u64, hwnd: usize, result: Reply) ![]const u8 {
-    return serializeReplyFor(buffer, seq_num, hwnd, &result) catch {
-        // Preserve the outcome of an issued action when diagnostic data is too large.
-        var reduced = result;
-        if (result.state == .captured or result.state == .ok) reduced.state = .unavailable;
-        reduced.detail = "ReplyTooLarge";
-        reduced.author = "";
-        reduced.channel = "";
-        reduced.page = null;
-        return try serializeReplyFor(buffer, seq_num, hwnd, &reduced);
-    };
-}
-
-pub fn validPipeName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 200) return false;
-    for (name) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "-_{}", ch) == null) return false;
-    }
-    return true;
-}
-
-pub fn run(name: []const u8) !void {
-    const allocator = std.heap.c_allocator;
-    if (!validPipeName(name)) return error.InvalidPipeName;
-    var pipe_buf: [256]u8 = undefined;
-    const path = try framing.pipePath(&pipe_buf, name);
-    const path_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
-    defer allocator.free(path_w);
-    const pipe = win.sdk.CreateFileW(path_w, win.sdk.GENERIC_READ | win.sdk.GENERIC_WRITE, 0, null, win.sdk.OPEN_EXISTING, 0, null);
-    if (pipe == win.sdk.INVALID_HANDLE_VALUE) return error.OpenPipe;
-    defer _ = win.sdk.CloseHandle(pipe);
-    const event_name = try framing.readyEventName(&pipe_buf, name);
-    const event_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, event_name);
-    defer allocator.free(event_w);
-    const ready = win.sdk.OpenEventW(win.sdk.EVENT_MODIFY_STATE, 0, event_w) orelse return error.OpenReadyEvent;
-    defer _ = win.sdk.CloseHandle(ready);
-    try serve(pipe, ready);
-}
-
 test {
-    _ = @import("worker_test.zig");
+    _ = protocol;
+    _ = oembed;
+    _ = keyboard;
+    _ = @import("worker_session_tests.zig");
+    _ = @import("worker_input_tests.zig");
+    _ = @import("worker_reaction_tests.zig");
+    _ = @import("worker_uia_tests.zig");
     _ = @import("windows_test.zig");
-    _ = @import("fixed_lru.zig");
     _ = win;
-    _ = uia;
-    _ = pages;
+    _ = input_ops;
     _ = reactions;
-    _ = metadata;
 }

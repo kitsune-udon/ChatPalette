@@ -1,12 +1,8 @@
 //! Pure Microsoft Japanese IME profile identifiers and matching predicate (zero `@cImport`).
 const std = @import("std");
+const win_core = @import("win_abi_core");
 
-pub const Guid = extern struct {
-    Data1: u32,
-    Data2: u16,
-    Data3: u16,
-    Data4: [8]u8,
-};
+pub const Guid = win_core.GUID;
 
 pub const ja: u16 = 0x0411;
 pub const tf_profiletype_inputprocessor: u32 = 1;

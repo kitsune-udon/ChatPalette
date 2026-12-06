@@ -21,11 +21,9 @@ pub const html =
     \\  </div>
     \\</main>
     \\<script>
-    \\  let chat = document.getElementById('input');
-    \\  let retiredChat = null;
+    \\  const chat = document.getElementById('input');
     \\  let secondChat = null;
-    \\  let focusFault = null;
-    \\  const originalLocation = location.pathname + location.search;
+    \\  let focusFault = false;
     \\  const search = document.getElementById('search');
     \\  const comment = document.getElementById('comment');
     \\  const launcher = document.getElementById('reaction-control-panel');
@@ -39,26 +37,10 @@ pub const html =
     \\  function track(field) {
     \\    field.addEventListener('focus', () => {
     \\      events.push({ type: 'focus', id: field.id });
-    \\      if (field !== chat || focusFault === null) return;
-    \\      const fault = focusFault;
-    \\      focusFault = null;
-    \\      if (fault === 'video') {
-    \\        const url = new URL(location.href);
-    \\        url.searchParams.set('v', 'ZigTest0002');
-    \\        history.replaceState(null, '', url.pathname + url.search);
-    \\        events.push({ type: 'video_replaced', id: field.id, value: 'ZigTest0002' });
-    \\      } else if (fault === 'search') {
-    \\        search.focus();
-    \\        events.push({ type: 'focus_redirected', id: search.id });
-    \\      } else {
-    \\        retiredChat = field;
-    \\        chat = field.cloneNode(false);
-    \\        chat.value = 'REPLACEMENT';
-    \\        track(chat);
-    \\        retiredChat.replaceWith(chat);
-    \\        events.push({ type: 'chat_replaced', id: chat.id, value: chat.value });
-    \\        chat.focus();
-    \\      }
+    \\      if (field !== chat || !focusFault) return;
+    \\      focusFault = false;
+    \\      search.focus();
+    \\      events.push({ type: 'focus_redirected', id: search.id });
     \\    });
     \\    field.addEventListener('input', () => events.push({ type: 'input', id: field.id, value: fieldValue(field) }));
     \\    for (const type of ['compositionstart', 'compositionupdate', 'compositionend']) {
@@ -76,13 +58,7 @@ pub const html =
     \\  launcher.addEventListener('pointerenter', () => events.push({ type: 'launcher_hover', id: launcher.id }));
     \\  launcher.addEventListener('click', () => events.push({ type: 'launcher_click', id: launcher.id }));
     \\  function restore() {
-    \\    focusFault = null;
-    \\    if (location.pathname + location.search !== originalLocation) history.replaceState(null, '', originalLocation);
-    \\    if (retiredChat !== null) {
-    \\      chat.replaceWith(retiredChat);
-    \\      chat = retiredChat;
-    \\      retiredChat = null;
-    \\    }
+    \\    focusFault = false;
     \\    chat.hidden = false;
     \\    secondChat?.remove();
     \\    secondChat = null;
@@ -109,8 +85,8 @@ pub const html =
     \\      return true;
     \\    },
     \\    armFocusFault(kind) {
-    \\      if (document.activeElement !== search || !['video', 'chat', 'search'].includes(kind)) return false;
-    \\      focusFault = kind;
+    \\      if (document.activeElement !== search || kind !== 'search') return false;
+    \\      focusFault = true;
     \\      return true;
     \\    },
     \\    restore,
@@ -135,7 +111,6 @@ pub const html =
     \\        comment: fieldValue(comment), second_chat: secondChat === null ? null : fieldValue(secondChat),
     \\        url: location.href, visible: document.visibilityState === 'visible', focused: document.hasFocus(),
     \\        video: new URLSearchParams(location.search).get('v') || '',
-    \\        retired_chat: retiredChat === null ? null : wellFormed(retiredChat.value),
     \\        events: events.slice(), reactions: reactions.slice(), pointers: pointers.slice()
     \\      };
     \\    },

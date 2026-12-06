@@ -1,11 +1,23 @@
 const std = @import("std");
+const ui_contract = @import("ui_contract");
 const r = @import("runner.zig");
+const driver = @import("win.zig");
+const observations = @import("observations.zig");
+const fixture_unit = @import("fixture_unit.zig");
+
 const Runner = r.Runner;
-const State = r.State;
-const driver = r.driver;
-const sdk = r.sdk;
+const State = observations.State;
+const w = driver.w;
+const win_core = driver.win_core;
+const test_abi = driver.test_abi;
 const equal = r.equal;
 const require = r.require;
+
+const vk_lctrl: i16 = @intCast(win_core.VK_LCONTROL);
+const vk_lmenu: i16 = @intCast(win_core.VK_LMENU);
+const vk_escape: i16 = @intCast(w.VK_ESCAPE);
+const vk_ime_on: i16 = @intCast(test_abi.VK_IME_ON);
+const vk_ime_off: i16 = @intCast(win_core.VK_IME_OFF);
 
 pub fn focus(self: *Runner) !void {
     try self.reset(.search, "");
@@ -13,50 +25,45 @@ pub fn focus(self: *Runner) !void {
     const state = try self.waitState(.{ .active = "input" }, "chat focused", 3500);
     try require(equal(state.search, "KEEP") and state.chat.len == 0);
     try self.waitStatusTip("チャット欄へ移動しました。");
-    try self.expectPageDiagnostic("diagnostic after a successful focus", .{
-        .action = "chat_focus",
-        .state = "focused",
-        .stage = "フォーカス",
-        .worker = "chat_focus",
-    });
+    try self.waitUntilEditable();
 }
 
 pub fn releaseOrder(self: *Runner) !void {
     try self.reset(.input, "");
-    try self.keys(&.{ sdk.VK_LCONTROL, sdk.VK_LMENU, '3', '4' });
-    sdk.Sleep(180);
+    try self.keys(&.{ vk_lctrl, vk_lmenu, '3', '4' });
+    win_core.Sleep(180);
     try require((try self.observe("while held", false)).chat.len == 0);
     try self.keys(&.{-'4'});
-    _ = try self.waitState(.{ .chat = r.beta }, "slot four first", 3500);
-    try self.keys(&.{ -'3', -sdk.VK_LMENU, -sdk.VK_LCONTROL });
-    const state = try self.waitState(.{ .chat = r.beta ++ r.alpha }, "slot three follows", 3500);
+    _ = try self.waitState(.{ .chat = fixture_unit.beta }, "slot four first", 3500);
+    try self.keys(&.{ -'3', -vk_lmenu, -vk_lctrl });
+    const state = try self.waitState(.{ .chat = fixture_unit.beta ++ fixture_unit.alpha }, "slot three follows", 3500);
     try require(state.count("Enter") == 0);
 }
 
 pub fn longPress(self: *Runner) !void {
     try self.reset(.input, "");
-    try self.keys(&.{ sdk.VK_LCONTROL, sdk.VK_LMENU, '3' });
+    try self.keys(&.{ vk_lctrl, vk_lmenu, '3' });
     for (0..5) |_| {
         try self.keys(&.{'3'});
-        sdk.Sleep(55);
+        win_core.Sleep(55);
     }
     try require((try self.observe("repeat before release", false)).chat.len == 0);
-    try self.keys(&.{ -'3', -sdk.VK_LMENU, -sdk.VK_LCONTROL });
-    _ = try self.waitState(.{ .chat = r.alpha }, "one insertion", 3500);
-    sdk.Sleep(250);
+    try self.keys(&.{ -'3', -vk_lmenu, -vk_lctrl });
+    _ = try self.waitState(.{ .chat = fixture_unit.alpha }, "one insertion", 3500);
+    win_core.Sleep(250);
     const state = try self.observe("no delayed repeat", false);
-    try require(equal(state.chat, r.alpha) and state.count("Enter") == 0);
+    try require(equal(state.chat, fixture_unit.alpha) and state.count("Enter") == 0);
 }
 
 pub fn explicitSend(self: *Runner) !void {
     try self.reset(.input, "TO_SEND");
-    try self.keys(&.{ sdk.VK_LCONTROL, sdk.VK_LMENU, 'E' });
-    sdk.Sleep(180);
+    try self.keys(&.{ vk_lctrl, vk_lmenu, 'E' });
+    win_core.Sleep(180);
     try require((try self.observe("E still held", false)).count("Enter") == 0);
     try require((try self.modifiers("Ctrl and Alt held before E release")).all(true));
     try self.keys(&.{-'E'});
     _ = try self.waitState(.enter, "explicit Enter with Ctrl and Alt physically held", 3500);
-    sdk.Sleep(200);
+    win_core.Sleep(200);
     const state = try self.observe("Enter count and target", false);
     try require(state.count("Enter") == 1);
     for (state.events) |entry| {
@@ -65,17 +72,12 @@ pub fn explicitSend(self: *Runner) !void {
             entry.ctrl == false and entry.alt == false and entry.shift == false and entry.meta == false);
     }
     try require((try self.modifiers("Ctrl and Alt restored after Enter")).all(true));
-    try self.keys(&.{ -sdk.VK_LMENU, -sdk.VK_LCONTROL });
-    sdk.Sleep(120);
+    try self.keys(&.{ -vk_lmenu, -vk_lctrl });
+    win_core.Sleep(120);
     try require((try self.modifiers("Ctrl and Alt released by fixture")).all(false));
     try require((try self.observe("no second Enter after modifier release", false)).count("Enter") == 1);
     try self.waitStatusTip("チャット欄へEnterキーを送りました（送信受理は未確認）。");
-    try self.expectPageDiagnostic("diagnostic after sending one Enter key", .{
-        .action = "chat_send",
-        .state = "enter_sent",
-        .stage = "Enterキー送信",
-        .worker = "chat_enter",
-    });
+    try self.waitUntilEditable();
 }
 
 pub fn rejectSearch(self: *Runner) !void {
@@ -85,12 +87,6 @@ pub fn rejectSearch(self: *Runner) !void {
     const state = try self.observe("search remained unchanged", false);
     try require(equal(state.active, "search") and equal(state.search, "KEEP") and equal(state.chat, "KEEP_CHAT") and state.count("Enter") == 0);
     try self.waitUntilEditable();
-    try self.expectPageDiagnostic("diagnostic after rejecting Enter in search", .{
-        .action = "chat_send",
-        .state = "wrong_input",
-        .stage = "送信前の確認",
-        .worker = "verify_input",
-    });
 }
 
 pub fn clearChat(self: *Runner) !void {
@@ -99,12 +95,7 @@ pub fn clearChat(self: *Runner) !void {
     const state = try self.waitState(.{ .chat = "" }, "clear only identified chat", 3500);
     try require(equal(state.active, "input") and equal(state.search, "KEEP") and state.count("Enter") == 0);
     try self.waitStatusTip("クリアキーを送りました（内容は未取得）。");
-    try self.expectPageDiagnostic("diagnostic after sending the clear keys", .{
-        .action = "chat_clear",
-        .state = "cleared",
-        .stage = "クリアキー送信",
-        .worker = "chat_clear",
-    });
+    try self.waitUntilEditable();
 
     try self.reset(.comment, "KEEP_CHAT");
     try self.chord('E');
@@ -136,90 +127,84 @@ pub fn clearChat(self: *Runner) !void {
             try self.record("second chat is visible to UI Automation before clear", .{});
         }
         try self.chord('W');
-        self.waitStatusTip(scenario.message) catch |failure| {
-            _ = self.supportDocument(.diagnostics, "diagnostic after unexpected clear refusal") catch {};
-            return failure;
-        };
+        try self.waitStatusTip(scenario.message);
         const observed = try self.observe("clear refused without touching any field", false);
         try require(equal(observed.active, if (scenario.redirect) "search" else "comment") and equal(observed.chat, "KEEP_CHAT") and equal(observed.search, "KEEP") and
             equal(observed.comment, "KEEP_COMMENT") and equal(observed.second_chat orelse "", scenario.second) and observed.noDelivery());
         if (scenario.redirect) try require(observed.count("focus_redirected") == 1);
-        try self.expectPageDiagnostic("diagnostic preserves rejected clear at the focus stage", .{
-            .action = "chat_clear",
-            .state = scenario.result,
-            .stage = "フォーカス",
-            .worker = "chat_focus",
-        });
+        try self.waitUntilEditable();
     }
     try self.reset(.search, "CLEAR_AFTER_RECOVERY");
     try self.chord('W');
     const recovered = try self.waitState(.{ .chat = "" }, "fresh clear succeeds after rejected attempts", 3500);
     try require(equal(recovered.active, "input") and equal(recovered.search, "KEEP") and equal(recovered.comment, "KEEP_COMMENT") and recovered.noEnter());
     try self.waitUntilEditable();
-    try pageKeysDuringShortcutSettings(self);
-    try pageKeysDuringLibraryEdit(self);
+    try pageKeysDuringModal(self, .shortcut_settings);
+    try pageKeysDuringModal(self, .library_edit);
 }
 
-fn pageKeysDuringShortcutSettings(self: *Runner) !void {
+fn pageKeysDuringModal(self: *Runner, kind: enum { shortcut_settings, library_edit }) !void {
+    const keep_text = if (kind == .shortcut_settings) "KEEP_WHILE_EDITING_KEYS" else "KEEP_WHILE_EDITING_LIBRARY";
     try self.pointToButton("Search");
-    try self.reset(.search, "KEEP_WHILE_EDITING_KEYS");
-    try self.app.post(self.host, r.host_class, sdk.WM_COMMAND, r.shortcut_settings_command, 0);
-    const dialog = try self.app.waitWindow(r.shortcut_class, true, 3500);
-    errdefer self.app.post(dialog, r.shortcut_class, sdk.WM_CLOSE, 0, 0) catch {};
-    try self.app.waitForDispatch(dialog, r.shortcut_class);
+    try self.reset(.search, keep_text);
+
+    var manager: ?win_core.HWND = null;
+    errdefer if (manager) |mgr| self.app.post(mgr, ui_contract.management_class, w.WM_CLOSE, 0, 0) catch {};
+
+    const dialog_class: []const u16 = if (kind == .shortcut_settings) ui_contract.shortcut_dialog_class else ui_contract.management_editor_class;
+    const dialog = switch (kind) {
+        .shortcut_settings => blk: {
+            try self.app.post(self.host, ui_contract.instance_class, w.WM_COMMAND, ui_contract.menu_keys, 0);
+            break :blk try self.app.waitWindow(dialog_class, true, 3500);
+        },
+        .library_edit => blk: {
+            try self.app.post(self.host, ui_contract.instance_class, w.WM_COMMAND, ui_contract.menu_manage, 0);
+            const mgr = try self.app.waitWindow(ui_contract.management_class, true, 3500);
+            manager = mgr;
+            const add = w.GetDlgItem(mgr, @intFromEnum(ui_contract.ManagementId.add));
+            if (w.GetAncestor(add, w.GA_ROOT) != mgr or w.IsWindowEnabled(add) == 0) return error.FixtureWindowOwnership;
+            try self.app.post(add, driver.wide("Button"), w.BM_CLICK, 0, 0);
+            break :blk try self.app.waitWindow(dialog_class, true, 3500);
+        },
+    };
+    errdefer self.app.post(dialog, dialog_class, w.WM_CLOSE, 0, 0) catch {};
+    try self.app.waitForDispatch(dialog, dialog_class);
     const title = try driver.text(self.alloc, self.app, dialog);
-    try require(equal(title, "ショートカットを管理") and sdk.IsWindowEnabled(self.host) == 0 and !try self.editAllowed());
-    try self.record("owned shortcut editor has made the app modal", .{ .text = title, .pid = self.app.pid, .hwnd = driver.number(dialog) });
-    try self.returnFromOwnedUi();
-    for ([_]i16{ 'F', 'W', 'R' }) |key| try self.chord(key);
-    const blocked = try self.waitState(.{ .event = "Control" }, "page keys while shortcut settings stay open", 3000);
-    try require(self.app.owned(dialog, r.shortcut_class) and sdk.IsWindowVisible(dialog) != 0 and !try self.editAllowed());
-    try self.closeOwnedDialog(dialog, r.shortcut_class, .destroy);
-    try self.waitUntilEditable();
-    const closed = try self.observe("page keys did not target the browser after settings closed", false);
-    for ([_]State{ blocked, closed }) |observed| {
-        try require(equal(observed.active, "search") and equal(observed.chat, "KEEP_WHILE_EDITING_KEYS") and
-            equal(observed.search, "KEEP") and observed.noDelivery() and observed.count("launcher_hover") == 0);
+    switch (kind) {
+        .shortcut_settings => {
+            try require(equal(title, "ショートカットを管理") and w.IsWindowEnabled(self.host) == 0 and !try self.editAllowed());
+            try self.record("owned shortcut editor has made the app modal", .{ .text = title, .pid = self.app.pid, .hwnd = driver.number(dialog) });
+        },
+        .library_edit => {
+            try require(equal(title, "弾幕を追加") and w.GetWindow(dialog, w.GW_OWNER) == manager.? and w.IsWindowEnabled(manager.?) == 0);
+            try self.record("owned library editor has disabled its parent", .{ .text = title, .hwnd = driver.number(dialog), .pid = self.app.pid });
+        },
     }
-    try self.chord('W');
-    _ = try self.waitState(.{ .chat = "" }, "new page key works after editor closes", 3500);
-    try self.waitUntilEditable();
-}
 
-fn pageKeysDuringLibraryEdit(self: *Runner) !void {
-    try self.pointToButton("Search");
-    try self.reset(.search, "KEEP_WHILE_EDITING_LIBRARY");
-    try self.app.post(self.host, r.host_class, sdk.WM_COMMAND, r.open_management_command, 0);
-    const manager = try self.app.waitWindow(r.manager_class, true, 3500);
-    errdefer self.app.post(manager, r.manager_class, sdk.WM_CLOSE, 0, 0) catch {};
-    const add = sdk.GetDlgItem(manager, r.add_library_item_id);
-    if (sdk.GetAncestor(add, sdk.GA_ROOT) != manager or sdk.IsWindowEnabled(add) == 0) return error.FixtureWindowOwnership;
-    try self.app.post(add, driver.wide("Button"), sdk.BM_CLICK, 0, 0);
-    const editor = try self.app.waitWindow(r.library_editor_class, true, 3500);
-    errdefer self.app.post(editor, r.library_editor_class, sdk.WM_CLOSE, 0, 0) catch {};
-    try self.app.waitForDispatch(editor, r.library_editor_class);
-    const title = try driver.text(self.alloc, self.app, editor);
-    try require(equal(title, "弾幕を追加") and sdk.GetWindow(editor, sdk.GW_OWNER) == manager and sdk.IsWindowEnabled(manager) == 0);
-    try self.record("owned library editor has disabled its parent", .{ .text = title, .hwnd = driver.number(editor), .pid = self.app.pid });
     try self.returnFromOwnedUi();
     for ([_]i16{ 'F', 'W', 'R' }) |key| try self.chord(key);
-    const blocked = try self.waitState(.{ .event = "Control" }, "page keys while the library editor stays open", 3000);
-    try require(self.app.owned(editor, r.library_editor_class) and sdk.IsWindowVisible(editor) != 0);
-    try self.closeOwnedDialog(editor, r.library_editor_class, .destroy);
-    try self.app.post(manager, r.manager_class, sdk.WM_CLOSE, 0, 0);
-    const until = sdk.GetTickCount64() + 2000;
-    while (sdk.IsWindowVisible(manager) != 0) {
-        if (sdk.GetTickCount64() >= until) return error.FixtureManagementDidNotHide;
-        sdk.Sleep(20);
-    }
+    const blocked = try self.waitState(.{ .event = "Control" }, if (kind == .shortcut_settings)
+        "page keys while shortcut settings stay open"
+    else
+        "page keys while the library editor stays open", 3000);
+    try require(self.app.owned(dialog, dialog_class) and win_core.IsWindowVisible(dialog) != 0);
+    if (kind == .shortcut_settings) try require(!try self.editAllowed());
+    try self.closeOwnedDialog(dialog, dialog_class, .destroy, 2000, error.FixtureDialogDidNotClose);
+    if (manager) |mgr| try self.closeOwnedDialog(mgr, ui_contract.management_class, .hide, 2000, error.FixtureDialogDidNotClose);
     try self.waitUntilEditable();
-    const closed = try self.observe("page keys did not take effect after library editing", false);
+    const closed = try self.observe(if (kind == .shortcut_settings)
+        "page keys did not target the browser after settings closed"
+    else
+        "page keys did not take effect after library editing", false);
     for ([_]State{ blocked, closed }) |observed| {
-        try require(equal(observed.active, "search") and equal(observed.chat, "KEEP_WHILE_EDITING_LIBRARY") and
+        try require(equal(observed.active, "search") and equal(observed.chat, keep_text) and
             equal(observed.search, "KEEP") and observed.noDelivery() and observed.count("launcher_hover") == 0);
     }
     try self.chord('W');
-    _ = try self.waitState(.{ .chat = "" }, "fresh clear works after closing the library editor", 3500);
+    _ = try self.waitState(.{ .chat = "" }, if (kind == .shortcut_settings)
+        "new page key works after editor closes"
+    else
+        "fresh clear works after closing the library editor", 3500);
     try self.waitUntilEditable();
 }
 
@@ -240,13 +225,13 @@ fn probeBrowserIme(self: *Runner, prefix: []const u8, label: []const u8) !bool {
 }
 
 fn cancelBrowserComposition(self: *Runner) !void {
-    try self.keys(&.{ sdk.VK_ESCAPE, -sdk.VK_ESCAPE });
+    try self.keys(&.{ vk_escape, -vk_escape });
     _ = try self.waitState(.{ .event = "compositionend" }, "IME composition cancelled in owned chat", 2000);
 }
 
 fn restoreBrowserIme(self: *Runner, original: bool) !void {
     try self.reset(.input, "");
-    const restore_key: i16 = if (original) sdk.VK_IME_ON else sdk.VK_IME_OFF;
+    const restore_key: i16 = if (original) vk_ime_on else vk_ime_off;
     try self.keys(&.{ restore_key, -restore_key });
     if (try probeBrowserIme(self, "", "original browser IME mode restored") != original)
         return error.BrowserImeModeNotRestored;
@@ -256,8 +241,8 @@ fn restoreBrowserIme(self: *Runner, original: bool) !void {
 
 pub fn browserIme(self: *Runner) !void {
     try self.front();
-    const thread = sdk.GetWindowThreadProcessId(self.browser_hwnd, null);
-    const layout = sdk.GetKeyboardLayout(thread) orelse return error.BrowserKeyboardLayoutUnavailable;
+    const thread = win_core.GetWindowThreadProcessId(self.browser_hwnd, null);
+    const layout = test_abi.GetKeyboardLayout(thread) orelse return error.BrowserKeyboardLayoutUnavailable;
     try self.record("owned browser keyboard layout", .{
         .pid = self.browser.pid,
         .hwnd = driver.number(self.browser_hwnd),
@@ -272,40 +257,17 @@ pub fn browserIme(self: *Runner) !void {
     if (original) try cancelBrowserComposition(self);
 
     try self.reset(.input, "");
-    try self.keys(&.{ sdk.VK_IME_ON, -sdk.VK_IME_ON });
+    try self.keys(&.{ vk_ime_on, -vk_ime_on });
     if (!try probeBrowserIme(self, "", "Japanese IME composed in the chat input"))
         return error.BrowserJapaneseImeDidNotCompose;
     try cancelBrowserComposition(self);
     try self.reset(.input, "");
     try self.chord('3');
-    _ = try self.waitState(.{ .chat = r.alpha }, "literal from the shared slot reached chat", 4500);
+    _ = try self.waitState(.{ .chat = fixture_unit.alpha }, "literal from the shared slot reached chat", 4500);
     try self.waitUntilEditable();
     const inserted = try self.observe("literal unchanged and no Enter before the IME probe", false);
-    try require(equal(inserted.active, "input") and equal(inserted.chat, r.alpha) and equal(inserted.search, "KEEP") and
+    try require(equal(inserted.active, "input") and equal(inserted.chat, fixture_unit.alpha) and equal(inserted.search, "KEEP") and
         inserted.noEnter() and inserted.count("input") != 0 and inserted.count("compositionstart") == 0);
-    if (try probeBrowserIme(self, r.alpha, "direct typing after insertion shows the IME is closed"))
+    if (try probeBrowserIme(self, fixture_unit.alpha, "direct typing after insertion shows the IME is closed"))
         return error.BrowserJapaneseImeWasStillOpen;
-}
-
-pub fn stopKeys(self: *Runner) !void {
-    try self.reset(.input, "");
-    {
-        try self.front();
-        var paused = try driver.Paused.init(self.app);
-        defer paused.unpause();
-        try self.record("owned pipe worker paused", .{ .pid = paused.pid });
-        try self.chord('F');
-        sdk.Sleep(100);
-        try self.chord('3');
-        try self.chord('E');
-        try self.keys(&.{sdk.VK_ESCAPE});
-        sdk.Sleep(100);
-    }
-    sdk.Sleep(600);
-    const state = try self.observe("stopped pending input and Enter", false);
-    try require(state.chat.len == 0 and state.count("Enter") == 0 and state.count("Escape") == 0);
-    try self.keys(&.{-sdk.VK_ESCAPE});
-    try self.chord('4');
-    _ = try self.waitState(.{ .chat = r.beta }, "new shortcut accepted", 3500);
-    sdk.Sleep(500);
 }

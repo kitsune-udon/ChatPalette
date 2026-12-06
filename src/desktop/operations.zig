@@ -1,11 +1,21 @@
 const std = @import("std");
 const domain = @import("domain");
-const worker_frame = @import("worker_frame");
+const worker_frame = @import("worker").protocol;
 const shortcuts = @import("shortcuts.zig");
 const model = @import("storage");
 
 pub const VideoId = domain.youtube.VideoId;
 pub const PageToken = worker_frame.PageToken;
+
+/// Strongly-typed shortcut queue generation token (cannot be confused with `ReactionGen`).
+pub const QueueGen = enum(u64) {
+    initial = 0,
+    _,
+
+    pub fn next(self: QueueGen) QueueGen {
+        return @enumFromInt(@intFromEnum(self) +% 1);
+    }
+};
 
 pub fn pageToken(value: []const u8) ?PageToken {
     return worker_frame.pageToken(value);
@@ -16,67 +26,77 @@ pub fn videoId(value: []const u8) ?VideoId {
 }
 
 pub const InputPlan = struct {
-    arena: std.heap.ArenaAllocator,
+    lease: ?model.Snapshot.LibraryLease = null,
     scope: []const u8,
     id: []const u8,
     text: []const u8,
     channel: []const u8,
     settings_revision: u64,
-    expected_slot: ?u8 = null,
+    captured_snapshot_version: ?u64 = null,
 
-    pub fn capture(allocator: std.mem.Allocator, data: model.Data, settings_revision: u64, scope: []const u8, item: model.Item) !InputPlan {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer arena.deinit();
-        const owned = arena.allocator();
-        const channel = if (scope.len != 0)
-            (data.findProfile(scope) orelse return error.ProfileChanged).channel
-        else
-            "";
-        const owned_scope = try owned.dupe(u8, scope);
-        const owned_id = try owned.dupe(u8, item.id);
-        const owned_text = try owned.dupe(u8, item.text);
-        const owned_channel = try owned.dupe(u8, channel);
+    pub fn captureSnapshot(snapshot: *model.Snapshot, settings_revision: u64, scope: []const u8, item: model.Item) !InputPlan {
+        const lease = snapshot.acquireLease();
+        errdefer lease.release();
+        var leased_scope: []const u8 = "";
+        var leased_channel: []const u8 = "";
+        const items: []const model.Item = if (scope.len != 0) blk: {
+            const profile = lease.findProfile(scope) orelse return error.ProfileChanged;
+            leased_scope = profile.id;
+            leased_channel = profile.channel;
+            break :blk profile.items;
+        } else lease.sharedItems();
+        const idx = model.findItemId(items, item.id) orelse return error.ItemMissing;
+        const leased_item = items[idx];
+        if (!std.mem.eql(u8, leased_item.text, item.text)) return error.ItemMissing;
         return .{
-            .arena = arena,
-            .scope = owned_scope,
-            .id = owned_id,
-            .text = owned_text,
-            .channel = owned_channel,
+            .lease = lease,
+            .scope = leased_scope,
+            .id = leased_item.id,
+            .text = leased_item.text,
+            .channel = leased_channel,
             .settings_revision = settings_revision,
+            .captured_snapshot_version = snapshot.version,
         };
     }
 
-    pub fn deinit(self: *InputPlan) void {
-        self.arena.deinit();
+    pub fn take(self: *InputPlan) InputPlan {
+        const out = self.*;
+        self.lease = null;
+        return out;
     }
 
-    pub fn current(self: *const InputPlan, data: model.Data, settings_revision: u64) bool {
-        return settings_revision == self.settings_revision and self.itemCurrent(data);
+    pub fn deinit(self: *InputPlan) void {
+        if (self.lease) |lease| {
+            lease.release();
+            self.lease = null;
+        }
     }
 
     pub fn currentSnapshot(self: *const InputPlan, snapshot: *const model.Snapshot, settings_revision: u64) bool {
         return settings_revision == self.settings_revision and self.itemCurrentSnapshot(snapshot);
     }
 
-    pub fn itemCurrent(self: *const InputPlan, data: model.Data) bool {
-        return self.itemCurrentChunked(model.ChunkedData.fromData(data));
-    }
-
     pub fn itemCurrentSnapshot(self: *const InputPlan, snapshot: *const model.Snapshot) bool {
-        return self.itemCurrentChunked(snapshot.chunkedData());
+        if (self.captured_snapshot_version != null and self.captured_snapshot_version.? == snapshot.version) {
+            if (self.scope.len != 0) {
+                const prefs = snapshot.data.preferences;
+                if (!prefs.auto_mode and !std.mem.eql(u8, self.scope, prefs.input_profile_id)) return false;
+            }
+            return true;
+        }
+        return self.itemCurrent(snapshot.data);
     }
 
-    fn itemCurrentChunked(self: *const InputPlan, data: model.ChunkedData) bool {
-        if (self.scope.len != 0) {
+    pub fn itemCurrent(self: *const InputPlan, data: model.Data) bool {
+        const items: []const model.Item = if (self.scope.len != 0) blk: {
             const idx = data.findProfileIndex(self.scope) orelse return false;
             const profile = data.profiles[idx];
             if (!std.mem.eql(u8, self.channel, profile.channel)) return false;
             if (!data.preferences.auto_mode and !std.mem.eql(u8, self.scope, data.preferences.input_profile_id)) return false;
-        }
-        const items = data.itemsFor(self.scope) catch return false;
-        const idx = items.findId(self.id) orelse return false;
-        const item = items.at(idx);
-        if (self.expected_slot) |slot| if (item.slot != slot) return false;
+            break :blk profile.items;
+        } else data.shared_items;
+        const idx = model.findItemId(items, self.id) orelse return false;
+        const item = items[idx];
         return std.mem.eql(u8, self.text, item.text);
     }
 };
@@ -103,7 +123,7 @@ pub const FocusProof = struct {
 
 pub const Command = struct {
     event: shortcuts.Event,
-    generation: u64,
+    generation: QueueGen,
     /// The library revision at acceptance, used by the palette shortcut.
     library: u64,
     slot: ?SlotSource = null,
@@ -134,7 +154,8 @@ pub const SlotSource = struct {
 
 pub const Queue = struct {
     pending: std.ArrayList(Command) = .empty,
-    generation: u64 = 0,
+    queued_reaction_count: u32 = 0,
+    generation: QueueGen = .initial,
     target: usize = 0,
     video: ?VideoId = null,
     page: ?PageToken = null,
@@ -148,6 +169,10 @@ pub const Queue = struct {
 
     pub fn busy(self: Queue) bool {
         return self.active or self.pending.items.len > 0;
+    }
+
+    pub fn hasQueuedReaction(self: Queue) bool {
+        return self.queued_reaction_count > 0;
     }
 
     pub fn enqueue(self: *Queue, allocator: std.mem.Allocator, event: shortcuts.Event, library: u64, operation_video: ?VideoId) !void {
@@ -165,7 +190,7 @@ pub const Queue = struct {
             },
             else => return self.enqueue(allocator, event, library_revision, video),
         };
-        const library = try snapshot.retainLibrary();
+        const library = snapshot.acquireLease();
         errdefer library.release();
         try self.enqueueWithSlot(allocator, event, library_revision, video, .{
             .library = library,
@@ -177,6 +202,7 @@ pub const Queue = struct {
     fn enqueueWithSlot(self: *Queue, allocator: std.mem.Allocator, event: shortcuts.Event, library: u64, operation_video: ?VideoId, source: ?SlotSource) !void {
         if (self.target != 0 and self.target != event.window) self.cancel();
         try self.pending.append(allocator, .{ .event = event, .generation = self.generation, .library = library, .slot = source });
+        if (event.action == .reaction) self.queued_reaction_count += 1;
         self.target = event.window;
         if (self.video == null) self.video = operation_video;
     }
@@ -184,7 +210,9 @@ pub const Queue = struct {
     pub fn next(self: *Queue) ?Command {
         if (self.active or self.pending.items.len == 0) return null;
         self.active = true;
-        return self.pending.orderedRemove(0);
+        const command = self.pending.orderedRemove(0);
+        if (command.event.action == .reaction and self.queued_reaction_count > 0) self.queued_reaction_count -= 1;
+        return command;
     }
 
     pub fn nextTicket(self: *Queue) ?QueueTicket {
@@ -197,16 +225,25 @@ pub const Queue = struct {
             self.target == foreground and foreground != 0;
     }
 
-    pub fn bindVideo(self: *Queue, actual: VideoId) bool {
+    fn bindVideoForGeneration(self: *Queue, generation: QueueGen, actual: VideoId) bool {
+        if (!self.active or self.generation != generation) return false;
         if (self.video) |bound| return std.mem.eql(u8, &bound, &actual);
         self.video = actual;
         return true;
     }
 
-    pub fn bindPage(self: *Queue, actual: PageToken) bool {
+    fn bindPageForGeneration(self: *Queue, generation: QueueGen, actual: PageToken) bool {
+        if (!self.active or self.generation != generation) return false;
         if (self.page) |bound| return std.mem.eql(u8, &bound, &actual);
         self.page = actual;
         return true;
+    }
+
+    /// Binds video/page context for a non-shortcut (e.g. palette) operation targeting the current queue target.
+    pub fn bindTargetContext(self: *Queue, target: usize, actual_video: VideoId, actual_page: PageToken) void {
+        if (target == 0 or self.target != target) return;
+        if (self.video == null) self.video = actual_video;
+        if (self.page == null) self.page = actual_page;
     }
 
     pub fn finish(self: *Queue, command: Command, succeeded: bool) void {
@@ -217,9 +254,10 @@ pub const Queue = struct {
     }
 
     pub fn cancel(self: *Queue) void {
-        self.generation +%= 1;
+        self.generation = self.generation.next();
         for (self.pending.items) |command| command.release();
         self.pending.clearRetainingCapacity();
+        self.queued_reaction_count = 0;
         self.target = 0;
         self.video = null;
         self.page = null;
@@ -230,6 +268,8 @@ pub const Queue = struct {
 /// RAII ownership handle for an active dequeued `Command`.
 /// Guarantees `queue.finish(command, false)` runs on `deinit()` unless explicitly
 /// settled via `finish(succeeded)` or moved via `take()`.
+/// Also gates generation-scoped mutations (`bindVideo`, `bindPage`) so superseded
+/// replies can never pollute a cancelled or successor queue generation.
 pub const QueueTicket = struct {
     queue: ?*Queue = null,
     command: Command = undefined,
@@ -240,6 +280,21 @@ pub const QueueTicket = struct {
 
     pub fn isActive(self: QueueTicket) bool {
         return self.queue != null;
+    }
+
+    pub fn isCurrent(self: QueueTicket) bool {
+        const q = self.queue orelse return false;
+        return q.active and q.generation == self.command.generation;
+    }
+
+    pub fn bindVideo(self: *const QueueTicket, actual: VideoId) bool {
+        const q = self.queue orelse return false;
+        return q.bindVideoForGeneration(self.command.generation, actual);
+    }
+
+    pub fn bindPage(self: *const QueueTicket, actual: PageToken) bool {
+        const q = self.queue orelse return false;
+        return q.bindPageForGeneration(self.command.generation, actual);
     }
 
     pub fn finish(self: *QueueTicket, succeeded: bool) void {
@@ -262,7 +317,6 @@ pub const QueueTicket = struct {
 };
 
 test "QueueTicket RAII releases queue.active and LibraryLease on drop unless moved or finished" {
-    try @import("test_mode.zig").requireHeadless();
     const allocator = std.testing.allocator;
     var queue: Queue = .{};
     defer queue.deinit(allocator);
@@ -286,7 +340,6 @@ test "QueueTicket RAII releases queue.active and LibraryLease on drop unless mov
 }
 
 test "cancelling queued slots keeps only the running command's library alive" {
-    try @import("test_mode.zig").requireHeadless();
     const allocator = std.testing.allocator;
     var queue: Queue = .{};
     defer queue.deinit(allocator);
@@ -305,12 +358,11 @@ test "cancelling queued slots keeps only the running command's library alive" {
     try queue.enqueue(allocator, .{ .action = .chat_focus, .window = 3 }, 2, null);
     try std.testing.expectEqual(@as(usize, 1), queue.pending.items.len);
     try std.testing.expect(running.slot.?.scope == .shared);
-    try std.testing.expectEqualStrings("original", running.slot.?.library.sharedItems().at(0).text);
+    try std.testing.expectEqualStrings("original", running.slot.?.library.sharedItems()[0].text);
     try std.testing.expect(!queue.accepts(running, 2));
 }
 
 test "queued input retains its tab proof and a new generation may bind another tab" {
-    try @import("test_mode.zig").requireHeadless();
     var queue: Queue = .{};
     defer queue.deinit(std.testing.allocator);
     const first = pageToken("0123456789abcdef0123456789abcdef").?;
@@ -319,42 +371,47 @@ test "queued input retains its tab proof and a new generation may bind another t
     try std.testing.expect(pageToken("x123456789abcdef0123456789abcdef") == null);
     try queue.enqueue(std.testing.allocator, .{ .action = .shared1, .window = 2 }, 1, null);
     try queue.enqueue(std.testing.allocator, .{ .action = .chat_send, .window = 2 }, 1, null);
-    const running = queue.next().?;
-    try std.testing.expect(queue.bindPage(first));
-    try std.testing.expect(!queue.bindPage(second));
-    queue.finish(running, true);
-    const stale = queue.next().?;
+    var running = queue.nextTicket().?;
+    try std.testing.expect(running.bindPage(first));
+    try std.testing.expect(!running.bindPage(second));
+    running.finish(true);
+    var stale = queue.nextTicket().?;
     try std.testing.expectEqual(first, queue.page.?);
-    queue.finish(stale, false);
+    stale.finish(false);
     try std.testing.expect(queue.page == null);
     try queue.enqueue(std.testing.allocator, .{ .action = .chat_send, .window = 2 }, 1, null);
-    try std.testing.expect(queue.bindPage(second));
+    var next_ticket = queue.nextTicket().?;
+    defer next_ticket.deinit();
+    try std.testing.expect(next_ticket.bindPage(second));
 }
 
 test "a window change discards old page proofs and preserves the waiting successor" {
-    try @import("test_mode.zig").requireHeadless();
     const allocator = std.testing.allocator;
     var queue: Queue = .{};
     defer queue.deinit(allocator);
     try queue.enqueue(allocator, .{ .action = .chat_clear, .window = 23 }, 1, null);
-    const old = queue.next().?;
-    try std.testing.expect(queue.bindVideo("ZigTest0001".*));
-    try std.testing.expect(queue.bindPage(pageToken("0123456789abcdef0123456789abcdef").?));
+    var old = queue.nextTicket().?;
+    try std.testing.expect(old.bindVideo("ZigTest0001".*));
+    try std.testing.expect(old.bindPage(pageToken("0123456789abcdef0123456789abcdef").?));
     try std.testing.expect(queue.focus.save("a1b2c3"));
     try queue.enqueue(allocator, .{ .action = .chat_focus, .window = 23 }, 1, null);
 
     try queue.enqueue(allocator, .{ .action = .chat_send, .window = 24 }, 1, null);
-    try std.testing.expect(!queue.accepts(old, 23));
+    try std.testing.expect(!queue.accepts(old.command, 23));
+    try std.testing.expect(!old.isCurrent());
+    // Stale ticket cannot pollute the cancelled/successor generation with old video/page proofs.
+    try std.testing.expect(!old.bindVideo("ZigTest0001".*));
+    try std.testing.expect(!old.bindPage(pageToken("0123456789abcdef0123456789abcdef").?));
     try std.testing.expect(queue.next() == null);
     try std.testing.expect(queue.video == null and queue.page == null and queue.focus.len == 0);
 
-    queue.finish(old, false);
-    const successor = queue.next().?;
-    try std.testing.expectEqual(shortcuts.Action.chat_send, successor.event.action);
-    try std.testing.expect(queue.accepts(successor, 24));
-    try std.testing.expect(queue.bindVideo("ZigTest0002".*));
-    try std.testing.expect(queue.bindPage(pageToken("abcdef0123456789abcdef0123456789").?));
-    queue.finish(successor, true);
+    old.finish(false);
+    var successor = queue.nextTicket().?;
+    try std.testing.expectEqual(shortcuts.Action.chat_send, successor.command.event.action);
+    try std.testing.expect(queue.accepts(successor.command, 24));
+    try std.testing.expect(successor.bindVideo("ZigTest0002".*));
+    try std.testing.expect(successor.bindPage(pageToken("abcdef0123456789abcdef0123456789").?));
+    successor.finish(true);
     try std.testing.expect(!queue.busy());
 }
 
@@ -367,13 +424,12 @@ pub const Reaction = struct {
     interval: u32,
     due_ns: u64 = 0,
     phase_anchor_ns: u64 = 0,
-    shortcut: ?Command = null,
     completed: u32 = 0,
     started_ns: u64 = 0,
     first_acknowledged_start_ns: u64 = 0,
     last_acknowledged_start_ns: u64 = 0,
     stop_requested: bool = false,
-    active_request: bool = false,
+    awaiting_worker: bool = false,
 
     pub fn stop(self: *Reaction) void {
         self.stop_requested = true;
@@ -388,8 +444,8 @@ pub const Reaction = struct {
     }
 
     pub fn begin(self: *Reaction, now_ns: u64) bool {
-        if (self.stop_requested or self.active_request or self.completed >= self.count or now_ns < self.due_ns) return false;
-        self.active_request = true;
+        if (self.stop_requested or self.awaiting_worker or self.completed >= self.count or now_ns < self.due_ns) return false;
+        self.awaiting_worker = true;
         self.phase_anchor_ns = self.phaseBase(now_ns);
         self.markSendStart(now_ns);
         return true;
@@ -418,7 +474,7 @@ pub const Reaction = struct {
 
     /// Count the acknowledged operation even when stop was requested during the request.
     pub fn acknowledge(self: *Reaction, operated: bool) bool {
-        self.active_request = false;
+        self.awaiting_worker = false;
         if (operated) {
             if (self.completed == 0) self.first_acknowledged_start_ns = self.started_ns;
             self.last_acknowledged_start_ns = self.started_ns;
@@ -441,81 +497,79 @@ pub const Reaction = struct {
 };
 
 test "the queue binds the video to one target and discards only the stale session" {
-    try @import("test_mode.zig").requireHeadless();
     const allocator = std.testing.allocator;
     var queue: Queue = .{};
     defer queue.deinit(allocator);
     try queue.enqueue(allocator, .{ .action = .chat_focus, .window = 23 }, 7, null);
     try queue.enqueue(allocator, .{ .action = .shared1, .window = 23 }, 7, null);
-    const first = queue.next().?;
-    try std.testing.expect(queue.accepts(first, 23) and !queue.accepts(first, 24));
-    try std.testing.expect(queue.bindVideo("ZigTest0001".*));
-    try std.testing.expect(!queue.bindVideo("ZigTest0002".*));
+    var first = queue.nextTicket().?;
+    try std.testing.expect(queue.accepts(first.command, 23) and !queue.accepts(first.command, 24));
+    try std.testing.expect(first.bindVideo("ZigTest0001".*));
+    try std.testing.expect(!first.bindVideo("ZigTest0002".*));
     try std.testing.expect(queue.focus.save("a1b2c3"));
-    queue.finish(first, true);
-    const old = queue.next().?;
-    try std.testing.expectEqual(shortcuts.Action.shared1, old.event.action);
+    first.finish(true);
+    var old = queue.nextTicket().?;
+    try std.testing.expectEqual(shortcuts.Action.shared1, old.command.event.action);
     var token: [64]u8 = undefined;
     try std.testing.expectEqualStrings("a1b2c3", queue.focus.take(&token));
     try std.testing.expectEqualStrings("", queue.focus.take(&token));
     queue.cancel();
     try queue.enqueue(allocator, .{ .action = .shared2, .window = 24 }, 8, null);
-    try std.testing.expect(!queue.accepts(old, 24));
-    queue.finish(old, false);
+    try std.testing.expect(!queue.accepts(old.command, 24));
+    try std.testing.expect(!old.bindVideo("ZigTest0001".*));
+    old.finish(false);
     try std.testing.expectEqual(shortcuts.Action.shared2, queue.next().?.event.action);
 }
 
 test "a quick reaction keeps its video and queue until it reaches a terminal result" {
-    try @import("test_mode.zig").requireHeadless();
     const allocator = std.testing.allocator;
     const video = "ZigTest0001".*;
     var queue: Queue = .{};
     defer queue.deinit(allocator);
 
     try queue.enqueue(allocator, .{ .action = .reaction, .window = 23 }, 7, null);
-    const command = queue.next().?;
-    try std.testing.expect(queue.bindVideo(video));
-    var job: Reaction = .{ .target = 23, .video = video, .page = @splat(0), .kind = 1, .count = 2, .interval = 0, .shortcut = command };
+    var ticket = queue.nextTicket().?;
+    try std.testing.expect(ticket.bindVideo(video));
+    var job: Reaction = .{ .target = 23, .video = video, .page = @splat(0), .kind = 1, .count = 2, .interval = 0 };
     try queue.enqueue(allocator, .{ .action = .shared1, .window = 23 }, 7, video);
     try std.testing.expect(queue.next() == null);
     try std.testing.expect(job.begin(0) and job.acknowledge(true));
     try std.testing.expect(!job.succeeded());
     try std.testing.expect(queue.next() == null);
     try std.testing.expect(job.begin(1) and !job.acknowledge(true));
-    queue.finish(job.shortcut.?, job.succeeded());
-    const following = queue.next().?;
-    try std.testing.expectEqual(shortcuts.Action.shared1, following.event.action);
-    try std.testing.expect(!queue.bindVideo("ZigTest0002".*));
-    queue.finish(following, false);
+    ticket.finish(job.succeeded());
+    var following = queue.nextTicket().?;
+    try std.testing.expectEqual(shortcuts.Action.shared1, following.command.event.action);
+    try std.testing.expect(!following.bindVideo("ZigTest0002".*));
+    following.finish(false);
     try std.testing.expect(!queue.busy());
 }
 
 test "a failed quick reaction clears its own generation and preserves a replacement" {
-    try @import("test_mode.zig").requireHeadless();
     const allocator = std.testing.allocator;
     const video = "ZigTest0001".*;
     var queue: Queue = .{};
     defer queue.deinit(allocator);
 
     try queue.enqueue(allocator, .{ .action = .reaction, .window = 23 }, 7, video);
-    const failed = queue.next().?;
+    var failed = queue.nextTicket().?;
     try queue.enqueue(allocator, .{ .action = .shared1, .window = 23 }, 7, video);
-    queue.finish(failed, false);
+    failed.finish(false);
     try std.testing.expect(!queue.busy());
 
     try queue.enqueue(allocator, .{ .action = .reaction, .window = 23 }, 7, video);
-    const stale = queue.next().?;
+    var stale = queue.nextTicket().?;
     try queue.enqueue(allocator, .{ .action = .shared2, .window = 24 }, 7, "ZigTest0002".*);
-    try std.testing.expect(!queue.accepts(stale, 23));
-    queue.finish(stale, false);
-    const successor = queue.next().?;
-    try std.testing.expectEqual(shortcuts.Action.shared2, successor.event.action);
-    try std.testing.expect(!queue.bindVideo(video));
-    try std.testing.expect(queue.bindVideo("ZigTest0002".*));
+    try std.testing.expect(!queue.accepts(stale.command, 23));
+    stale.finish(false);
+    var successor = queue.nextTicket().?;
+    defer successor.deinit();
+    try std.testing.expectEqual(shortcuts.Action.shared2, successor.command.event.action);
+    try std.testing.expect(!successor.bindVideo(video));
+    try std.testing.expect(successor.bindVideo("ZigTest0002".*));
 }
 
 test "reaction intervals count from request start and stop retains the in-flight result" {
-    try @import("test_mode.zig").requireHeadless();
     const ms = std.time.ns_per_ms;
     var reaction: Reaction = .{ .target = 23, .video = "ZigTest0001".*, .page = @splat(0), .kind = 1, .count = 10, .interval = 200, .due_ns = 3000 * ms };
     try std.testing.expect(!reaction.begin(3000 * ms - 1));
@@ -534,7 +588,6 @@ test "reaction intervals count from request start and stop retains the in-flight
 }
 
 test "reaction timing excludes registration synchronization and unacknowledged attempts" {
-    try @import("test_mode.zig").requireHeadless();
     const ms = std.time.ns_per_ms;
     var reaction: Reaction = .{ .target = 23, .video = "ZigTest0001".*, .page = @splat(0), .kind = 1, .count = 10, .interval = 200 };
     try std.testing.expect(reaction.begin(0));
@@ -553,7 +606,6 @@ test "reaction timing excludes registration synchronization and unacknowledged a
 }
 
 test "reaction scheduling compensates small timer jitter without catch-up bursts after overruns" {
-    try @import("test_mode.zig").requireHeadless();
     const ms = std.time.ns_per_ms;
     var reaction: Reaction = .{ .target = 23, .video = "ZigTest0001".*, .page = @splat(0), .kind = 1, .count = 10, .interval = 200 };
     // Send 1 starts at 0 ms -> target 200 ms.

@@ -11,7 +11,7 @@ test "Win32 accepts opaque handle values with low bits set" {
     const raw: usize = 2;
     const hwnd: sdk.HWND = @ptrFromInt(raw);
     try std.testing.expectEqual(raw, @intFromPtr(hwnd));
-    _ = sdk.IsWindow(hwnd);
+    _ = win.core.IsWindow(hwnd);
     _ = win.windowProcessId(raw);
 }
 
@@ -21,7 +21,7 @@ test "TextPattern is editable only when IsReadOnly is explicitly false" {
         threadlocal var observation: Observation = .editable;
         threadlocal var text_releases: usize = 0;
         threadlocal var range_releases: usize = 0;
-        var element_methods: sdk.IUIAutomationElementVtbl = .{ .GetCurrentPatternAs = patternAs };
+        var element_methods: sdk.IUIAutomationElementVtbl = .{ .GetCurrentPatternAs = patternAs, .GetCachedPatternAs = patternAs };
         var text_methods: sdk.IUIAutomationTextPatternVtbl = .{ .get_DocumentRange = getRange, .Release = releaseText };
         var range_methods: sdk.IUIAutomationTextRangeVtbl = .{ .GetAttributeValue = getAttribute, .Release = releaseRange };
         var element: Element = .{ .lpVtbl = &element_methods };
@@ -70,9 +70,9 @@ test "TextPattern is editable only when IsReadOnly is explicitly false" {
         Provider.text_releases = 0;
         Provider.range_releases = 0;
         if (observation == .failure) {
-            try std.testing.expectError(error.AutomationUnavailable, win.editable(&Provider.element));
+            try std.testing.expectError(error.AutomationUnavailable, win.editableCached(&Provider.element));
         } else {
-            try std.testing.expectEqual(observation == .editable, try win.editable(&Provider.element));
+            try std.testing.expectEqual(observation == .editable, try win.editableCached(&Provider.element));
         }
         try std.testing.expectEqual(@as(usize, @intFromBool(observation != .no_pattern)), Provider.text_releases);
         try std.testing.expectEqual(@as(usize, @intFromBool(observation != .no_pattern and observation != .no_range)), Provider.range_releases);
@@ -281,12 +281,12 @@ test "editableCached uses cached TextPattern without falling back to GetCurrentP
 test "check classifies key COM and UIA HRESULT failures" {
     try win.check(sdk.S_OK);
     try std.testing.expectError(error.OutOfMemory, win.check(sdk.E_OUTOFMEMORY));
-    try std.testing.expectError(error.ElementNotAvailable, win.check(@bitCast(sdk.UIA_E_ELEMENTNOTAVAILABLE)));
-    try std.testing.expectError(error.AutomationTimeout, win.check(@bitCast(sdk.UIA_E_TIMEOUT)));
+    try std.testing.expectError(error.ElementNotAvailable, win.check(sdk.UIA_E_ELEMENTNOTAVAILABLE));
+    try std.testing.expectError(error.AutomationTimeout, win.check(sdk.UIA_E_TIMEOUT));
     try std.testing.expectError(error.AccessDenied, win.check(sdk.E_ACCESSDENIED));
     try std.testing.expectError(error.AutomationDisconnected, win.check(sdk.RPC_E_DISCONNECTED));
-    try std.testing.expectError(error.AutomationDisconnected, win.check(@bitCast(sdk.RPC_S_SERVER_UNAVAILABLE)));
-    try std.testing.expectError(error.AutomationDisconnected, win.check(@bitCast(sdk.CO_E_OBJNOTCONNECTED)));
+    try std.testing.expectError(error.AutomationDisconnected, win.check(sdk.RPC_S_SERVER_UNAVAILABLE));
+    try std.testing.expectError(error.AutomationDisconnected, win.check(sdk.CO_E_OBJNOTCONNECTED));
     try std.testing.expectError(error.AutomationUnavailable, win.check(@bitCast(@as(u32, 0x80004005))));
     try std.testing.expect(win.isTransientElementError(error.ElementNotAvailable));
     try std.testing.expect(win.isTransientElementError(error.InvalidElementText));

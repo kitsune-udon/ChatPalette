@@ -1,6 +1,7 @@
 const std = @import("std");
+const spec_constants = @import("spec_constants");
 
-// These tags and their order are shared by DB5 and JSON2.
+// These tags and their order define the JSON2 `shortcutKeys` object schema.
 pub const Action = enum(u8) {
     palette,
     profile1,
@@ -20,6 +21,10 @@ pub const Action = enum(u8) {
 };
 
 pub const action_count = std.meta.fields(Action).len;
+comptime {
+    if (action_count != spec_constants.shortcut_action_count)
+        @compileError("Action count drifted from spec_constants.shortcut_action_count");
+}
 pub const Keys = [action_count][]const u8;
 pub const default_keys: Keys = .{
     "^!q", "^!1", "^!2", "^!3", "^!4", "^!f", "^!w", "^!r", "^!t", "^!e", "Esc",
@@ -142,7 +147,7 @@ pub fn validate(keys: Keys) ValidationError!Bindings {
     return bindings;
 }
 
-test "DB5 and JSON2 shortcut tags and defaults retain all eleven actions" {
+test "JSON2 shortcut tags and defaults retain all eleven actions" {
     const expected = .{
         .{ "palette", "^!q" },    .{ "profile1", "^!1" },       .{ "profile2", "^!2" },
         .{ "shared1", "^!3" },    .{ "shared2", "^!4" },        .{ "chat_focus", "^!f" },

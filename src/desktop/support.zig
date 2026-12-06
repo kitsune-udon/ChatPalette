@@ -1,34 +1,67 @@
 const std = @import("std");
-const shortcut_draft = @import("shortcut_draft.zig");
-const ShortcutDraft = shortcut_draft.ShortcutDraft;
-const sameKey = shortcut_draft.sameKey;
-const sameKeys = shortcut_draft.sameKeys;
 const windows = @import("desktop_win");
 const storage = @import("storage");
 const bindings = @import("shortcuts.zig");
 const viewport = @import("viewport.zig");
-const layout_ui = @import("layout.zig");
-const support_document = @import("support_document.zig");
+const layout_ui = @import("desktop_core").layout;
+const host_bridge = @import("host_bridge.zig");
 const window_shell = @import("window_shell.zig");
 const WindowShell = window_shell.WindowShell;
 const NoticeBanner = window_shell.NoticeBanner;
 const win = windows.api;
 const allocator = windows.heap;
 
+pub const ShortcutDraft = struct {
+    keys: [storage.action_count][]const u8,
+
+    pub fn copy(keys: [storage.action_count][]const u8) !ShortcutDraft {
+        var result: ShortcutDraft = undefined;
+        for (keys, &result.keys, 0..) |key, *value, i| {
+            value.* = allocator.dupe(u8, key) catch |failure| {
+                for (result.keys[0..i]) |owned| allocator.free(owned);
+                return failure;
+            };
+        }
+        return result;
+    }
+
+    pub fn deinit(self: ShortcutDraft) void {
+        for (self.keys) |value| allocator.free(value);
+    }
+
+    pub fn preserveEquivalent(self: *ShortcutDraft, baseline: ShortcutDraft) ![storage.action_count]bool {
+        var rewritten: [storage.action_count]bool = @splat(false);
+        for (&self.keys, baseline.keys, &rewritten) |*value, previous, *changed| {
+            if (std.mem.eql(u8, value.*, previous) or !sameKey(previous, value.*)) continue;
+            const unchanged = try allocator.dupe(u8, previous);
+            allocator.free(value.*);
+            value.* = unchanged;
+            changed.* = true;
+        }
+        return rewritten;
+    }
+};
+
+pub fn sameKey(old: []const u8, new: []const u8) bool {
+    if (std.mem.eql(u8, old, new)) return true;
+    const previous = bindings.parse(old) catch return false;
+    const current = bindings.parse(new) catch return false;
+    return std.meta.eql(previous, current);
+}
+
+pub fn sameKeys(before: [storage.action_count][]const u8, after: [storage.action_count][]const u8) bool {
+    for (before, after) |old, new| if (!sameKey(old, new)) return false;
+    return true;
+}
+
 const ui_contract = @import("ui_contract");
 pub const class_name = ui_contract.shortcut_dialog_class;
-pub const document_class_name = support_document.class_name;
 const ok_id = ui_contract.shortcut_ok_id;
-const cancel_id = support_document.cancel_id;
-pub const copy_id = support_document.copy_id;
-pub const refresh_document_id = support_document.refresh_document_id;
+const cancel_id = ui_contract.shortcut_cancel_id;
 const reset_id = ui_contract.shortcut_reset_id;
-pub const document_id = support_document.document_id;
 pub const shortcut_edit_base_id = ui_contract.shortcut_edit_base_id;
 pub const key_status_id = ui_contract.key_status_id;
 pub const shortcut_state_base_id = ui_contract.shortcut_state_base_id;
-
-pub const Document = support_document.Document;
 
 const action_labels = [_][]const u8{
     "パレットを開く",             "配信者の弾幕 1",        "配信者の弾幕 2",          "共通の弾幕 1",           "共通の弾幕 2",
@@ -36,31 +69,12 @@ const action_labels = [_][]const u8{
     "停止",
 };
 
-/// Returns true once the caller has committed the draft. On failure the
-/// caller can display its error using the still-open editor as the owner.
-pub const ShortcutSaver = *const fn (context: *anyopaque, dialog: win.HWND, keys: [storage.action_count][]const u8) bool;
-pub const OnClosed = *const fn (context: *anyopaque) void;
 const ParsedKey = bindings.Parsed;
-
-pub const ConfirmFn = *const fn (*anyopaque, win.HWND, [:0]const u16, [:0]const u16, win.UINT) bool;
-
-pub const ShortcutSink = struct {
-    context: *anyopaque,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        save: ShortcutSaver,
-        onClosed: ?OnClosed = null,
-        confirm: ?ConfirmFn = null,
-        onNestedLoop: ?*const fn (*anyopaque, bool, bool) void = null,
-    };
-};
 
 const ShortcutEditor = struct {
     baseline: ShortcutDraft,
     baseline_parsed: [storage.action_count]ParsedKey,
-    context: *anyopaque,
-    vtable: ShortcutSink.VTable,
+    live_draft: ShortcutDraft,
 };
 
 fn keyError(failure: anyerror) []const u8 {
@@ -72,35 +86,76 @@ fn keyError(failure: anyerror) []const u8 {
 
 const KeyStateKind = enum { unset, empty, changed, duplicate };
 
-pub const ShortcutDialog = struct {
-    window: win.HWND = null,
+const OpenDialog = struct {
     owner: windows.ModalOwner = .{},
     original_focus: win.HWND = null,
-    close_requested: bool = false,
     shell: WindowShell = .{},
     labels: [storage.action_count]win.HWND = @splat(null),
     edits: [storage.action_count]win.HWND = @splat(null),
     key_states: [storage.action_count]win.HWND = @splat(null),
     key_state_kinds: [storage.action_count]KeyStateKind = @splat(.unset),
-    alert_handles: [storage.action_count + 1]win.HWND = @splat(null),
-    alert_count: usize = 0,
     key_status: win.HWND = null,
     key_status_banner: NoticeBanner = .{ .always_visible = true },
-    key_status_buf: [192]u8 = undefined,
     last_save_enabled: ?bool = null,
     instructions: win.HWND = null,
     reset: win.HWND = null,
     save: win.HWND = null,
     cancel: win.HWND = null,
-    editor: ?ShortcutEditor = null,
-    finishing: bool = false,
+    host_notified_open: bool = false,
+    editor: ShortcutEditor,
+};
+
+pub const ShortcutDialog = struct {
+    lifecycle: window_shell.ParentLockedLifecycle = .{},
+    open: ?*OpenDialog = null,
+
+    const ClosingState = struct {
+        hwnd: win.HWND,
+        open: *OpenDialog,
+    };
+
+    pub fn hwnd(self: *const ShortcutDialog) win.HWND {
+        return self.lifecycle.window;
+    }
+
+    /// Atomically transitions `ShortcutDialog` to `.closed` and transfers heap ownership of `*OpenDialog`
+    /// BEFORE any Win32 destroy / `EnableWindow` / focus-restore / callback runs, preventing
+    /// synchronous `WM_ACTIVATE` from observing `isOpen() == true` or reentrant double-free.
+    fn takeClosingState(self: *ShortcutDialog) ?ClosingState {
+        const open_dlg = self.open orelse {
+            self.lifecycle.markClosed();
+            return null;
+        };
+        const dlg_hwnd = self.lifecycle.window;
+        self.open = null;
+        self.lifecycle.markClosed();
+        return .{ .hwnd = dlg_hwnd, .open = open_dlg };
+    }
+
+    fn beginBusy(self: *ShortcutDialog) bool {
+        return self.lifecycle.beginBusy();
+    }
+
+    fn endBusy(self: *ShortcutDialog, expected_gen: u64) void {
+        _ = self.lifecycle.endBusy(expected_gen);
+    }
+
+    pub fn modalOwnerParent(self: *const ShortcutDialog) win.HWND {
+        const d = self.open orelse return null;
+        return d.owner.parent;
+    }
+
+    pub fn firstEdit(self: *const ShortcutDialog) win.HWND {
+        const d = self.open orelse return null;
+        return d.edits[0];
+    }
 
     pub fn isOpen(self: *const ShortcutDialog) bool {
-        return self.window != null and !self.close_requested;
+        return self.open != null and self.lifecycle.window != null and self.lifecycle.isActive();
     }
 
     pub fn windowAwayFrom(self: *const ShortcutDialog, foreground: win.HWND) win.HWND {
-        const editor = self.window orelse return null;
+        const editor = self.lifecycle.window orelse return null;
         if (foreground == null or win.IsWindowVisible(editor) == 0) return null;
         var owner = foreground;
         while (owner != null) : (owner = win.GetWindow(owner, win.GW_OWNER)) {
@@ -109,73 +164,77 @@ pub const ShortcutDialog = struct {
         return editor;
     }
 
-    pub fn openDialog(
+    pub fn openDialogWithPort(
         self: *ShortcutDialog,
         parent: win.HWND,
         snapshot: *const storage.Snapshot,
-        context: *anyopaque,
-        save: ShortcutSaver,
-        on_closed: ?OnClosed,
-    ) !void {
-        return self.openDialogWithConfirm(parent, snapshot, context, save, on_closed, null);
-    }
-
-    pub fn openDialogWithConfirm(
-        self: *ShortcutDialog,
-        parent: win.HWND,
-        snapshot: *const storage.Snapshot,
-        context: *anyopaque,
-        save: ShortcutSaver,
-        on_closed: ?OnClosed,
-        confirm: ?ConfirmFn,
-    ) !void {
-        const vtable: ShortcutSink.VTable = .{
-            .save = save,
-            .onClosed = on_closed,
-            .confirm = confirm,
-        };
-        return self.openDialogWithSink(parent, snapshot, .{ .context = context, .vtable = &vtable });
-    }
-
-    pub fn openDialogWithSink(
-        self: *ShortcutDialog,
-        parent: win.HWND,
-        snapshot: *const storage.Snapshot,
-        sink: ShortcutSink,
-    ) !void {
-        if (self.window != null) {
-            windows.recallOwnedWindow(self.window);
-            return;
+        port: host_bridge.HostPort,
+    ) !bool {
+        if (self.lifecycle.window != null) {
+            windows.recallOwnedWindow(self.lifecycle.window);
+            return true;
         }
+        const next_generation = self.lifecycle.beginOpen();
+        var open_committed = false;
+        errdefer if (!open_committed and self.lifecycle.generation == next_generation) {
+            self.lifecycle.markClosed();
+        };
         const current_keys = snapshot.data.preferences.shortcut_keys;
-        self.* = .{
+        const open_ptr = try allocator.create(OpenDialog);
+        errdefer if (!open_committed) allocator.destroy(open_ptr);
+        const baseline = try ShortcutDraft.copy(current_keys);
+        errdefer if (!open_committed) baseline.deinit();
+        const live_draft = try ShortcutDraft.copy(current_keys);
+        errdefer if (!open_committed) live_draft.deinit();
+        open_ptr.* = .{
+            .shell = .{
+                .host_port = port,
+            },
+            .host_notified_open = true,
             .editor = .{
-                .baseline = try ShortcutDraft.copy(current_keys),
+                .baseline = baseline,
                 .baseline_parsed = ParsedKey.parseAll(current_keys),
-                .context = sink.context,
-                .vtable = sink.vtable.*,
+                .live_draft = live_draft,
             },
         };
-        errdefer self.close();
+        self.lifecycle.window = null;
+        self.open = open_ptr;
+        open_committed = true;
+        var open_succeeded = false;
+        defer if (!open_succeeded and self.lifecycle.generation == next_generation) self.close();
+        port.send(.{ .shortcut_opened = parent });
         try self.openWindow(parent);
+        const dialog_window = self.lifecycle.window;
         try self.createControls(current_keys);
         self.updateKeys();
-        self.applyFonts();
-        WindowShell.fitAndResizeOnce(self.window, parent, self, resizeErased);
-        self.original_focus = win.GetFocus();
-        self.owner.lockInPlace(parent);
-        if (self.window == null) return;
-        _ = win.ShowWindow(self.window, win.SW_SHOW);
-        if (self.window == null) return;
-        if (win.IsWindowVisible(self.window) == 0) return error.ShowSupportWindow;
-        windows.bringToForeground(self.window);
-        if (win.GetForegroundWindow() == self.window) _ = win.SetFocus(self.edits[0]);
+        const d = self.open orelse return false;
+        window_shell.applyRoleFonts(d.shell.font, dialog_window, &roleEntries(d), true);
+        d.original_focus = win.GetFocus();
+        if (!try window_shell.ModalDialogShell.presentLocked(
+            &self.lifecycle,
+            next_generation,
+            .{
+                .parent = parent,
+                .owner = &d.owner,
+                .show_cmd = win.SW_SHOW,
+                .show_err = error.ShowSupportWindow,
+            },
+            self,
+            ShortcutDialog.resize,
+        )) return false;
+        if (!self.lifecycle.markOpen(next_generation)) return false;
+        if (self.open) |live| {
+            if (win.GetForegroundWindow() == dialog_window) _ = win.SetFocus(live.edits[0]);
+        }
+        open_succeeded = true;
+        return true;
     }
 
     fn openWindow(self: *ShortcutDialog, parent: win.HWND) !void {
+        const d = self.open orelse return error.CreateSupportDialog;
         if (!windows.registerClass(class_name, handleShortcutWindow)) return error.RegisterSupportDialog;
-        const style: win.DWORD = windows.ws_popup | win.WS_CAPTION | win.WS_SYSMENU | win.WS_CLIPCHILDREN | win.WS_THICKFRAME;
-        self.window = self.shell.createOwnedDialog(
+        const style: win.DWORD = win.WS_POPUP | win.WS_CAPTION | win.WS_SYSMENU | win.WS_CLIPCHILDREN | win.WS_THICKFRAME;
+        self.lifecycle.window = d.shell.createOwnedDialog(
             class_name,
             windows.wide("ショートカットを管理"),
             style,
@@ -184,38 +243,76 @@ pub const ShortcutDialog = struct {
             parent,
             self,
         ) catch |err| return if (err == error.CreateWindowFailed) error.CreateSupportDialog else err;
-        _ = win.SetPropW(self.window, windows.modal_dialog_property, self.window);
+        _ = win.SetPropW(self.lifecycle.window, windows.modal_dialog_property, self.lifecycle.window);
     }
 
     fn createControls(self: *ShortcutDialog, current_keys: [storage.action_count][]const u8) !void {
-        self.instructions = try viewport.createControl(self.window, "STATIC", "入力欄をクリックし、Ctrl+Alt または Ctrl+Shift と任意のキーを同時に押して設定します。", 0, 0);
-        for (action_labels, current_keys, &self.labels, &self.edits, &self.key_states, 0..) |label, value, *label_window, *edit, *state, index| {
-            label_window.* = try viewport.createControlUtf8(self.window, "STATIC", label, 0, 0);
-            edit.* = try viewport.createControlUtf8(self.window, "EDIT", value, win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, index + shortcut_edit_base_id);
-            state.* = try viewport.createControl(self.window, "STATIC", "", 0, index + shortcut_state_base_id);
+        const d = self.open orelse return;
+        const win_hwnd = self.lifecycle.window;
+        d.instructions = try viewport.createControl(win_hwnd, "STATIC", "入力欄をクリックし、Ctrl+Alt または Ctrl+Shift と任意のキーを同時に押して設定します。", 0, 0);
+        for (action_labels, current_keys, &d.labels, &d.edits, &d.key_states, 0..) |label, value, *label_window, *edit, *state, index| {
+            label_window.* = try viewport.createControlUtf8(win_hwnd, "STATIC", label, 0, 0);
+            edit.* = try viewport.createControlUtf8(win_hwnd, "EDIT", value, win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, index + shortcut_edit_base_id);
+            state.* = try viewport.createControl(win_hwnd, "STATIC", "", 0, index + shortcut_state_base_id);
         }
-        self.key_status = try viewport.createControl(self.window, "STATIC", "", 0, key_status_id);
-        self.save = try viewport.createControl(self.window, "BUTTON", "キー設定を保存", win.WS_TABSTOP | win.BS_DEFPUSHBUTTON, ok_id);
-        self.reset = try viewport.createControl(self.window, "BUTTON", "初期キーに戻す", win.WS_TABSTOP, reset_id);
-        self.cancel = try viewport.createControl(self.window, "BUTTON", "閉じる", win.WS_TABSTOP, cancel_id);
+        d.key_status = try viewport.createControl(win_hwnd, "STATIC", "", 0, key_status_id);
+        d.save = try viewport.createControl(win_hwnd, "BUTTON", "キー設定を保存", win.WS_TABSTOP | win.BS_DEFPUSHBUTTON, ok_id);
+        d.reset = try viewport.createControl(win_hwnd, "BUTTON", "初期キーに戻す", win.WS_TABSTOP, reset_id);
+        d.cancel = try viewport.createControl(win_hwnd, "BUTTON", "閉じる", win.WS_TABSTOP, cancel_id);
     }
 
-    fn applyFonts(self: *ShortcutDialog) void {
-        self.shell.font.applyHierarchy(self.window, &.{}, &.{ self.instructions, self.key_status });
+    fn roleEntries(d: *const OpenDialog) [2 + storage.action_count]window_shell.RoleEntry {
+        var entries: [2 + storage.action_count]window_shell.RoleEntry = undefined;
+        entries[0] = .{ .hwnd = d.instructions, .role = .caption_muted };
+        entries[1] = .{ .hwnd = d.key_status, .role = .caption_dynamic_alert, .alert = d.key_status_banner.isAlert() };
+        for (d.key_states, d.key_state_kinds, 0..) |state, kind, i| {
+            entries[2 + i] = .{
+                .hwnd = if (kind == .duplicate) state else null,
+                .role = .alert,
+            };
+        }
+        return entries;
+    }
+
+    fn roleEntriesForHooks(self: *const ShortcutDialog) ?[2 + storage.action_count]window_shell.RoleEntry {
+        const d = self.open orelse return null;
+        return roleEntries(d);
     }
 
     pub fn close(self: *ShortcutDialog) void {
-        if (self.window != null) {
-            _ = self.releaseParent();
+        const closing = self.takeClosingState() orelse return;
+        defer {
+            closing.open.editor.baseline.deinit();
+            closing.open.editor.live_draft.deinit();
+            allocator.destroy(closing.open);
         }
-        self.shell.closeWindowWithProp(&self.window, windows.modal_dialog_property);
-        if (self.editor) |*ed| ed.baseline.deinit();
-        self.* = .{};
+        const port = closing.open.shell.host_port;
+        const notify_closed = closing.open.host_notified_open;
+        var restore_failed_parent: win.HWND = null;
+        if (closing.hwnd != null) {
+            const outcome = window_shell.ModalDialogShell.closeAndRelease(
+                &closing.open.shell,
+                &closing.open.owner,
+                closing.hwnd,
+                closing.open.original_focus,
+            );
+            if (outcome.had_enabled_parent and !outcome.unlocked) {
+                restore_failed_parent = outcome.parent;
+            }
+        } else {
+            closing.open.shell.deinit();
+        }
+        if (notify_closed) {
+            if (port) |p| p.send(.shortcut_closed);
+        }
+        if (restore_failed_parent != null) {
+            if (port) |p| p.send(.{ .shortcut_parent_restore_failed = restore_failed_parent });
+        }
     }
 
-    fn draftWith(self: *const ShortcutDialog, alloc: std.mem.Allocator) ![storage.action_count][]const u8 {
+    fn draftWith(d: *const OpenDialog, alloc: std.mem.Allocator) ![storage.action_count][]const u8 {
         var keys: [storage.action_count][]const u8 = undefined;
-        for (self.edits, &keys, 0..) |edit, *value, i| {
+        for (d.edits, &keys, 0..) |edit, *value, i| {
             value.* = windows.text(edit, alloc) catch |failure| {
                 for (keys[0..i]) |owned| alloc.free(owned);
                 return failure;
@@ -224,132 +321,144 @@ pub const ShortcutDialog = struct {
         return keys;
     }
 
-    fn draft(self: *const ShortcutDialog) !ShortcutDraft {
-        return .{ .keys = try self.draftWith(allocator) };
+    fn draft(d: *const OpenDialog) !ShortcutDraft {
+        return .{ .keys = try draftWith(d, allocator) };
     }
 
-    fn setSaveEnabled(self: *ShortcutDialog, enabled: bool) void {
-        if (self.save == null or self.last_save_enabled == enabled) return;
-        self.last_save_enabled = enabled;
-        _ = win.EnableWindow(self.save, @intFromBool(enabled));
+    fn setSaveEnabled(d: *OpenDialog, enabled: bool) void {
+        if (d.save == null or d.last_save_enabled == enabled) return;
+        d.last_save_enabled = enabled;
+        _ = win.EnableWindow(d.save, @intFromBool(enabled));
     }
 
-    fn setKeyStatus(self: *ShortcutDialog, value: []const u8, is_error: bool) void {
-        const was_alert = self.key_status_banner.isAlert();
-        _ = self.key_status_banner.setCached(&self.key_status_buf, self.key_status, value, is_error);
-        if (was_alert != self.key_status_banner.isAlert()) self.rebuildAlertHandles();
+    fn setKeyStatus(d: *OpenDialog, value: []const u8, is_error: bool) void {
+        _ = d.key_status_banner.set(d.key_status, value, is_error);
     }
 
-    fn readFailure(self: *ShortcutDialog) void {
-        self.setKeyStatus("変更したキーを読み取れませんでした。", true);
-        self.setSaveEnabled(false);
+    fn readFailure(d: *OpenDialog) void {
+        setKeyStatus(d, "変更したキーを読み取れませんでした。", true);
+        setSaveEnabled(d, false);
     }
 
-    fn askDiscard(self: *ShortcutDialog, prompt: [:0]const u16) bool {
-        const title = windows.wide("ショートカットを管理");
-        const flags: win.UINT = win.MB_YESNO | win.MB_ICONQUESTION | win.MB_DEFBUTTON2;
-        if (self.editor) |ed| {
-            if (ed.vtable.confirm) |cb| return cb(ed.context, self.window, prompt, title, flags);
-        }
-        return windows.messageBoxW(self.window, prompt, title, flags) == win.IDYES;
+    fn askDiscard(self: *ShortcutDialog, d: *const OpenDialog, prompt: [:0]const u16) bool {
+        return window_shell.ModalDialogShell.confirmWithPort(
+            d.shell.host_port,
+            .shortcut_confirm,
+            self.lifecycle.window,
+            prompt,
+            windows.wide("ショートカットを管理"),
+            win.MB_YESNO | win.MB_ICONQUESTION | win.MB_DEFBUTTON2,
+        );
     }
 
     fn requestClose(self: *ShortcutDialog) void {
-        if (self.finishing or self.close_requested) return;
-        const initial_ed = self.editor orelse return;
-        self.finishing = true;
+        const d = self.open orelse return;
+        if (!self.beginBusy()) return;
+        const generation = self.lifecycle.generation;
+        const initial_window = self.lifecycle.window;
         var closed = false;
         defer if (!closed) {
-            self.finishing = false;
+            self.endBusy(generation);
         };
         var draft_stack = std.heap.stackFallback(1024, allocator);
         const draft_alloc = draft_stack.get();
-        const pending_keys = self.draftWith(draft_alloc) catch return self.readFailure();
+        const pending_keys = draftWith(d, draft_alloc) catch return readFailure(d);
         defer for (pending_keys) |owned| draft_alloc.free(owned);
-        if (!sameKeys(initial_ed.baseline.keys, pending_keys) and
-            !self.askDiscard(windows.wide("未保存の変更を破棄して閉じますか？"))) return;
-        // MessageBoxW runs a nested modal loop; re-validate liveness before touching self/editor.
-        if (self.window == null or self.editor == null or self.close_requested) {
+        if (!sameKeys(d.editor.baseline.keys, pending_keys) and
+            !self.askDiscard(d, windows.wide("未保存の変更を破棄して閉じますか？"))) return;
+        // MessageBoxW runs a nested modal loop; re-validate generation and liveness before touching self.
+        if (self.lifecycle.generation != generation or self.lifecycle.window == null or self.lifecycle.window != initial_window) {
             closed = true;
             return;
         }
-        const ed = self.editor.?;
-        // Mark closing BEFORE releaseParent() so synchronous WM_ACTIVATE on parent sees isOpen() == false.
-        self.close_requested = true;
-        if (!self.releaseParent()) {
-            self.close_requested = false;
-            windows.setText(self.window, "親画面を有効にできませんでした。「閉じる」で再試行");
+        if (self.open == null) {
+            closed = true;
             return;
         }
-        const on_closed = ed.vtable.onClosed;
-        const ctx = ed.context;
+        if (!self.lifecycle.beginClosing()) {
+            closed = true;
+            return;
+        }
+        if (!self.releaseParent()) {
+            // Re-validate after synchronous Win32 EnableWindow/SetFocus dispatch.
+            if (self.lifecycle.generation == generation and self.lifecycle.window == initial_window and self.open != null) {
+                self.lifecycle.cancelClosing(generation);
+                windows.setText(self.lifecycle.window, "親画面を有効にできませんでした。「閉じる」で再試行");
+            } else {
+                closed = true;
+            }
+            return;
+        }
         closed = true;
+        // If WM_NCDESTROY already fired synchronously during releaseParent(), finishDestroyed
+        // already tore down state and notified `shortcut_closed` — do NOT double-notify.
+        if (self.lifecycle.generation != generation or self.lifecycle.window != initial_window) return;
         self.close();
-        if (on_closed) |cb| cb(ctx);
     }
 
     fn saveKeys(self: *ShortcutDialog) void {
-        if (self.finishing) return;
-        const initial_ed = self.editor orelse return;
-        self.finishing = true;
-        defer self.finishing = false;
-        var pending = self.draft() catch return self.readFailure();
+        const d = self.open orelse return;
+        if (!self.beginBusy()) return;
+        const generation = self.lifecycle.generation;
+        const initial_window = self.lifecycle.window;
+        defer self.endBusy(generation);
+        var pending = draft(d) catch return readFailure(d);
         var published = false;
         defer if (!published) pending.deinit();
-        if (sameKeys(initial_ed.baseline.keys, pending.keys)) return;
+        if (sameKeys(d.editor.baseline.keys, pending.keys)) return;
         _ = bindings.validate(pending.keys) catch |failure| {
-            self.setKeyStatus(keyError(failure), true);
+            setKeyStatus(d, keyError(failure), true);
             return;
         };
-        const rewritten = pending.preserveEquivalent(initial_ed.baseline) catch return self.readFailure();
-        if (!initial_ed.vtable.save(initial_ed.context, self.window, pending.keys)) {
-            if (self.window == null or self.editor == null) return;
-            self.setKeyStatus("キー設定を保存できませんでした。", true);
+        const rewritten = pending.preserveEquivalent(d.editor.baseline) catch return readFailure(d);
+        const port = d.shell.host_port orelse return;
+        if (!port.query(.{ .shortcut_save = .{ .dialog = self.lifecycle.window, .keys = pending.keys } })) {
+            if (self.lifecycle.generation != generation or self.lifecycle.window == null or self.lifecycle.window != initial_window) return;
+            const live = self.open orelse return;
+            setKeyStatus(live, "キー設定を保存できませんでした。", true);
             return;
         }
-        // Callback may have run a nested modal loop or destroyed this dialog.
-        if (self.window == null or self.editor == null) return;
-        const ed = &(self.editor.?);
-        ed.baseline.deinit();
-        ed.baseline = pending;
-        ed.baseline_parsed = ParsedKey.parseAll(pending.keys);
+        // Callback may have run a nested modal loop or destroyed/reopened this dialog.
+        if (self.lifecycle.generation != generation or self.lifecycle.window == null or self.lifecycle.window != initial_window) return;
+        const live = self.open orelse return;
+        live.editor.baseline.deinit();
+        live.editor.baseline = pending;
+        live.editor.baseline_parsed = ParsedKey.parseAll(pending.keys);
         published = true;
-        for (self.edits, pending.keys, rewritten) |field, key, changed| {
+        for (live.edits, pending.keys, rewritten) |field, key, changed| {
             if (changed) windows.setText(field, key);
         }
-        self.refreshKeyStatus(true);
+        self.refreshKeyStatus(true, null);
     }
 
     fn updateKeys(self: *ShortcutDialog) void {
-        self.refreshKeyStatus(false);
+        self.refreshKeyStatus(false, null);
     }
 
-    fn rebuildAlertHandles(self: *ShortcutDialog) void {
-        var count: usize = 0;
-        if (self.key_status_banner.isAlert() and self.key_status != null) {
-            self.alert_handles[count] = self.key_status;
-            count += 1;
-        }
-        for (self.key_states, self.key_state_kinds) |state, kind| {
-            if (kind == .duplicate and state != null) {
-                self.alert_handles[count] = state;
-                count += 1;
-            }
-        }
-        self.alert_count = count;
+    fn updateSingleKey(self: *ShortcutDialog, idx: usize) void {
+        self.refreshKeyStatus(false, idx);
     }
 
-    fn refreshKeyStatus(self: *ShortcutDialog, just_saved: bool) void {
-        if (self.key_status == null or self.edits[self.edits.len - 1] == null) return;
-        const ed = self.editor orelse return;
-        var draft_stack = std.heap.stackFallback(1024, allocator);
-        const draft_alloc = draft_stack.get();
-        const pending_keys = self.draftWith(draft_alloc) catch return self.readFailure();
-        defer for (pending_keys) |owned| draft_alloc.free(owned);
+    fn syncLiveDraft(d: *OpenDialog, changed_idx: ?usize) !void {
+        if (changed_idx) |idx| {
+            const next = try windows.text(d.edits[idx], allocator);
+            allocator.free(d.editor.live_draft.keys[idx]);
+            d.editor.live_draft.keys[idx] = next;
+            return;
+        }
+        const next_all = try draftWith(d, allocator);
+        d.editor.live_draft.deinit();
+        d.editor.live_draft = .{ .keys = next_all };
+    }
+
+    fn refreshKeyStatus(self: *ShortcutDialog, just_saved: bool, changed_idx: ?usize) void {
+        const d = self.open orelse return;
+        if (d.key_status == null or d.edits[d.edits.len - 1] == null) return;
+        syncLiveDraft(d, changed_idx) catch return readFailure(d);
+        const pending_keys = d.editor.live_draft.keys;
         const inspected = bindings.inspect(pending_keys);
         var dirty = false;
-        var alerts_changed = false;
-        for (pending_keys, ed.baseline.keys, ed.baseline_parsed, self.key_states, &self.key_state_kinds, inspected.parsed, inspected.duplicates) |draft_key, saved, saved_parsed, state, *prev_kind, cur, duplicate| {
+        for (pending_keys, d.editor.baseline.keys, d.editor.baseline_parsed, d.key_states, &d.key_state_kinds, inspected.parsed, inspected.duplicates) |draft_key, saved, saved_parsed, state, *prev_kind, cur, duplicate| {
             const changed = if (std.mem.eql(u8, saved, draft_key))
                 false
             else switch (cur) {
@@ -362,7 +471,7 @@ pub const ShortcutDialog = struct {
             };
             dirty = dirty or changed;
             const next_kind: KeyStateKind = if (duplicate) .duplicate else if (changed) .changed else .empty;
-            if ((prev_kind.* == .duplicate) != duplicate) alerts_changed = true;
+            const alert_toggled = (prev_kind.* == .duplicate) != duplicate;
             if (prev_kind.* != next_kind) {
                 prev_kind.* = next_kind;
                 windows.setText(state, switch (next_kind) {
@@ -370,129 +479,95 @@ pub const ShortcutDialog = struct {
                     .changed => "変更あり",
                     .empty, .unset => "",
                 });
+                if (alert_toggled) _ = win.InvalidateRect(state, null, 1);
             }
         }
-        if (alerts_changed) self.rebuildAlertHandles();
         if (inspected.err) |failure| {
-            self.setSaveEnabled(false);
-            self.setKeyStatus(keyError(failure), true);
+            setSaveEnabled(d, false);
+            setKeyStatus(d, keyError(failure), true);
             return;
         }
-        self.setSaveEnabled(dirty);
-        self.setKeyStatus(if (dirty) "未保存のキー変更があります。" else if (just_saved) "キー設定を保存し、反映しました。" else "キー設定に未保存の変更はありません。", false);
-    }
-
-    fn placeRect(self: *ShortcutDialog, hwnd: win.HWND, rect: layout_ui.Rect) void {
-        self.shell.placeRect(hwnd, rect);
+        setSaveEnabled(d, dirty);
+        setKeyStatus(d, if (dirty) "未保存のキー変更があります。" else if (just_saved) "キー設定を保存し、反映しました。" else "キー設定に未保存の変更はありません。", false);
     }
 
     fn resize(self: *ShortcutDialog) void {
-        if (self.cancel == null) return;
-        self.shell.arrangeWithCapacity(self.window, 40, self, placeControlsErased);
-    }
-
-    fn measureMinHeightErased(ctx: *anyopaque) i32 {
-        return @as(*ShortcutDialog, @ptrCast(@alignCast(ctx))).layoutPass(424, 0, false);
-    }
-
-    fn placeControlsErased(ctx: *anyopaque) void {
-        const self: *ShortcutDialog = @ptrCast(@alignCast(ctx));
-        const min_h = self.shell.cachedMinHeightSingle(0, self, measureMinHeightErased);
-        const content = self.shell.viewport.layout(self.window, self.shell.dpi, .{ .width = 424, .height = min_h }, null) orelse return;
-        _ = self.layoutPass(self.shell.dpi.fittingUnits(content.width), self.shell.dpi.fittingUnits(content.height), true);
+        const d = self.open orelse return;
+        if (d.cancel == null) return;
+        d.shell.arrangeLayout(self.lifecycle.window, 40, 424, null, 0, self, layoutPass);
     }
 
     fn layoutPass(self: *ShortcutDialog, width: i32, height: i32, apply: bool) i32 {
+        const d = self.open orelse return 0;
         const Space = layout_ui.Space;
-        const m = layout_ui.Metrics.fromFont(self.shell.dpi, self.shell.font.line_height);
+        const m = layout_ui.Metrics.fromFont(d.shell.dpi, d.shell.font.line_height);
         const inner = (layout_ui.Rect{ .x = 0, .y = 0, .width = width, .height = height }).inset(Space.lg);
-        var stack = if (apply) layout_ui.VStack.init(inner, Space.xs) else layout_ui.VStack.measure(inner.width, Space.xs);
+        const p = layout_ui.Placer(WindowShell).init(if (apply) &d.shell else null);
+        var stack = p.stack(inner, Space.xs);
         const input_width = @min(166, @divTrunc(width, 3));
 
-        const instr_rect = stack.row(@max(34, m.caption * 2));
-        if (apply) self.placeRect(self.instructions, instr_rect);
-        for (self.labels, self.edits, self.key_states) |label, edit, state| {
+        p.place(d.instructions, stack.row(@max(34, m.caption * 2)));
+        for (d.labels, d.edits, d.key_states) |label, edit, state| {
             var row = layout_ui.HStack.init(stack.row(m.input), Space.sm);
-            const state_rect = row.fixedRight(74);
-            const edit_rect = row.fixedRight(input_width);
-            const label_rect = row.fill();
-            if (apply) {
-                self.placeRect(state, state_rect);
-                self.placeRect(edit, edit_rect);
-                self.placeRect(label, label_rect);
-            }
+            p.place(state, row.fixedRight(74));
+            p.place(edit, row.fixedRight(input_width));
+            p.place(label, row.fill());
         }
-        const status_rect = stack.row(@max(38, m.caption * 2));
-        if (apply) self.placeRect(self.key_status, status_rect);
+        p.place(d.key_status, stack.row(@max(38, m.caption * 2)));
         {
             var footer_row = layout_ui.HStack.init(stack.bottomRow(m.button), Space.sm);
-            const save_rect = footer_row.fixed(146);
-            const reset_rect = footer_row.fixed(140);
-            const cancel_rect = footer_row.fixedRight(90);
-            if (apply) {
-                self.placeRect(self.save, save_rect);
-                self.placeRect(self.reset, reset_rect);
-                self.placeRect(self.cancel, cancel_rect);
-            }
+            p.place(d.save, footer_row.fixed(146));
+            p.place(d.reset, footer_row.fixed(140));
+            p.place(d.cancel, footer_row.fixedRight(90));
         }
         return stack.requiredHeight(Space.lg);
     }
 
     fn releaseParent(self: *ShortcutDialog) bool {
-        return self.owner.releaseAndRestoreFocus(self.window, support_document.modeless_document_property, self.original_focus);
-    }
-
-    fn requestCloseErased(ctx: *anyopaque) void {
-        @as(*ShortcutDialog, @ptrCast(@alignCast(ctx))).requestClose();
-    }
-
-    fn applyFontsErased(ctx: *anyopaque) void {
-        @as(*ShortcutDialog, @ptrCast(@alignCast(ctx))).applyFonts();
-    }
-
-    fn resizeErased(ctx: *anyopaque) void {
-        @as(*ShortcutDialog, @ptrCast(@alignCast(ctx))).resize();
-    }
-
-    fn filterMessage(self: *ShortcutDialog, message: *win.MSG) bool {
-        return self.shell.filterMessage(self.window, message, true, self, requestCloseErased, resizeErased);
-    }
-
-    pub fn handleDialogMessage(self: *ShortcutDialog, message: *win.MSG) bool {
-        if (self.window == null or self.finishing or win.IsWindowVisible(self.window) == 0 or win.IsWindowEnabled(self.window) == 0) return false;
-        if (self.scrollShortcutsWithWheel(message.*)) return true;
-        if (self.capture(message.*)) return true;
-        if (self.filterMessage(message)) return true;
-        return false;
+        const d = self.open orelse return true;
+        return d.owner.releaseAndRestoreFocus(self.lifecycle.window, d.original_focus);
     }
 
     pub fn handleDialogMessageForRoot(self: *ShortcutDialog, root: win.HWND, message: *win.MSG) bool {
-        if (self.window == null or self.window != root or self.finishing or
-            win.IsWindowVisible(self.window) == 0 or win.IsWindowEnabled(self.window) == 0) return false;
+        const d = self.open orelse return false;
+        const win_hwnd = self.lifecycle.window;
+        if (win_hwnd == null or win_hwnd != root or !self.lifecycle.isOpen() or self.lifecycle.isBusy() or
+            win.IsWindowVisible(win_hwnd) == 0 or win.IsWindowEnabled(win_hwnd) == 0) return false;
         if (self.scrollShortcutsWithWheel(message.*)) return true;
         if (self.capture(message.*)) return true;
-        return self.shell.filterMessageVerified(self.window, message, true, self, requestCloseErased, resizeErased);
+        return d.shell.filterMessageForRoot(
+            win_hwnd,
+            root,
+            message,
+            true,
+            self,
+            true,
+            window_shell.thunk0(ShortcutDialog, ShortcutDialog.resize),
+        );
     }
 
     fn scrollShortcutsWithWheel(self: *ShortcutDialog, message: win.MSG) bool {
+        const d = self.open orelse return false;
+        const win_hwnd = self.lifecycle.window;
         if (message.message != win.WM_MOUSEWHEEL or
-            (message.hwnd != self.window and win.IsChild(self.window, message.hwnd) == 0)) return false;
-        if (self.shell.viewport.wheel(self.window, message.wParam, self.shell.dpi)) self.resize();
+            (message.hwnd != win_hwnd and win.IsChild(win_hwnd, message.hwnd) == 0)) return false;
+        if (d.shell.viewport.wheel(win_hwnd, message.wParam, d.shell.dpi)) self.resize();
         return true;
     }
 
     fn capture(self: *ShortcutDialog, message: win.MSG) bool {
+        const d = self.open orelse return false;
         if (message.message != win.WM_KEYDOWN and message.message != win.WM_SYSKEYDOWN) return false;
         const focused = win.GetFocus();
-        for (self.edits, 0..) |edit, index| {
+        for (d.edits, 0..) |edit, index| {
             if (edit == null or edit != focused) continue;
             if (message.wParam == win.VK_ESCAPE and index == @intFromEnum(storage.Action.stop)) {
                 windows.setText(edit, "Esc");
                 return true;
             }
-            const ctrl = win.GetKeyState(win.VK_CONTROL) < 0;
-            const alt = win.GetKeyState(win.VK_MENU) < 0;
-            const shift = win.GetKeyState(win.VK_SHIFT) < 0;
+            const ctrl = win.GetKeyState(windows.core.VK_CONTROL) < 0;
+            const alt = win.GetKeyState(windows.core.VK_MENU) < 0;
+            const shift = win.GetKeyState(windows.core.VK_SHIFT) < 0;
             if (!ctrl or !(alt or shift)) return false;
             var key: [3]u8 = undefined;
             const suffix = switch (message.wParam) {
@@ -511,50 +586,53 @@ pub const ShortcutDialog = struct {
         return false;
     }
 
-    fn ctlColorErased(ctx: *anyopaque, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) ?win.LRESULT {
-        const self: *ShortcutDialog = @ptrCast(@alignCast(ctx));
-        return windows.handleCtlColorRoles(message, wparam, lparam, .{
-            .muted = &.{ self.instructions, self.key_status },
-            .alert = self.alert_handles[0..self.alert_count],
-        });
-    }
-
-    fn onNestedLoopErased(ctx: *anyopaque, entering: bool, is_menu: bool) void {
-        const self: *ShortcutDialog = @ptrCast(@alignCast(ctx));
-        if (self.editor) |ed| {
-            if (ed.vtable.onNestedLoop) |cb| cb(ed.context, entering, is_menu);
+    fn finishDestroyed(self: *ShortcutDialog, win_hwnd: win.HWND) void {
+        const closing = self.takeClosingState() orelse {
+            _ = win.RemovePropW(win_hwnd, windows.modal_dialog_property);
+            return;
+        };
+        const parent = closing.open.owner.parent;
+        const had_enabled_parent = closing.open.owner.was_enabled;
+        const port = closing.open.shell.host_port;
+        const notify_closed = closing.open.host_notified_open;
+        defer {
+            closing.open.editor.baseline.deinit();
+            closing.open.editor.live_draft.deinit();
+            allocator.destroy(closing.open);
+        }
+        const unlocked = window_shell.ModalDialogShell.finishDestroyed(
+            &closing.open.shell,
+            &closing.open.owner,
+            win_hwnd,
+            closing.open.original_focus,
+        );
+        if (notify_closed) {
+            if (port) |p| p.send(.shortcut_closed);
+        }
+        if (had_enabled_parent and !unlocked) {
+            if (port) |p| p.send(.{ .shortcut_parent_restore_failed = parent });
         }
     }
 
-    fn onDestroyErased(ctx: *anyopaque, hwnd: win.HWND) void {
-        const self: *ShortcutDialog = @ptrCast(@alignCast(ctx));
-        _ = win.RemovePropW(hwnd, windows.modal_dialog_property);
-        self.close_requested = true;
-        _ = self.releaseParent();
-        var on_closed: ?*const fn (*anyopaque) void = null;
-        var cb_ctx: *anyopaque = undefined;
-        if (self.editor) |*ed| {
-            on_closed = ed.vtable.onClosed;
-            cb_ctx = ed.context;
-            ed.baseline.deinit();
-        }
-        self.shell.deinit();
-        self.* = .{};
-        if (on_closed) |cb| cb(cb_ctx);
+    const window_hooks = window_shell.makeWindowHooks(ShortcutDialog, .{
+        .roleEntries = roleEntriesForHooks,
+        .resize = resize,
+    });
+
+    fn liveShell(self: *ShortcutDialog, _: win.HWND) ?*WindowShell {
+        const d = self.open orelse return null;
+        return &d.shell;
     }
 
-    const window_hooks: window_shell.WindowHooks = .{
-        .ctlColor = ctlColorErased,
-        .applyFonts = applyFontsErased,
-        .resize = resizeErased,
-        .onNestedLoop = onNestedLoopErased,
-        .onDestroy = onDestroyErased,
-    };
+    const handleShortcutWindow = window_shell.makeWndProc(ShortcutDialog, &window_hooks, .{
+        .track_minimum = true,
+        .unbound_ctl_color = true,
+        .shell = liveShell,
+        .destroyed = finishDestroyed,
+    }, onMessage);
 
-    fn handleShortcutWindow(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) callconv(.winapi) win.LRESULT {
-        const self = windows.bindWindow(ShortcutDialog, hwnd, message, lparam) orelse
-            return WindowShell.handleUnboundWindow(hwnd, message, wparam, lparam, true);
-        if (self.shell.handleCommon(hwnd, message, wparam, lparam, true, self, &window_hooks)) |result| return result;
+    fn onMessage(self: *ShortcutDialog, win_hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) win.LRESULT {
+        const d = self.open orelse return win.DefWindowProcW(win_hwnd, message, wparam, lparam);
         if (message == win.DM_GETDEFID) return windows.defaultButtonResult(ok_id);
         if (message == win.WM_CLOSE) {
             self.requestClose();
@@ -566,43 +644,51 @@ pub const ShortcutDialog = struct {
             switch (command) {
                 ok_id => if (notification == win.BN_CLICKED) self.saveKeys(),
                 cancel_id => if (notification == win.BN_CLICKED) self.requestClose(),
-                reset_id => if (notification == win.BN_CLICKED and !self.finishing) {
-                    self.finishing = true;
-                    for (self.edits, storage.default_shortcut_keys) |edit, key| windows.setText(edit, key);
-                    self.finishing = false;
-                    self.updateKeys();
+                reset_id => if (notification == win.BN_CLICKED and self.beginBusy()) {
+                    const reset_gen = self.lifecycle.generation;
+                    for (d.edits, storage.default_shortcut_keys) |edit, key| windows.setText(edit, key);
+                    if (self.lifecycle.generation == reset_gen and self.open != null) {
+                        self.endBusy(reset_gen);
+                        self.updateKeys();
+                    }
                 },
-                shortcut_edit_base_id...(shortcut_edit_base_id + storage.action_count - 1) => if (notification == win.EN_CHANGE and !self.finishing) self.updateKeys(),
-                else => return win.DefWindowProcW(hwnd, message, wparam, lparam),
+                shortcut_edit_base_id...(shortcut_edit_base_id + storage.action_count - 1) => if (notification == win.EN_CHANGE and self.lifecycle.isOpen() and !self.lifecycle.isBusy()) {
+                    self.updateSingleKey(@intCast(command - shortcut_edit_base_id));
+                },
+                else => return win.DefWindowProcW(win_hwnd, message, wparam, lparam),
             }
             return 0;
         }
-        return win.DefWindowProcW(hwnd, message, wparam, lparam);
+        return win.DefWindowProcW(win_hwnd, message, wparam, lparam);
     }
 };
 
-pub fn selectJson(parent: win.HWND, export_data: bool) !?[]const u8 {
-    const name = try allocator.alloc(u16, 32768);
-    defer allocator.free(name);
-    @memset(name, 0);
-    if (export_data) {
-        const proposed = windows.wide("ChatPalette.json");
-        @memcpy(name[0..proposed.len], proposed);
-    }
-    var params: windows.OPENFILENAMEW = .{};
-    params.lStructSize = @sizeOf(windows.OPENFILENAMEW);
-    params.hwndOwner = parent;
-    params.lpstrFilter = windows.wide("ChatPalette JSON (*.json)\x00*.json\x00");
-    params.lpstrFile = @ptrCast(name.ptr);
-    params.nMaxFile = @intCast(name.len);
-    params.lpstrDefExt = windows.wide("json");
-    const base_flags: win.DWORD = windows.OFN_EXPLORER | windows.OFN_PATHMUSTEXIST | windows.OFN_NOCHANGEDIR;
-    const path_flags: win.DWORD = if (export_data) windows.OFN_NOREADONLYRETURN else windows.OFN_FILEMUSTEXIST;
-    params.Flags = base_flags | path_flags;
-    if (!windows.selectFileDialog(&params, export_data)) {
-        if (windows.CommDlgExtendedError() != 0) return error.JsonFileDialog;
-        return null;
-    }
-    const end = std.mem.indexOfScalar(u16, name, 0) orelse return error.JsonFileDialog;
-    return try std.unicode.utf16LeToUtf8Alloc(allocator, name[0..end]);
+test "the key editor honors semantic changes, including invalid unsaved drafts" {
+    var draft = storage.default_shortcut_keys;
+    draft[0] = "!^Q";
+    try std.testing.expect(sameKeys(storage.default_shortcut_keys, draft));
+    draft[0] = "q";
+    try std.testing.expect(!sameKeys(storage.default_shortcut_keys, draft));
+    draft[0] = "^+q";
+    try std.testing.expect(!sameKeys(storage.default_shortcut_keys, draft));
+}
+
+test "saving a mixed key draft retains the spelling of every unchanged chord" {
+    var prior = storage.default_shortcut_keys;
+    prior[@intFromEnum(storage.Action.chat_focus)] = "!^F";
+    prior[@intFromEnum(storage.Action.stop)] = "eSC";
+    const saved = try ShortcutDraft.copy(prior);
+    defer saved.deinit();
+    var staged = storage.default_shortcut_keys;
+    staged[@intFromEnum(storage.Action.profile1)] = "";
+    var draft = try ShortcutDraft.copy(staged);
+    defer draft.deinit();
+    try std.testing.expect(!sameKeys(saved.keys, draft.keys));
+    const rewritten = try draft.preserveEquivalent(saved);
+    try std.testing.expect(rewritten[@intFromEnum(storage.Action.chat_focus)]);
+    try std.testing.expect(rewritten[@intFromEnum(storage.Action.stop)]);
+    try std.testing.expect(!rewritten[@intFromEnum(storage.Action.profile1)]);
+    try std.testing.expectEqualStrings("!^F", draft.keys[@intFromEnum(storage.Action.chat_focus)]);
+    try std.testing.expectEqualStrings("eSC", draft.keys[@intFromEnum(storage.Action.stop)]);
+    try std.testing.expectEqualStrings("", draft.keys[@intFromEnum(storage.Action.profile1)]);
 }

@@ -54,84 +54,78 @@ pub fn startsWithUnicodeSpace(value: []const u8) bool {
 
 pub const max_utf16_units: usize = spec_constants.max_text_bytes / 2;
 pub const max_utf8_bytes: usize = max_utf16_units * 3;
+pub const max_id_bytes: usize = spec_constants.max_id_bytes;
 
-/// Returns true when `value` is non-empty, contains no NUL byte, and is valid UTF-8.
+/// Returns true when `value` is non-empty, <= `max_id_bytes`, contains no C0/DEL/C1 control chars,
+/// and is valid UTF-8 (matching `validateStorageText`'s character-set contract).
 pub fn validIdentity(value: []const u8) bool {
-    if (value.len == 0) return false;
-    var pos: usize = 0;
-    while (pos < value.len) {
-        const b = value[pos];
-        if (b < 0x80) {
-            if (b == 0) return false;
-            pos += 1;
-            continue;
-        }
-        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch return false;
-        if (pos + seq_len > value.len) return false;
-        _ = std.unicode.utf8Decode(value[pos .. pos + seq_len]) catch return false;
-        pos += seq_len;
-    }
+    if (value.len == 0 or value.len > max_id_bytes) return false;
+    _ = validateStorageText(value, false) catch return false;
     return true;
 }
 
-/// Validates a storage text field (rejecting NUL, invalid UTF-8, CR/LF, blank required fields,
-/// and >16M UTF-16 code units) in a single ASCII-fast pass and returns UTF-16LE byte count.
-/// NUL and invalid UTF-8 take precedence over CR/LF so DB loaders can distinguish corrupt bytes
-/// (`InvalidDatabase`) from disallowed line breaks (`InvalidText`) without a second scan.
-pub fn validateStorageText(value: []const u8, required: bool) error{ InvalidNul, InvalidText, InvalidUtf8, TextTooLong }!usize {
+/// Validates a storage/input text field under a single character-set contract (rejecting C0 controls
+/// `0x00..0x1F`, DEL `0x7F`, C1 controls `0x80..0x9F`, invalid UTF-8, blank required fields, and
+/// >16M UTF-16 code units) in a single SIMD/ASCII-fast pass and returns UTF-16LE byte count.
+pub fn validateStorageText(value: []const u8, required: bool) error{ InvalidText, InvalidUtf8, TextTooLong }!usize {
+    const Vec = @Vector(16, u8);
+    const min_print: Vec = @splat(0x20);
+    const del: Vec = @splat(0x7F);
+    const sp: Vec = @splat(' ');
     var pos: usize = 0;
     var units: usize = 0;
     var has_non_ws = false;
-    var has_newline = false;
+    var has_control = false;
     while (pos < value.len) {
+        if (pos + 16 <= value.len) {
+            const chunk: Vec = value[pos..][0..16].*;
+            if (@reduce(.And, (chunk >= min_print) & (chunk < del))) {
+                if (!has_non_ws and @reduce(.Or, chunk != sp)) has_non_ws = true;
+                units += 16;
+                if (units > max_utf16_units) return error.TextTooLong;
+                pos += 16;
+                continue;
+            }
+        }
         const b = value[pos];
         if (b < 0x80) {
-            if (b == 0) return error.InvalidNul;
-            if (b == '\r' or b == '\n') {
-                has_newline = true;
+            if (b == 0) return error.InvalidText;
+            if (b < 0x20 or b == 0x7F) {
+                has_control = true;
                 pos += 1;
                 continue;
             }
-            if (b != ' ' and b != '\t') has_non_ws = true;
+            if (b != ' ') has_non_ws = true;
             units += 1;
+            if (units > max_utf16_units) return error.TextTooLong;
             pos += 1;
             continue;
         }
-        has_non_ws = true;
         const seq_len = std.unicode.utf8ByteSequenceLength(b) catch return error.InvalidUtf8;
         if (pos + seq_len > value.len) return error.InvalidUtf8;
         const cp = std.unicode.utf8Decode(value[pos .. pos + seq_len]) catch return error.InvalidUtf8;
+        if (cp >= 0x80 and cp <= 0x9F) {
+            has_control = true;
+            pos += seq_len;
+            continue;
+        }
+        has_non_ws = true;
         units += if (cp > 0xFFFF) 2 else 1;
+        if (units > max_utf16_units) return error.TextTooLong;
         pos += seq_len;
     }
-    if (has_newline or (required and !has_non_ws)) return error.InvalidText;
-    if (units > max_utf16_units) return error.TextTooLong;
+    if (has_control or (required and !has_non_ws)) return error.InvalidText;
     return units * 2;
 }
 
-/// Validates text for literal keyboard injection (rejecting C0/DEL/C1 controls, invalid UTF-8,
-/// and >16M UTF-16 code units) in a single ASCII-fast pass and returns UTF-16 code unit count.
+/// Validates text for literal keyboard injection using the exact same C0/DEL/C1/UTF-8 contract
+/// as `validateStorageText`, returning UTF-16 code unit count.
 pub fn validateInputTextUnits(value: []const u8) error{ TextContainsEditingKey, InvalidInputPayloadSize }!usize {
-    var pos: usize = 0;
-    var units: usize = 0;
-    while (pos < value.len) {
-        const b = value[pos];
-        if (b < 0x80) {
-            if (b <= 0x1F or b == 0x7F) return error.TextContainsEditingKey;
-            units += 1;
-            if (units > max_utf16_units) return error.InvalidInputPayloadSize;
-            pos += 1;
-            continue;
-        }
-        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch return error.TextContainsEditingKey;
-        if (pos + seq_len > value.len) return error.TextContainsEditingKey;
-        const cp = std.unicode.utf8Decode(value[pos .. pos + seq_len]) catch return error.TextContainsEditingKey;
-        if (cp >= 0x80 and cp <= 0x9F) return error.TextContainsEditingKey;
-        units += if (cp <= 0xFFFF) 1 else 2;
-        if (units > max_utf16_units) return error.InvalidInputPayloadSize;
-        pos += seq_len;
-    }
-    return units;
+    const bytes = validateStorageText(value, false) catch |err| switch (err) {
+        error.InvalidText, error.InvalidUtf8 => return error.TextContainsEditingKey,
+        error.TextTooLong => return error.InvalidInputPayloadSize,
+    };
+    return bytes / 2;
 }
 
 test "hex token, word boundary, whitespace, and UTF-16 helpers enforce exact domain rules" {
@@ -158,15 +152,24 @@ test "hex token, word boundary, whitespace, and UTF-16 helpers enforce exact dom
     try t.expect(validIdentity("配信者👏"));
     try t.expect(!validIdentity(""));
     try t.expect(!validIdentity("a\x00b"));
+    try t.expect(!validIdentity("a\nb"));
+    try t.expect(!validIdentity("a\x7fb"));
+    try t.expect(!validIdentity("a\u{0085}b"));
+    try t.expect(!validIdentity("a\u{009f}b"));
+    try t.expect(!validIdentity("a" ** (max_id_bytes + 1)));
     try t.expect(!validIdentity("\xff"));
     try t.expectEqual(@as(usize, 8), try validateStorageText("あ👏a", true));
     try t.expectEqual(@as(usize, 0), try validateStorageText("", false));
-    try t.expectEqual(@as(usize, 4), try validateStorageText(" \t", false));
-    try t.expectError(error.InvalidText, validateStorageText(" \t", true));
+    try t.expectEqual(@as(usize, 4), try validateStorageText("  ", false));
+    try t.expectError(error.InvalidText, validateStorageText("  ", true));
+    try t.expectError(error.InvalidText, validateStorageText(" \t", false));
+    try t.expectError(error.InvalidText, validateStorageText("a\x01b", true));
+    try t.expectError(error.InvalidText, validateStorageText("a\x7fb", true));
+    try t.expectError(error.InvalidText, validateStorageText("a\u{0085}b", true));
     try t.expectError(error.InvalidText, validateStorageText("a\nb", true));
-    try t.expectError(error.InvalidNul, validateStorageText("a\x00b", true));
+    try t.expectError(error.InvalidText, validateStorageText("a\x00b", true));
     try t.expectError(error.InvalidUtf8, validateStorageText("a\n\xff", true));
-    try t.expectError(error.InvalidNul, validateStorageText("a\n\x00", true));
+    try t.expectError(error.InvalidText, validateStorageText("a\n\x00", true));
     try t.expectError(error.InvalidUtf8, validateStorageText("\xf0\x80\x80\x80", true));
     try t.expectEqual(@as(usize, 4), try validateInputTextUnits("あ👏a"));
     try t.expectError(error.TextContainsEditingKey, validateInputTextUnits("a\tb"));

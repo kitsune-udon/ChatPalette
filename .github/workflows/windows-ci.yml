@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows:
@@ -25,11 +25,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache Zig 0.15.2 toolchain
+      - name: Read Zig toolchain pin from toolchain.json
+        id: zig-pin
+        shell: pwsh
+        run: |
+          $tc = Get-Content -Raw -LiteralPath 'toolchain.json' | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($tc.zig_version)) { throw 'Could not parse zig_version from toolchain.json' }
+          if ($tc.zig_archive_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid zig_archive_sha256 in toolchain.json' }
+          if ($tc.zig_compiler_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Invalid zig_compiler_sha256 in toolchain.json' }
+          "version=$($tc.zig_version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "archive_sha=$($tc.zig_archive_sha256)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "compiler_sha=$($tc.zig_compiler_sha256)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Cache Zig toolchain
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ${{ runner.temp }}/zig-x86_64-windows-0.15.2
-          key: windows-zig-toolchain-0.15.2
+          path: ${{ runner.temp }}/zig-x86_64-windows-${{ steps.zig-pin.outputs.version }}
+          key: windows-zig-toolchain-${{ steps.zig-pin.outputs.version }}-${{ steps.zig-pin.outputs.archive_sha }}
 
       - name: Cache Zig build cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -37,37 +49,42 @@ jobs:
           path: |
             ${{ env.ZIG_GLOBAL_CACHE_DIR }}
             .zig-cache
-          key: windows-zig-cache-0.15.2-${{ hashFiles('build.zig', 'VERSION', 'src/**', 'tools/**', 'tests/**') }}
+          key: windows-zig-cache-${{ steps.zig-pin.outputs.version }}-${{ hashFiles('build.zig', 'VERSION', 'toolchain.json', 'tools/manifest.zig', 'src/**/*.rc', 'src/**/*.manifest', 'tools/**/*.rc', 'tools/**/*.manifest') }}-${{ hashFiles('src/**/*.zig') }}-${{ hashFiles('tools/**/*.zig', 'tests/desktop/**/*.zig', 'tests/integration/**/*.zig') }}
           restore-keys: |
-            windows-zig-cache-0.15.2-
+            windows-zig-cache-${{ steps.zig-pin.outputs.version }}-${{ hashFiles('build.zig', 'VERSION', 'toolchain.json', 'tools/manifest.zig', 'src/**/*.rc', 'src/**/*.manifest', 'tools/**/*.rc', 'tools/**/*.manifest') }}-${{ hashFiles('src/**/*.zig') }}-
+            windows-zig-cache-${{ steps.zig-pin.outputs.version }}-${{ hashFiles('build.zig', 'VERSION', 'toolchain.json', 'tools/manifest.zig', 'src/**/*.rc', 'src/**/*.manifest', 'tools/**/*.rc', 'tools/**/*.manifest') }}-
+            windows-zig-cache-${{ steps.zig-pin.outputs.version }}-
 
-      - name: Install Zig 0.15.2
+      - name: Install Zig toolchain
         shell: pwsh
+        env:
+          ZIG_VER: ${{ steps.zig-pin.outputs.version }}
+          ZIG_ARCHIVE_SHA: ${{ steps.zig-pin.outputs.archive_sha }}
+          ZIG_COMPILER_SHA: ${{ steps.zig-pin.outputs.compiler_sha }}
         run: |
-          $zig = Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.15.2'
-          if (-not (Test-Path (Join-Path $zig 'zig.exe'))) {
-            $archive = Join-Path $env:RUNNER_TEMP 'zig-x86_64-windows-0.15.2.zip'
-            $expected = '3a0ed1e8799a2f8ce2a6e6290a9ff22e6906f8227865911fb7ddedc3cc14cb0c'
-            Invoke-WebRequest -Uri 'https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip' -OutFile $archive
-            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
-              throw 'Zig archive SHA-256 mismatch'
-            }
-            Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          $zig = Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-$env:ZIG_VER"
+          $zigExe = Join-Path $zig 'zig.exe'
+          $needDownload = -not (Test-Path $zigExe)
+          if (-not $needDownload -and ((Get-FileHash -LiteralPath $zigExe -Algorithm SHA256).Hash -ine $env:ZIG_COMPILER_SHA)) {
+            Write-Warning 'Cached zig.exe SHA-256 mismatch; purging corrupted cache and re-downloading toolchain'
+            Remove-Item -Recurse -Force -LiteralPath $zig
+            $needDownload = $true
           }
-          if ((& (Join-Path $zig 'zig.exe') version) -ne '0.15.2') {
+          if ($needDownload) {
+            $archive = Join-Path $env:RUNNER_TEMP "zig-x86_64-windows-$env:ZIG_VER.zip"
+            Invoke-WebRequest -Uri "https://ziglang.org/download/$env:ZIG_VER/zig-x86_64-windows-$env:ZIG_VER.zip" -OutFile $archive
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $env:ZIG_ARCHIVE_SHA) {
+              throw 'Zig archive SHA-256 mismatch against toolchain.json'
+            }
+            Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP -Force
+          }
+          if ((Get-FileHash -LiteralPath $zigExe -Algorithm SHA256).Hash -ine $env:ZIG_COMPILER_SHA) {
+            throw 'zig.exe SHA-256 mismatch against toolchain.json'
+          }
+          if ((& $zigExe version) -ne $env:ZIG_VER) {
             throw 'Unexpected Zig version'
           }
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $zig
 
-      - name: Run fail-fast static source and documentation gate
-        run: zig build source-check --summary all
-
-      - name: Run full headless CI gate (build, unit tests, worker-lifecycle, standalone tools)
-        run: zig build ci -Dskip-source-check=true --summary all
-
-      - name: Smoke-verify focused check runner (source-gate + domain-unit)
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'check-smoke'
-          if (Test-Path $out) { Remove-Item -Recurse -Force $out }
-          zig build check -Dtest-case=domain-unit -Dtest-optimize=Debug "-Dtest-results=$out" --summary all
+      - name: Run full headless CI gate (ReleaseSafe app/tools build, Debug unit tests with leak detection)
+        run: zig build ci -Doptimize=ReleaseSafe -Dtest-optimize=Debug --summary all

@@ -26,14 +26,6 @@ pub const Browser = enum {
         return if (self == .msedge) "msedge.dll" else "chrome.dll";
     }
 
-    pub fn label(self: Browser) []const u8 {
-        return switch (self) {
-            .chrome => "Chrome",
-            .msedge => "Edge",
-            .brave => "Brave",
-        };
-    }
-
     fn installation(self: Browser) []const u8 {
         return switch (self) {
             .chrome => "Google/Chrome/Application",

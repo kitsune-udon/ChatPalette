@@ -1,13 +1,13 @@
 const std = @import("std");
 const windows = std.os.windows;
-const win32 = @import("win32.zig");
+const abi = @import("win_abi_core");
 
 const digest_len = std.crypto.hash.sha2.Sha256.digest_length;
 pub const Digest = [digest_len]u8;
 pub const HexDigest = [digest_len * 2]u8;
 
-const MoveFileExW = win32.MoveFileExW;
-const QueryFullProcessImageNameW = win32.QueryFullProcessImageNameW;
+const MoveFileExW = windows.kernel32.MoveFileExW;
+const QueryFullProcessImageNameW = abi.QueryFullProcessImageNameW;
 
 pub fn queryProcessImageW(allocator: std.mem.Allocator, process: windows.HANDLE) ![:0]u16 {
     var stack_buf: [1024]u16 = undefined;
@@ -33,12 +33,6 @@ pub fn hex(bytes: Digest) HexDigest {
     return std.fmt.bytesToHex(bytes, .lower);
 }
 
-pub fn validHexDigest(value: []const u8) bool {
-    if (value.len != 64) return false;
-    for (value) |byte| if (!std.ascii.isHex(byte)) return false;
-    return true;
-}
-
 pub fn parseHexDigest(value: []const u8) !Digest {
     if (value.len != 64) return error.InvalidHexDigest;
     var parsed: Digest = undefined;
@@ -59,65 +53,127 @@ pub const SealedFile = struct {
         return .{ .path = absolute, .handle = handle, .digest = try fileDigest(handle) };
     }
 
-    pub fn verifyUnchanged(self: SealedFile) !void {
+    /// Opens `path` immutably and cryptographically verifies its SHA-256 digest on the open immutable
+    /// handle against `known_digest` (and `expected_size`), eliminating any close-to-reopen TOCTOU gap.
+    pub fn openWithKnownDigest(allocator: std.mem.Allocator, path: []const u8, known_digest: Digest, expected_size: u64) !SealedFile {
+        const absolute = try std.fs.cwd().realpathAlloc(allocator, path);
+        errdefer allocator.free(absolute);
+        const handle = try openImmutable(allocator, absolute);
+        errdefer handle.close();
+        if (try handle.getEndPos() != expected_size) return error.CopiedFileDigestMismatch;
+        const actual = try fileDigest(handle);
+        if (!std.mem.eql(u8, &actual, &known_digest)) return error.CopiedFileDigestMismatch;
+        return .{ .path = absolute, .handle = handle, .digest = known_digest };
+    }
+
+    pub const OpenedContent = struct {
+        sealed: SealedFile,
+        bytes: []u8,
+    };
+
+    /// Opens `path` immutably, reads all bytes up to `max_bytes`, and computes SHA-256 in one single pass.
+    pub fn openAndRead(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) !OpenedContent {
+        const absolute = try std.fs.cwd().realpathAlloc(allocator, path);
+        errdefer allocator.free(absolute);
+        const handle = try openImmutable(allocator, absolute);
+        errdefer handle.close();
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var state = std.crypto.hash.sha2.Sha256.init(.{});
+        var chunk: [16 * 1024]u8 = undefined;
+        while (true) {
+            const n = try handle.read(&chunk);
+            if (n == 0) break;
+            if (out.items.len + n > max_bytes) return error.StreamTooLong;
+            state.update(chunk[0..n]);
+            try out.appendSlice(allocator, chunk[0..n]);
+        }
+        return .{
+            .sealed = .{ .path = absolute, .handle = handle, .digest = state.finalResult() },
+            .bytes = try out.toOwnedSlice(allocator),
+        };
+    }
+
+    pub fn verifyUnchanged(self: SealedFile, mismatch_err: ?anyerror) !void {
         try self.handle.seekTo(0);
         const after = try fileDigest(self.handle);
-        if (!std.mem.eql(u8, &self.digest, &after)) return error.ImmutableFileChanged;
+        if (!std.mem.eql(u8, &self.digest, &after)) return mismatch_err orelse error.ImmutableFileChanged;
     }
 
-    pub fn verifyUnchangedOr(self: SealedFile, mismatch_err: anyerror) !void {
-        self.verifyUnchanged() catch |err|
-            return if (err == error.ImmutableFileChanged) mismatch_err else err;
-    }
-
-    fn copyToFile(self: SealedFile, dir: std.fs.Dir, name: []const u8) !void {
-        const target = try dir.createFile(name, .{ .exclusive = true });
+    fn streamCopy(src: std.fs.File, dst_dir: std.fs.Dir, dst_name: []const u8) !u64 {
+        const target = try dst_dir.createFile(dst_name, .{ .exclusive = true });
+        errdefer dst_dir.deleteFile(dst_name) catch {};
         defer target.close();
-        try self.handle.seekTo(0);
-        var buffer: [16 * 1024]u8 = undefined;
+        var buffer: [64 * 1024]u8 = undefined;
+        var total_bytes: u64 = 0;
         while (true) {
-            const n = try self.handle.read(&buffer);
+            const n = try src.read(&buffer);
             if (n == 0) break;
+            total_bytes += n;
             try target.writeAll(buffer[0..n]);
         }
         try target.sync();
+        return total_bytes;
     }
 
-    pub fn copyVerified(self: SealedFile, dir: std.fs.Dir, name: []const u8) !void {
-        try self.copyToFile(dir, name);
-        const copied = try readDigest(dir, name);
-        if (!std.mem.eql(u8, &copied, &self.digest)) return error.CopiedFileDigestMismatch;
-    }
-
-    pub fn copyVerifiedOr(self: SealedFile, dir: std.fs.Dir, name: []const u8, mismatch_err: anyerror) !void {
-        self.copyVerified(dir, name) catch |err|
-            return if (err == error.CopiedFileDigestMismatch) mismatch_err else err;
-    }
-
-    /// Copy the file into `dir/name`, lock the copy read-only, and verify its digest in one pass.
-    pub fn copyVerifiedSealed(self: SealedFile, allocator: std.mem.Allocator, dir: std.fs.Dir, dir_path: []const u8, name: []const u8) !SealedFile {
-        try self.copyToFile(dir, name);
-        const destination = try std.fs.path.join(allocator, &.{ dir_path, name });
-        defer allocator.free(destination);
-        const sealed = try SealedFile.open(allocator, destination);
-        errdefer {
-            sealed.close();
-            allocator.free(sealed.path);
+    /// Streams `src_dir/src_name` into `dst_dir/dst_name`, then seals the synced destination
+    /// with an immutable `FILE_SHARE_READ` handle and verifies its SHA-256 against `expected` if supplied.
+    pub fn copyFromDirSealed(
+        allocator: std.mem.Allocator,
+        src_dir: std.fs.Dir,
+        src_name: []const u8,
+        dst_dir: std.fs.Dir,
+        dst_dir_path: []const u8,
+        dst_name: []const u8,
+        expected: ?Digest,
+        mismatch_err: anyerror,
+    ) !SealedFile {
+        const written = blk: {
+            const src = try src_dir.openFile(src_name, .{});
+            defer src.close();
+            break :blk try streamCopy(src, dst_dir, dst_name);
+        };
+        errdefer dst_dir.deleteFile(dst_name) catch {};
+        const dst_full = try std.fs.path.join(allocator, &.{ dst_dir_path, dst_name });
+        defer allocator.free(dst_full);
+        if (expected) |exp| {
+            return SealedFile.openWithKnownDigest(allocator, dst_full, exp, written) catch |err|
+                return if (err == error.CopiedFileDigestMismatch) mismatch_err else err;
         }
-        if (!std.mem.eql(u8, &sealed.digest, &self.digest)) return error.CopiedFileDigestMismatch;
-        return sealed;
+        return SealedFile.open(allocator, dst_full);
     }
 
-    pub fn copyVerifiedSealedOr(
+    fn copyToFile(self: SealedFile, dir: std.fs.Dir, name: []const u8) !u64 {
+        try self.handle.seekTo(0);
+        return streamCopy(self.handle, dir, name);
+    }
+
+    pub fn copyVerified(self: SealedFile, dir: std.fs.Dir, name: []const u8, mismatch_err: ?anyerror) !void {
+        const written = try self.copyToFile(dir, name);
+        errdefer dir.deleteFile(name) catch {};
+        const copied = try dir.openFile(name, .{});
+        defer copied.close();
+        if (try copied.getEndPos() != written) return mismatch_err orelse error.CopiedFileDigestMismatch;
+        const actual = try fileDigest(copied);
+        if (!std.mem.eql(u8, &actual, &self.digest)) return mismatch_err orelse error.CopiedFileDigestMismatch;
+    }
+
+    /// Copies the immutable source into `dir/name` and seals the synced destination with an
+    /// immutable `FILE_SHARE_READ` handle cryptographically verified against `self.digest`.
+    pub fn copyVerifiedSealed(
         self: SealedFile,
         allocator: std.mem.Allocator,
         dir: std.fs.Dir,
         dir_path: []const u8,
         name: []const u8,
-        mismatch_err: anyerror,
+        mismatch_err: ?anyerror,
     ) !SealedFile {
-        return self.copyVerifiedSealed(allocator, dir, dir_path, name) catch |err|
-            return if (err == error.CopiedFileDigestMismatch) mismatch_err else err;
+        const written = try self.copyToFile(dir, name);
+        errdefer dir.deleteFile(name) catch {};
+        const destination = try std.fs.path.join(allocator, &.{ dir_path, name });
+        defer allocator.free(destination);
+        return SealedFile.openWithKnownDigest(allocator, destination, self.digest, written) catch |err|
+            return if (err == error.CopiedFileDigestMismatch) (mismatch_err orelse err) else err;
     }
 
     pub fn close(self: SealedFile) void {
@@ -125,37 +181,9 @@ pub const SealedFile = struct {
     }
 };
 
-/// Recursively copies `source` into `destination`.
-/// When non-null, `skip_entry` filters direct children of `source` only (not nested subdirectories).
-pub fn copyTree(
-    source: std.fs.Dir,
-    destination: std.fs.Dir,
-    context: anytype,
-    comptime skip_entry: ?fn (@TypeOf(context), []const u8) bool,
-) !void {
-    var iterator = source.iterate();
-    while (try iterator.next()) |entry| {
-        if (skip_entry) |skip| {
-            if (skip(context, entry.name)) continue;
-        }
-        switch (entry.kind) {
-            .file => try source.copyFile(entry.name, destination, entry.name, .{}),
-            .directory => {
-                var nested = try source.openDir(entry.name, .{ .no_follow = true, .iterate = true });
-                defer nested.close();
-                try destination.makeDir(entry.name);
-                var local = try destination.openDir(entry.name, .{ .no_follow = true });
-                defer local.close();
-                try copyTree(nested, local, {}, null);
-            },
-            else => return error.UnexpectedTreeEntry,
-        }
-    }
-}
-
 pub fn fileDigest(file: std.fs.File) !Digest {
     var state = std.crypto.hash.sha2.Sha256.init(.{});
-    var buffer: [16 * 1024]u8 = undefined;
+    var buffer: [64 * 1024]u8 = undefined;
     while (true) {
         const size = try file.read(&buffer);
         if (size == 0) break;
@@ -170,9 +198,13 @@ pub fn readDigest(dir: std.fs.Dir, path: []const u8) !Digest {
     return fileDigest(file);
 }
 
+/// Converts a Windows path to a NUL-terminated UTF-16LE extended-length path (`\\?\...`
+/// or `\\?\UNC\...`) via the shared `win_abi_core.toExtendedWinPathW` helper.
+pub const toExtendedWinPathW = abi.toExtendedWinPathW;
+
 /// The retained handle denies writes and replacement by another process during examination.
 pub fn openImmutable(allocator: std.mem.Allocator, absolute_path: []const u8) !std.fs.File {
-    const path = try std.unicode.utf8ToUtf16LeAllocZ(allocator, absolute_path);
+    const path = try toExtendedWinPathW(allocator, absolute_path);
     defer allocator.free(path);
     const handle = windows.kernel32.CreateFileW(
         path.ptr,
@@ -201,6 +233,7 @@ pub fn printStdout(comptime format: []const u8, args: anytype) !void {
 
 pub fn writeNew(dir: std.fs.Dir, path: []const u8, bytes: []const u8) !void {
     const file = try dir.createFile(path, .{ .exclusive = true });
+    errdefer dir.deleteFile(path) catch {};
     defer file.close();
     try file.writeAll(bytes);
     try file.sync();
@@ -241,8 +274,20 @@ pub fn prepareNewOutputPath(allocator: std.mem.Allocator, output: []const u8) !O
     return .{ .absolute = absolute, .parent = parent };
 }
 
+pub const RetryPolicy = struct {
+    max_attempts: usize,
+    delay_ms: u32,
+
+    /// Production Windows Defender scan / handle-close retry window (40 × 50ms = 2s).
+    pub const default_defender: RetryPolicy = .{ .max_attempts = 40, .delay_ms = 50 };
+    /// Deterministic single-attempt policy for negative unit tests (zero sleep).
+    pub const immediate: RetryPolicy = .{ .max_attempts = 1, .delay_ms = 0 };
+};
+
 pub fn newDirectory(allocator: std.mem.Allocator, parent: []const u8, prefix: []const u8) ![]u8 {
-    var random: [16]u8 = undefined;
+    // 8-byte CSPRNG (16 lowercase hex chars) saves 16 chars of MAX_PATH headroom while
+    // `makeDir` fails exclusively on collision.
+    var random: [8]u8 = undefined;
     std.crypto.random.bytes(&random);
     const encoded = std.fmt.bytesToHex(random, .lower);
     const name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, encoded });
@@ -255,22 +300,27 @@ pub fn newDirectory(allocator: std.mem.Allocator, parent: []const u8, prefix: []
 
 /// Windows refuses to replace an existing destination when MOVEFILE_REPLACE_EXISTING is absent.
 pub fn publish(allocator: std.mem.Allocator, source: []const u8, destination: []const u8) !void {
-    const source_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, source);
+    return publishWithPolicy(allocator, source, destination, .default_defender);
+}
+
+pub fn publishWithPolicy(allocator: std.mem.Allocator, source: []const u8, destination: []const u8, policy: RetryPolicy) !void {
+    const source_w = try toExtendedWinPathW(allocator, source);
     defer allocator.free(source_w);
-    const destination_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, destination);
+    const destination_w = try toExtendedWinPathW(allocator, destination);
     defer allocator.free(destination_w);
-    for (0..5) |attempt| {
+    const attempts = @max(@as(usize, 1), policy.max_attempts);
+    for (0..attempts) |attempt| {
         if (MoveFileExW(source_w.ptr, destination_w.ptr, windows.MOVEFILE_WRITE_THROUGH) != 0) return;
         const cause = windows.GetLastError();
         switch (cause) {
             .ALREADY_EXISTS, .FILE_EXISTS => return error.OutputExists,
             .SHARING_VIOLATION, .ACCESS_DENIED => {
-                // Windows can briefly hold a newly created executable for scanning.
+                // Windows Defender can briefly hold a newly created executable for scanning (up to ~2s).
                 if (std.fs.cwd().access(destination, .{})) |_| {
                     return error.OutputExists;
                 } else |_| {}
-                if (attempt < 4) {
-                    std.Thread.sleep(50 * std.time.ns_per_ms);
+                if (attempt + 1 < attempts) {
+                    if (policy.delay_ms != 0) std.Thread.sleep(@as(u64, policy.delay_ms) * std.time.ns_per_ms);
                     continue;
                 }
             },
@@ -282,15 +332,14 @@ pub fn publish(allocator: std.mem.Allocator, source: []const u8, destination: []
     unreachable;
 }
 
-test "hex digest helpers validate and parse 64-char hex strings" {
+test "hex digest helpers parse 64-char hex strings" {
     const t = std.testing;
     const sample = digest("chatpalette");
     const encoded = hex(sample);
-    try t.expect(validHexDigest(&encoded));
-    try t.expect(!validHexDigest(encoded[0..63]));
-    try t.expect(!validHexDigest("z" ** 64));
     const parsed = try parseHexDigest(&encoded);
     try t.expectEqualSlices(u8, &sample, &parsed);
+    try t.expectError(error.InvalidHexDigest, parseHexDigest(encoded[0..63]));
+    try t.expectError(error.InvalidHexDigest, parseHexDigest("z" ** 64));
     try t.expectError(error.InvalidHexDigest, parseHexDigest("not-a-digest"));
 }
 
@@ -318,12 +367,21 @@ test "prepareNewOutputPath and SealedFile error-mapping helpers work cleanly" {
         sealed.close();
         t.allocator.free(sealed.path);
     }
-    try sealed.verifyUnchangedOr(error.CustomMismatch);
-    try sealed.copyVerifiedOr(tmp.dir, "copy1.txt", error.CustomMismatch);
-    const copy2 = try sealed.copyVerifiedSealedOr(t.allocator, tmp.dir, root, "copy2.txt", error.CustomMismatch);
+    try sealed.verifyUnchanged(error.CustomMismatch);
+    try sealed.copyVerified(tmp.dir, "copy1.txt", error.CustomMismatch);
+    const copy2 = try sealed.copyVerifiedSealed(t.allocator, tmp.dir, root, "copy2.txt", error.CustomMismatch);
     defer {
         copy2.close();
         t.allocator.free(copy2.path);
     }
     try t.expectEqual(sealed.digest, copy2.digest);
+
+    // If SealedFile.copyVerified fails with digest mismatch, errdefer closes and removes the partial file.
+    var mismatched = sealed;
+    mismatched.digest[0] ^= 0xff;
+    try t.expectError(error.CopiedFileDigestMismatch, mismatched.copyVerified(tmp.dir, "partial.txt", null));
+    try t.expectError(error.FileNotFound, tmp.dir.access("partial.txt", .{}));
+
+    // openWithKnownDigest must reject same-size content with a different SHA-256 (zero TOCTOU trust).
+    try t.expectError(error.CopiedFileDigestMismatch, SealedFile.openWithKnownDigest(t.allocator, existing_path, mismatched.digest, "locked".len));
 }

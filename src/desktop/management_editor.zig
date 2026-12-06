@@ -2,11 +2,9 @@ const std = @import("std");
 const storage = @import("storage");
 const shortcuts = @import("shortcuts.zig");
 const host_bridge = @import("host_bridge.zig");
-const interaction = @import("interaction_state.zig");
 const windows = @import("desktop_win");
-const support_document = @import("support_document.zig");
 const viewport = @import("viewport.zig");
-const layout_ui = @import("layout.zig");
+const layout_ui = @import("desktop_core").layout;
 const window_shell = @import("window_shell.zig");
 const WindowShell = window_shell.WindowShell;
 const NoticeBanner = window_shell.NoticeBanner;
@@ -18,86 +16,15 @@ pub const class_name = @import("ui_contract").management_editor_class;
 
 pub const Mode = enum { add_item, edit_item, move_item, add_profile, rename_profile, link_profile };
 const ScopeChoice = struct { id: []const u8, name: []const u8 };
-pub const ParentRestore = struct { parent: win.HWND, generation: u64 };
+pub const ParentRestore = window_shell.ParentRestore;
 
 /// Storage handles shared between `Management` and `Editor`.
 pub const StorageContext = struct {
     db: *storage.Store,
     snapshot: *storage.Snapshot,
-    history: *storage.LibraryHistory,
-};
-
-/// Callback interface implemented by `Management`, eliminating the circular import
-/// between `management.zig` and `management_editor.zig`.
-/// Read-only state pointers live directly on `EditorHost`; `VTable` carries only behavior callbacks.
-pub const EditorHost = struct {
-    ctx: *anyopaque,
-    storage: StorageContext,
-    window_ptr: *const win.HWND,
-    host_sink: ?host_bridge.ManagementSink,
-    loop_scope: *const interaction.LoopScope,
-    editing_ptr: *const ?[]u8,
-    selection_ptr: *const ?[]u8,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        editAllowed: *const fn (*anyopaque) bool,
-        slotOwner: *const fn (*anyopaque, u8) ?*const storage.Item,
-        updateActions: *const fn (*anyopaque) void,
-        confirm: *const fn (*anyopaque, win.HWND, [:0]const u16, [:0]const u16) bool,
-        showError: *const fn (*anyopaque, anyerror) void,
-        noteParentRestoreNeeded: *const fn (*anyopaque, ParentRestore) void,
-        onEditorFocusReturned: *const fn (*anyopaque) void,
-        onEditorCommitted: *const fn (*anyopaque, ?[]const u8, []const u8, bool) void,
-        onEditorCancelled: *const fn (*anyopaque, bool) void,
-    };
-
-    fn window(self: EditorHost) win.HWND {
-        return self.window_ptr.*;
-    }
-    fn hostSink(self: EditorHost) ?host_bridge.ManagementSink {
-        return self.host_sink;
-    }
-    fn isConfirming(self: EditorHost) bool {
-        return self.loop_scope.isConfirming();
-    }
-    fn editAllowed(self: EditorHost) bool {
-        return self.vtable.editAllowed(self.ctx);
-    }
-    fn editingId(self: EditorHost) []const u8 {
-        return self.editing_ptr.* orelse "";
-    }
-    fn selection(self: EditorHost) ?[]const u8 {
-        return self.selection_ptr.*;
-    }
-    fn slotOwner(self: EditorHost, slot: u8) ?*const storage.Item {
-        return self.vtable.slotOwner(self.ctx, slot);
-    }
-    fn updateActions(self: EditorHost) void {
-        self.vtable.updateActions(self.ctx);
-    }
-    fn confirm(self: EditorHost, owner: win.HWND, message: [:0]const u16, title: [:0]const u16) bool {
-        return self.vtable.confirm(self.ctx, owner, message, title);
-    }
-    fn showError(self: EditorHost, err: anyerror) void {
-        self.vtable.showError(self.ctx, err);
-    }
-    fn noteParentRestoreNeeded(self: EditorHost, request: ParentRestore) void {
-        self.vtable.noteParentRestoreNeeded(self.ctx, request);
-    }
-    fn onEditorFocusReturned(self: EditorHost) void {
-        self.vtable.onEditorFocusReturned(self.ctx);
-    }
-    fn onEditorCommitted(self: EditorHost, editing_scope: ?[]const u8, sel: []const u8, return_to_palette: bool) void {
-        self.vtable.onEditorCommitted(self.ctx, editing_scope, sel, return_to_palette);
-    }
-    fn onEditorCancelled(self: EditorHost, return_to_palette: bool) void {
-        self.vtable.onEditorCancelled(self.ctx, return_to_palette);
-    }
 };
 
 pub const ChannelRequest = struct {
-    failure: ?anyerror = null,
     author: ?[]const u8 = null,
     channel: ?[]const u8 = null,
     target: usize = 0,
@@ -106,85 +33,208 @@ pub const ChannelRequest = struct {
 
 pub const Id = @import("ui_contract").EditorId;
 
-pub const EditorLifecycle = enum {
-    idle,
-    opening,
-    opening_cancel_pending,
-    saving,
+/// Mode-specific controls and metadata represented as a closed tagged union,
+/// eliminating 20+ mutually-exclusive nullable fields and unchecked `.?` unwraps.
+pub const Form = union(enum) {
+    item_form: struct {
+        is_edit: bool,
+        id: []const u8 = "",
+        original_name: []const u8 = "",
+        original_text: []const u8 = "",
+        original_slot: u8 = 0,
+        name_label: win.HWND = null,
+        name: win.HWND = null,
+        body_label: win.HWND = null,
+        text: win.HWND = null,
+        choice_label: win.HWND = null,
+        choice: win.HWND = null,
+    },
+    move_item: struct {
+        id: []const u8 = "",
+        original_name: []const u8 = "",
+        scopes: []const ScopeChoice = &.{},
+        choice_label: win.HWND = null,
+        choice: win.HWND = null,
+    },
+    profile_name: struct {
+        is_rename: bool,
+        original_name: []const u8 = "",
+        name_label: win.HWND = null,
+        name: win.HWND = null,
+    },
+    link_profile: struct {
+        original_name: []const u8 = "",
+        channel: []const u8 = "",
+        browser_target: usize = 0,
+        browser_pid: u32 = 0,
+        scopes: []const ScopeChoice = &.{},
+        choice_label: win.HWND = null,
+        choice: win.HWND = null,
+        name_label: win.HWND = null,
+        name: win.HWND = null,
+        details: win.HWND = null,
+    },
+};
 
-    pub fn isOpening(self: EditorLifecycle) bool {
-        return self == .opening or self == .opening_cancel_pending;
+/// Single tagged action union replacing the 15-method `EditorHost.Ops` VTable between
+/// `management_editor.zig` and `management.zig`.
+pub const EditorAction = union(enum) {
+    is_confirming,
+    edit_allowed,
+    confirm: struct { owner: win.HWND, message: [:0]const u16, title: [:0]const u16 },
+    update_actions,
+    show_error: anyerror,
+    parent_restore_needed: ParentRestore,
+    cancelled: bool,
+    focus_returned,
+    committed: struct {
+        editing_scope: ?[]const u8,
+        selection: []const u8,
+        preserve_selection_if_same_scope: bool = false,
+        return_to_palette: bool,
+    },
+};
+
+/// Slim non-cyclic bridge breaking `management.zig` <-> `management_editor.zig` without a 15-method VTable.
+pub const EditorHost = struct {
+    ctx: *anyopaque,
+    parent: win.HWND = null,
+    storage: ?StorageContext = null,
+    host_port: ?host_bridge.HostPort = null,
+    dispatch: *const fn (*anyopaque, EditorAction) bool,
+
+    pub fn send(self: EditorHost, action: EditorAction) void {
+        _ = self.dispatch(self.ctx, action);
     }
 
-    pub fn isSaving(self: EditorLifecycle) bool {
-        return self == .saving;
+    pub fn query(self: EditorHost, action: EditorAction) bool {
+        return self.dispatch(self.ctx, action);
     }
 };
 
-pub const Editor = struct {
-    host: ?EditorHost = null,
-    lifecycle: EditorLifecycle = .idle,
-    generation: u64 = 0,
-    window: win.HWND = null,
+pub const OpenEditor = struct {
+    host: EditorHost,
     shell: WindowShell = .{},
-    mode: Mode = .add_item,
-    arena: std.heap.ArenaAllocator = undefined,
-    arena_initialized: bool = false,
+    arena: std.heap.ArenaAllocator,
     origin: []const u8 = "",
-    id: []const u8 = "",
-    original_name: []const u8 = "",
-    original_text: []const u8 = "",
-    original_slot: u8 = 0,
-    channel: []const u8 = "",
-    browser_target: usize = 0,
-    browser_pid: u32 = 0,
-    scopes: []const ScopeChoice = &.{},
-    name: win.HWND = null,
-    text: win.HWND = null,
-    choice: win.HWND = null,
-    name_label: win.HWND = null,
-    choice_label: win.HWND = null,
-    body_label: win.HWND = null,
+    form: Form,
     heading: win.HWND = null,
-    details: win.HWND = null,
     status: win.HWND = null,
     status_banner: NoticeBanner = .{},
-    status_buf: [256]u8 = undefined,
     save_button: win.HWND = null,
     cancel_button: win.HWND = null,
     owner: windows.ModalOwner = .{},
     return_to_palette: bool = false,
+    host_notified_open: bool = false,
+
+    pub fn nameHwnd(self: *const OpenEditor) win.HWND {
+        return switch (self.form) {
+            .item_form => |f| f.name,
+            .profile_name => |f| f.name,
+            .link_profile => |f| f.name,
+            .move_item => null,
+        };
+    }
+
+    pub fn textHwnd(self: *const OpenEditor) win.HWND {
+        return switch (self.form) {
+            .item_form => |f| f.text,
+            else => null,
+        };
+    }
+
+    pub fn choiceHwnd(self: *const OpenEditor) win.HWND {
+        return switch (self.form) {
+            .item_form => |f| f.choice,
+            .move_item => |f| f.choice,
+            .link_profile => |f| f.choice,
+            .profile_name => null,
+        };
+    }
+
+    pub fn detailsHwnd(self: *const OpenEditor) win.HWND {
+        return switch (self.form) {
+            .link_profile => |f| f.details,
+            else => null,
+        };
+    }
+};
+
+pub const Editor = struct {
+    lifecycle: window_shell.ParentLockedLifecycle = .{},
+    editor: ?*OpenEditor = null,
+
+    pub fn hwnd(self: *const Editor) win.HWND {
+        return self.lifecycle.window;
+    }
+
+    pub fn isActive(self: *const Editor) bool {
+        return self.lifecycle.isActive();
+    }
 
     pub fn isOpening(self: *const Editor) bool {
         return self.lifecycle.isOpening();
     }
 
     pub fn isSaving(self: *const Editor) bool {
-        return self.lifecycle.isSaving();
+        return self.lifecycle.isBusy();
     }
 
-    fn resetWindowState(self: *Editor) void {
-        const preserved_lifecycle = self.lifecycle;
-        const preserved_host = if (preserved_lifecycle != .idle) self.host else null;
-        const preserved_generation = self.generation;
-        self.* = .{
-            .host = preserved_host,
-            .lifecycle = preserved_lifecycle,
-            .generation = preserved_generation,
+    fn beginSaving(self: *Editor) bool {
+        return self.lifecycle.beginBusy();
+    }
+
+    fn endSaving(self: *Editor, expected_gen: u64) bool {
+        return self.lifecycle.endBusy(expected_gen);
+    }
+
+    pub fn openEditor(self: *Editor) ?*OpenEditor {
+        return self.editor;
+    }
+
+    pub fn openEditorConst(self: *const Editor) ?*const OpenEditor {
+        return self.editor;
+    }
+
+    pub fn setOpeningForTest(self: *Editor, opening: bool) void {
+        if (!@import("builtin").is_test) @compileError("test-only");
+        if (opening) {
+            std.debug.assert(!self.lifecycle.isActive() and self.editor == null);
+            _ = self.lifecycle.beginOpen();
+        } else {
+            if (self.lifecycle.isOpening() and self.editor == null) {
+                self.lifecycle.markClosed();
+            }
+        }
+    }
+
+    pub fn enterSavingForTest(self: *Editor) void {
+        if (!@import("builtin").is_test) @compileError("test-only");
+        std.debug.assert(self.editor != null and self.beginSaving());
+    }
+
+    pub fn filterMessageForRoot(self: *Editor, root: win.HWND, message: *win.MSG) bool {
+        const ed = self.openEditor() orelse return false;
+        return ed.shell.filterMessageForRoot(self.lifecycle.window, root, message, false, self, false, window_shell.thunk0(Editor, Editor.resize));
+    }
+
+    fn roleEntries(ed: *const OpenEditor) [3]window_shell.RoleEntry {
+        return .{
+            .{ .hwnd = ed.heading, .role = .heading },
+            .{ .hwnd = ed.detailsHwnd(), .role = .caption_muted },
+            .{ .hwnd = ed.status, .role = .caption_alert },
         };
     }
 
-    fn applyFonts(self: *Editor) void {
-        self.shell.font.applyHierarchy(self.window, &.{self.heading}, &.{ self.status, self.details });
-    }
-
-    fn applyFontsErased(ctx: *anyopaque) void {
-        @as(*Editor, @ptrCast(@alignCast(ctx))).applyFonts();
+    fn roleEntriesForHooks(self: *const Editor) ?[3]window_shell.RoleEntry {
+        const ed = self.openEditorConst() orelse return null;
+        return roleEntries(ed);
     }
 
     pub fn setStatus(self: *Editor, message: []const u8) void {
-        if (self.status == null) return;
-        if (self.status_banner.setCached(&self.status_buf, self.status, message, true)) self.resize();
+        const ed = self.openEditor() orelse return;
+        if (ed.status == null) return;
+        if (ed.status_banner.set(ed.status, message, true)) self.resize();
     }
 
     pub fn openAt(self: *Editor, host: EditorHost, mode: Mode, initial: ?storage.Item, origin: []const u8) !void {
@@ -196,22 +246,33 @@ pub const Editor = struct {
     }
 
     fn openPrepared(self: *Editor, host: EditorHost, mode: Mode, initial: ?storage.Item, origin: []const u8, pre_resolved: ?*const ChannelRequest, return_to_palette: bool) !void {
-        if (self.lifecycle.isOpening()) return;
-        if (self.window != null) {
-            windows.recallOwnedWindow(self.window);
+        if (self.isOpening()) return;
+        if (self.lifecycle.window != null) {
+            windows.recallOwnedWindow(self.lifecycle.window);
             return;
         }
-        if (host.isConfirming()) {
-            windows.recallOwnedWindow(host.window());
+        if (host.query(.is_confirming)) {
+            windows.recallOwnedWindow(host.parent);
             return;
         }
-        self.host = host;
-        self.lifecycle = .opening;
+        const open_gen = self.lifecycle.beginOpen();
         defer {
-            const cancelled = self.lifecycle == .opening_cancel_pending;
-            self.lifecycle = .idle;
-            if (cancelled) self.close();
-            if (cancelled or mode == .link_profile) host.updateActions();
+            if (self.lifecycle.generation == open_gen and self.lifecycle.isOpening()) {
+                const cancelled = self.lifecycle.isCancelPending();
+                self.lifecycle.cancel_pending = false;
+                if (self.editor != null and self.lifecycle.window != null) {
+                    if (cancelled) {
+                        self.close();
+                    } else {
+                        _ = self.lifecycle.markOpen(open_gen);
+                    }
+                } else {
+                    self.lifecycle.markClosed();
+                }
+                if (cancelled or mode == .link_profile) host.send(.update_actions);
+            } else if (!self.lifecycle.isActive() and mode == .link_profile) {
+                host.send(.update_actions);
+            }
         }
         var draft_arena = std.heap.ArenaAllocator.init(allocator);
         var arena_transferred = false;
@@ -233,15 +294,14 @@ pub const Editor = struct {
             owned_text = try owned.dupe(u8, item.text);
             original_slot = item.slot;
         }
+        const st = host.storage orelse return error.ProfileMissing;
         if (mode == .rename_profile) {
-            const profile = host.storage.snapshot.data.findProfile(owned_origin) orelse return error.ProfileMissing;
+            const profile = st.snapshot.data.findProfile(owned_origin) orelse return error.ProfileMissing;
             owned_name = try owned.dupe(u8, profile.name);
         } else if (mode == .link_profile) {
-            const owner = host.window();
-            const generation = self.generation;
             const candidate = pre_resolved orelse return error.ChannelMissing;
-            if (!host.editAllowed() or host.window() != owner or self.generation != generation or self.lifecycle == .opening_cancel_pending) return;
-            if (owned_origin.len != 0 and host.storage.snapshot.data.findProfile(owned_origin) == null) return error.ProfileMissing;
+            if (!host.query(.edit_allowed) or self.lifecycle.generation != open_gen or self.lifecycle.isCancelPending()) return;
+            if (owned_origin.len != 0 and st.snapshot.data.findProfile(owned_origin) == null) return error.ProfileMissing;
             const channel = candidate.channel orelse return error.ChannelMissing;
             owned_channel = try owned.dupe(u8, channel);
             const author = candidate.author orelse "";
@@ -263,8 +323,35 @@ pub const Editor = struct {
             .link_profile => 392,
             else => 284,
         };
-        const parent = host.window();
-        var next_shell: WindowShell = .{};
+        const parent = host.parent;
+        const initial_form: Form = switch (mode) {
+            .add_item, .edit_item => .{ .item_form = .{
+                .is_edit = mode == .edit_item,
+                .id = owned_id,
+                .original_name = owned_name,
+                .original_text = owned_text,
+                .original_slot = original_slot,
+            } },
+            .move_item => .{ .move_item = .{
+                .id = owned_id,
+                .original_name = owned_name,
+            } },
+            .add_profile, .rename_profile => .{ .profile_name = .{
+                .is_rename = mode == .rename_profile,
+                .original_name = owned_name,
+            } },
+            .link_profile => .{ .link_profile = .{
+                .original_name = owned_name,
+                .channel = owned_channel,
+                .browser_target = browser_target,
+                .browser_pid = browser_pid,
+            } },
+        };
+        // Allocate `OpenEditor` BEFORE creating the HWND so OOM can never leak an unmanaged window.
+        const ed_ptr = try allocator.create(OpenEditor);
+        var ed_transferred = false;
+        errdefer if (!ed_transferred) allocator.destroy(ed_ptr);
+        var next_shell: WindowShell = .{ .host_port = host.host_port };
         errdefer next_shell.deinit();
         const created = next_shell.createOwnedDialog(
             class_name,
@@ -275,283 +362,264 @@ pub const Editor = struct {
             parent,
             self,
         ) catch |err| return if (err == error.CreateWindowFailed) error.CreateEditorWindow else err;
-        _ = win.SetPropW(created, windows.modal_dialog_property, created);
-        self.resetWindowState();
-        self.window = created;
-        self.shell = next_shell;
+        // Infallible ownership handoff immediately after HWND creation.
+        const notify_port = next_shell.host_port;
+        ed_ptr.* = .{
+            .host = host,
+            .shell = next_shell,
+            .arena = draft_arena,
+            .origin = owned_origin,
+            .form = initial_form,
+            .return_to_palette = return_to_palette,
+            .host_notified_open = notify_port != null,
+        };
+        self.editor = ed_ptr;
+        ed_transferred = true;
         next_shell = .{};
-        self.mode = mode;
-        self.arena = draft_arena;
-        self.arena_initialized = true;
         arena_transferred = true;
-        self.origin = owned_origin;
-        self.id = owned_id;
-        self.original_name = owned_name;
-        self.original_text = owned_text;
-        self.original_slot = original_slot;
-        self.channel = owned_channel;
-        self.browser_target = browser_target;
-        self.browser_pid = browser_pid;
-        self.return_to_palette = return_to_palette;
-        self.generation +%= 1;
-        const generation = self.generation;
+        self.lifecycle.window = created;
         const editor_window = created;
-        errdefer if (self.generation == generation and self.window == editor_window) self.close();
+        errdefer if (self.lifecycle.generation == open_gen and self.lifecycle.window == editor_window) self.close();
+        if (notify_port) |port| port.send(.{ .management_editor_state = .{ .open = true, .owner = parent } });
+        _ = win.SetPropW(created, windows.modal_dialog_property, created);
         try self.createControls(host);
-        if (self.lifecycle == .opening_cancel_pending) return;
-        self.applyFonts();
-        WindowShell.fitAndResizeOnce(self.window, parent, self, resizeErased);
-        if (self.generation != generation or self.window != editor_window) return;
-        self.owner.lockInPlace(parent);
-        if (self.generation != generation or self.window != editor_window) return;
-        _ = win.ShowWindow(editor_window, win.SW_SHOWNORMAL);
-        if (self.generation != generation or self.window != editor_window) return;
-        if (win.IsWindowVisible(editor_window) == 0) return error.ShowEditorWindow;
-        windows.bringToForeground(editor_window);
-        if (self.generation != generation or self.window != editor_window) return;
-        _ = win.SetFocus(switch (mode) {
-            .move_item, .link_profile => self.choice,
-            else => self.name,
+        if (self.editor == null or !self.lifecycle.isOpening() or self.lifecycle.isCancelPending()) return;
+        const ed_before = self.openEditor() orelse return;
+        window_shell.applyRoleFonts(ed_before.shell.font, editor_window, &roleEntries(ed_before), true);
+        if (!try window_shell.ModalDialogShell.presentLocked(
+            &self.lifecycle,
+            open_gen,
+            .{
+                .parent = parent,
+                .owner = &ed_before.owner,
+                .show_cmd = win.SW_SHOWNORMAL,
+                .show_err = error.ShowEditorWindow,
+            },
+            self,
+            Editor.resize,
+        )) return;
+        const ed_after = self.openEditor() orelse return;
+        _ = win.SetFocus(switch (ed_after.form) {
+            .move_item => |f| f.choice,
+            .link_profile => |f| f.choice,
+            .item_form => |f| f.name,
+            .profile_name => |f| f.name,
         });
     }
 
+    fn originSlotOwner(st: StorageContext, origin: []const u8, slot: u8) ?storage.Item {
+        const rows = st.snapshot.data.itemsFor(origin) catch return null;
+        const idx = storage.findItemSlot(rows, slot) orelse return null;
+        return rows[idx];
+    }
+
     fn createControls(self: *Editor, host: EditorHost) !void {
-        const parent = self.window;
-        self.heading = try viewport.createControl(parent, "STATIC", "", win.SS_NOPREFIX, null);
-        const profile = host.storage.snapshot.data.findProfile(self.origin);
+        const ed = self.openEditor() orelse return;
+        const st = host.storage orelse return error.ProfileMissing;
+        const parent = self.lifecycle.window;
+        ed.heading = try viewport.createControl(parent, "STATIC", "", win.SS_NOPREFIX, null);
+        const profile = st.snapshot.data.findProfile(ed.origin);
         const label = if (profile) |target| target.name else "共通の弾幕";
-        const heading = switch (self.mode) {
-            .add_item, .edit_item => label,
-            .move_item => self.original_name,
-            .link_profile => try std.fmt.allocPrint(self.arena.allocator(), "YouTubeのチャンネル：{s}", .{self.original_name}),
-            else => "パレットや管理画面に表示する配信者名を入力してください。",
+        var heading_buf: [512]u8 = undefined;
+        const heading = switch (ed.form) {
+            .item_form => label,
+            .move_item => |f| f.original_name,
+            .link_profile => |f| windows.fmtTruncate(&heading_buf, "YouTubeのチャンネル：{s}", .{f.original_name}),
+            .profile_name => "パレットや管理画面に表示する配信者名を入力してください。",
         };
-        windows.setText(self.heading, heading);
-        switch (self.mode) {
-            .add_item, .edit_item => {
-                self.name_label = try viewport.createControl(parent, "STATIC", "弾幕名", 0, null);
-                self.name = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.name);
-                self.body_label = try viewport.createControl(parent, "STATIC", "入力する本文（1行）", 0, null);
-                self.text = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.body);
-                self.choice_label = try viewport.createControl(parent, "STATIC", "ショートカット枠の割当", 0, null);
-                self.choice = try viewport.createControl(parent, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.choice);
-                windows.addComboChoice(self.choice, "割当なし") catch return error.ManagementChoices;
-                const prefs = host.storage.snapshot.data.preferences;
+        windows.setText(ed.heading, heading);
+        switch (ed.form) {
+            .item_form => |*f| {
+                f.name_label = try viewport.createControl(parent, "STATIC", "弾幕名", 0, null);
+                f.name = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.name);
+                f.body_label = try viewport.createControl(parent, "STATIC", "入力する本文（1行）", 0, null);
+                f.text = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.body);
+                f.choice_label = try viewport.createControl(parent, "STATIC", "ショートカット枠の割当", 0, null);
+                f.choice = try viewport.createControl(parent, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.choice);
+                windows.addComboChoice(f.choice, "割当なし") catch return error.ManagementChoices;
+                const prefs = st.snapshot.data.preferences;
                 var slot_names = [2][]const u8{ "未割当", "未割当" };
-                if (host.slotOwner(1)) |owner| slot_names[0] = owner.name;
-                if (host.slotOwner(2)) |owner| slot_names[1] = owner.name;
+                if (originSlotOwner(st, ed.origin, 1)) |owner| slot_names[0] = owner.name;
+                if (originSlotOwner(st, ed.origin, 2)) |owner| slot_names[1] = owner.name;
                 for (0..2) |i| {
                     var key_buffer: [48]u8 = undefined;
-                    const key = shortcuts.slotText(&key_buffer, prefs.shortcut_keys, self.origin.len != 0, @intCast(i + 1));
-                    const choice = try std.fmt.allocPrint(self.arena.allocator(), "{d}  {s} — {s}", .{ i + 1, key, slot_names[i] });
-                    windows.addComboChoice(self.choice, choice) catch return error.ManagementChoices;
+                    var choice_buf: [256]u8 = undefined;
+                    const key = shortcuts.slotText(&key_buffer, prefs.shortcut_keys, ed.origin.len != 0, @intCast(i + 1));
+                    const choice = windows.fmtTruncate(&choice_buf, "{d}  {s} — {s}", .{ i + 1, key, slot_names[i] });
+                    windows.addComboChoice(f.choice, choice) catch return error.ManagementChoices;
                 }
-                windows.setComboChoice(self.choice, self.original_slot);
+                windows.setComboChoice(f.choice, f.original_slot);
+                _ = win.SendMessageW(f.name, win.EM_LIMITTEXT, 16 * 1024 * 1024, 0);
+                windows.setText(f.name, f.original_name);
+                _ = win.SendMessageW(f.text, win.EM_LIMITTEXT, 16 * 1024 * 1024, 0);
+                windows.setText(f.text, f.original_text);
             },
-            .move_item => {
-                self.choice_label = try viewport.createControl(parent, "STATIC", "移動先の対象を選んでください（移動するとショートカット枠の割当は解除されます）。", 0, null);
-                self.choice = try viewport.createControl(parent, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.choice);
-                try self.fillScopes(host);
+            .move_item => |*f| {
+                f.choice_label = try viewport.createControl(parent, "STATIC", "移動先の対象を選んでください（移動するとショートカット枠の割当は解除されます）。", 0, null);
+                f.choice = try viewport.createControl(parent, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.choice);
+                f.scopes = try fillScopes(ed, host, f.choice, false, "");
             },
-            .add_profile, .rename_profile => {
-                self.name_label = try viewport.createControl(parent, "STATIC", "配信者名", 0, null);
-                self.name = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.name);
+            .profile_name => |*f| {
+                f.name_label = try viewport.createControl(parent, "STATIC", "配信者名", 0, null);
+                f.name = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.name);
+                _ = win.SendMessageW(f.name, win.EM_LIMITTEXT, 16 * 1024 * 1024, 0);
+                windows.setText(f.name, f.original_name);
             },
-            .link_profile => {
-                self.choice_label = try viewport.createControl(parent, "STATIC", "このチャンネルで自動選択する配信者", 0, null);
-                self.choice = try viewport.createControl(parent, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.choice);
-                try self.fillScopes(host);
-                self.name_label = try viewport.createControl(parent, "STATIC", "アプリ内で表示する名前", 0, null);
-                self.name = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.name);
-                self.details = try viewport.createControl(parent, "STATIC", "", win.SS_NOPREFIX, null);
+            .link_profile => |*f| {
+                f.choice_label = try viewport.createControl(parent, "STATIC", "このチャンネルで自動選択する配信者", 0, null);
+                f.choice = try viewport.createControl(parent, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.choice);
+                f.scopes = try fillScopes(ed, host, f.choice, true, f.channel);
+                f.name_label = try viewport.createControl(parent, "STATIC", "アプリ内で表示する名前", 0, null);
+                f.name = try viewport.createControl(parent, "EDIT", "", win.WS_TABSTOP | win.WS_BORDER | win.ES_AUTOHSCROLL, Id.name);
+                f.details = try viewport.createControl(parent, "STATIC", "", win.SS_NOPREFIX, null);
+                _ = win.SendMessageW(f.name, win.EM_LIMITTEXT, 16 * 1024 * 1024, 0);
+                windows.setText(f.name, f.original_name);
             },
         }
-        if (self.name != null) {
-            _ = win.SendMessageW(self.name, win.EM_LIMITTEXT, 16 * 1024 * 1024, 0);
-            windows.setText(self.name, self.original_name);
-        }
-        if (self.text != null) {
-            _ = win.SendMessageW(self.text, win.EM_LIMITTEXT, 16 * 1024 * 1024, 0);
-            windows.setText(self.text, self.original_text);
-        }
-        self.status = try viewport.createControlHidden(parent, "STATIC", "", 0, null);
-        self.status_banner = .{};
-        const save_label = switch (self.mode) {
+        ed.status = try viewport.createControlHidden(parent, "STATIC", "", 0, null);
+        ed.status_banner = .{};
+        const save_label = switch (ed.form) {
             .link_profile => wide("連携する"),
             .move_item => wide("移動"),
             else => wide("保存"),
         };
-        self.save_button = try viewport.createControlWide(parent, wide("BUTTON"), save_label, win.BS_DEFPUSHBUTTON | win.WS_TABSTOP, Id.confirm);
-        if (self.mode == .move_item and self.scopes.len == 0) {
-            _ = win.EnableWindow(self.save_button, 0);
-            _ = self.status_banner.setCached(&self.status_buf, self.status, "移動先がありません。先に配信者を追加してください。", true);
+        ed.save_button = try viewport.createControlWide(parent, wide("BUTTON"), save_label, win.BS_DEFPUSHBUTTON | win.WS_TABSTOP, Id.confirm);
+        if (ed.form == .move_item and ed.form.move_item.scopes.len == 0) {
+            _ = win.EnableWindow(ed.save_button, 0);
+            _ = ed.status_banner.set(ed.status, "移動先がありません。先に配信者を追加してください。", true);
         }
-        self.cancel_button = try viewport.createControl(parent, "BUTTON", "キャンセル", win.WS_TABSTOP, Id.cancel);
+        ed.cancel_button = try viewport.createControl(parent, "BUTTON", "キャンセル", win.WS_TABSTOP, Id.cancel);
         self.updateChoice();
     }
 
-    fn fillScopes(self: *Editor, host: EditorHost) !void {
-        const owned = self.arena.allocator();
-        const profiles = host.storage.snapshot.data.profiles;
+    fn fillScopes(ed: *OpenEditor, host: EditorHost, choice_hwnd: win.HWND, link: bool, link_channel: []const u8) ![]const ScopeChoice {
+        const owned = ed.arena.allocator();
+        const st = host.storage orelse return error.ProfileMissing;
+        const profiles = st.snapshot.data.profiles;
         const scopes = try owned.alloc(ScopeChoice, profiles.len + 1);
-        const link = self.mode == .link_profile;
         var count: usize = 0;
-        if (link or self.origin.len != 0) {
+        if (link or ed.origin.len != 0) {
             scopes[0] = .{ .id = "", .name = if (link) "新しい配信者を登録" else "共通の弾幕" };
             count = 1;
         }
         var selected: usize = 0;
         for (profiles) |profile| {
-            const origin = std.mem.eql(u8, profile.id, self.origin);
+            const origin = std.mem.eql(u8, profile.id, ed.origin);
             if (!link and origin) continue;
-            if (link and (origin or (self.origin.len == 0 and std.mem.eql(u8, profile.channel, self.channel)))) selected = count;
+            if (link and (origin or (ed.origin.len == 0 and std.mem.eql(u8, profile.channel, link_channel)))) selected = count;
             scopes[count] = .{ .id = try owned.dupe(u8, profile.id), .name = try owned.dupe(u8, profile.name) };
             count += 1;
         }
         // Each displayed label and its ID come from the same snapshot.
-        windows.fillComboChoices(self.choice, scopes[0..count], null) catch return error.ManagementChoices;
-        self.scopes = scopes[0..count];
-        if (count != 0) windows.setComboChoice(self.choice, selected);
+        windows.fillComboChoices(choice_hwnd, scopes[0..count], null) catch return error.ManagementChoices;
+        if (count != 0) windows.setComboChoice(choice_hwnd, selected);
+        return scopes[0..count];
     }
 
     pub fn updateChoice(self: *Editor) void {
-        const host = self.host orelse return;
-        const selected = if (self.choice != null) windows.getComboChoice(self.choice) else null;
-        if (self.mode == .link_profile) {
-            const enable = @intFromBool(selected != null and selected.? == 0);
-            _ = win.EnableWindow(self.name, enable);
-            _ = win.EnableWindow(self.name_label, enable);
-            const index = selected orelse return;
-            if (index >= self.scopes.len) return;
-            const profile = host.storage.snapshot.data.findProfile(self.scopes[index].id);
-            const prior = if (profile) |value| value.channel else "";
-            var details: [640]u8 = undefined;
-            const summary = std.fmt.bufPrint(&details, "{s}\r\n現在：{s}\r\n変更後：{s}\r\n{s}", .{
-                if (index == 0) "新しい配信者を登録します。" else "選んだ配信者の連携を設定します。",
-                if (prior.len == 0) "未連携" else prior,
-                self.channel,
-                if (prior.len != 0 and !std.mem.eql(u8, prior, self.channel))
-                    "以前のチャンネルでは自動選択されなくなります。"
-                else
-                    "このチャンネルで弾幕を自動選択します。",
-            }) catch "このチャンネルで弾幕を自動選択します。";
-            windows.setText(self.details, summary);
-        } else if (self.mode == .add_item or self.mode == .edit_item) {
-            if (selected) |slot| {
-                var message: []const u8 = "";
-                if (slot != self.original_slot and slot != 0 and slot <= 2) {
-                    if (host.slotOwner(@intCast(slot)) != null) message = "保存すると、この弾幕にキーを付け替えます。";
+        const ed = self.openEditor() orelse return;
+        const host = ed.host;
+        switch (ed.form) {
+            .link_profile => |f| {
+                const selected = windows.getComboChoice(f.choice);
+                const enable = @intFromBool(selected != null and selected.? == 0);
+                _ = win.EnableWindow(f.name, enable);
+                _ = win.EnableWindow(f.name_label, enable);
+                const index = selected orelse return;
+                if (index >= f.scopes.len) return;
+                const st = host.storage orelse return;
+                const profile = st.snapshot.data.findProfile(f.scopes[index].id);
+                const prior = if (profile) |value| value.channel else "";
+                var details: [640]u8 = undefined;
+                const summary = std.fmt.bufPrint(&details, "{s}\r\n現在：{s}\r\n変更後：{s}\r\n{s}", .{
+                    if (index == 0) "新しい配信者を登録します。" else "選んだ配信者の連携を設定します。",
+                    if (prior.len == 0) "未連携" else prior,
+                    f.channel,
+                    if (prior.len != 0 and !std.mem.eql(u8, prior, f.channel))
+                        "以前のチャンネルでは自動選択されなくなります。"
+                    else
+                        "このチャンネルで弾幕を自動選択します。",
+                }) catch "このチャンネルで弾幕を自動選択します。";
+                windows.setText(f.details, summary);
+            },
+            .item_form => |f| {
+                if (windows.getComboChoice(f.choice)) |slot| {
+                    var message: []const u8 = "";
+                    if (slot != f.original_slot and slot != 0 and slot <= 2) {
+                        if (host.storage) |st| {
+                            if (originSlotOwner(st, ed.origin, @intCast(slot)) != null)
+                                message = "保存すると、この弾幕にキーを付け替えます。";
+                        }
+                    }
+                    self.setStatus(message);
                 }
-                self.setStatus(message);
-            }
+            },
+            .move_item, .profile_name => {},
         }
     }
 
     pub fn resize(self: *Editor) void {
-        if (self.save_button == null) return;
-        self.shell.arrangeWithCapacity(self.window, 14, self, placeErased);
+        const ed = self.openEditor() orelse return;
+        if (ed.save_button == null) return;
+        const flags: u8 = (@as(u8, @intFromEnum(std.meta.activeTag(ed.form))) << 1) | @as(u8, @intFromBool(ed.status_banner.isVisible()));
+        ed.shell.arrangeLayout(self.lifecycle.window, 14, 344, null, flags, ed, layoutPass);
     }
 
-    pub fn resizeErased(ctx: *anyopaque) void {
-        @as(*Editor, @ptrCast(@alignCast(ctx))).resize();
-    }
-
-    fn measureMinHeightErased(ctx: *anyopaque) i32 {
-        const self: *Editor = @ptrCast(@alignCast(ctx));
-        return self.layoutPass(344, 0, self.status_banner.isVisible(), false);
-    }
-
-    fn placeErased(ctx: *anyopaque) void {
-        const self: *Editor = @ptrCast(@alignCast(ctx));
-        const dpi = self.shell.dpi;
-        const visible = self.status_banner.isVisible();
-        const flags: u8 = (@as(u8, @intFromEnum(self.mode)) << 1) | @as(u8, @intFromBool(visible));
-        const height = self.shell.cachedMinHeightSingle(flags, self, measureMinHeightErased);
-        const content = self.shell.viewport.layout(self.window, dpi, .{ .width = 344, .height = height }, null) orelse return;
-        _ = self.layoutPass(dpi.fittingUnits(content.width), dpi.fittingUnits(content.height), visible, true);
-    }
-
-    fn layoutPass(self: *Editor, width: i32, height: i32, has_status: bool, apply: bool) i32 {
-        const dpi = self.shell.dpi;
+    fn layoutPass(ed: *OpenEditor, width: i32, height: i32, apply: bool) i32 {
+        const has_status = ed.status_banner.isVisible();
+        const dpi = ed.shell.dpi;
         const Space = layout_ui.Space;
-        const m = layout_ui.Metrics.fromFont(dpi, self.shell.font.line_height);
+        const m = layout_ui.Metrics.fromFont(dpi, ed.shell.font.line_height);
         const area = (layout_ui.Rect{
             .x = 0,
             .y = 0,
             .width = width,
             .height = height,
         }).inset(Space.md);
-        var stack = if (apply) layout_ui.VStack.init(area, Space.xs) else layout_ui.VStack.measure(area.width, Space.xs);
-        const heading_rect = stack.row(m.heading);
-        if (apply) self.shell.placeRect(self.heading, heading_rect);
+        const p = layout_ui.Placer(WindowShell).init(if (apply) &ed.shell else null);
+        var stack = p.stack(area, Space.xs);
+        p.place(ed.heading, stack.row(m.heading));
         stack.spacer(Space.xs);
-        switch (self.mode) {
-            .add_item, .edit_item => {
-                const name_label_rect = stack.row(m.label);
-                const name_rect = stack.row(m.input);
+        switch (ed.form) {
+            .item_form => |f| {
+                p.place(f.name_label, stack.row(m.label));
+                p.place(f.name, stack.row(m.input));
                 stack.spacer(Space.xs);
-                const body_label_rect = stack.row(m.label);
-                const text_rect = stack.row(m.input);
+                p.place(f.body_label, stack.row(m.label));
+                p.place(f.text, stack.row(m.input));
                 stack.spacer(Space.xs);
-                const choice_label_rect = stack.row(m.label);
-                const choice_rect = layout_ui.comboDropdown(stack.row(m.combo), 120);
-                if (apply) {
-                    self.shell.placeRect(self.name_label, name_label_rect);
-                    self.shell.placeRect(self.name, name_rect);
-                    self.shell.placeRect(self.body_label, body_label_rect);
-                    self.shell.placeRect(self.text, text_rect);
-                    self.shell.placeRect(self.choice_label, choice_label_rect);
-                    self.shell.placeRect(self.choice, choice_rect);
-                }
+                p.place(f.choice_label, stack.row(m.label));
+                p.place(f.choice, layout_ui.comboDropdown(stack.row(m.combo), 120));
             },
-            .move_item => {
-                const label_rect = stack.row(@max(38, m.caption * 2));
-                const choice_rect = layout_ui.comboDropdown(stack.row(m.combo), 140);
-                if (apply) {
-                    self.shell.placeRect(self.choice_label, label_rect);
-                    self.shell.placeRect(self.choice, choice_rect);
-                }
+            .move_item => |f| {
+                p.place(f.choice_label, stack.row(@max(38, m.caption * 2)));
+                p.place(f.choice, layout_ui.comboDropdown(stack.row(m.combo), 140));
             },
-            .add_profile, .rename_profile => {
-                const label_rect = stack.row(m.label);
-                const name_rect = stack.row(m.input);
-                if (apply) {
-                    self.shell.placeRect(self.name_label, label_rect);
-                    self.shell.placeRect(self.name, name_rect);
-                }
+            .profile_name => |f| {
+                p.place(f.name_label, stack.row(m.label));
+                p.place(f.name, stack.row(m.input));
             },
-            .link_profile => {
-                const choice_label_rect = stack.row(m.label);
-                const choice_rect = layout_ui.comboDropdown(stack.row(m.combo), 140);
+            .link_profile => |f| {
+                p.place(f.choice_label, stack.row(m.label));
+                p.place(f.choice, layout_ui.comboDropdown(stack.row(m.combo), 140));
                 stack.spacer(Space.xs);
-                const name_label_rect = stack.row(m.label);
-                const name_rect = stack.row(m.input);
+                p.place(f.name_label, stack.row(m.label));
+                p.place(f.name, stack.row(m.input));
                 stack.spacer(Space.xs);
-                const details_rect = stack.row(@max(100, m.caption * 5));
-                if (apply) {
-                    self.shell.placeRect(self.choice_label, choice_label_rect);
-                    self.shell.placeRect(self.choice, choice_rect);
-                    self.shell.placeRect(self.name_label, name_label_rect);
-                    self.shell.placeRect(self.name, name_rect);
-                    self.shell.placeRect(self.details, details_rect);
-                }
+                p.place(f.details, stack.row(@max(100, m.caption * 5)));
             },
         }
         var actions = layout_ui.HStack.init(stack.bottomRow(m.button), Space.sm);
-        const save_rect = actions.fixed(112);
-        const cancel_rect = actions.fixed(112);
-        if (apply) {
-            self.shell.placeRect(self.save_button, save_rect);
-            self.shell.placeRect(self.cancel_button, cancel_rect);
-        }
+        p.place(ed.save_button, actions.fixed(112));
+        p.place(ed.cancel_button, actions.fixed(112));
         if (stack.optionalBottomRow(has_status, @max(32, m.caption * 2))) |rect| {
-            if (apply) self.shell.placeRect(self.status, rect);
+            p.place(ed.status, rect);
         }
         return stack.requiredHeight(Space.md);
     }
 
-    fn controlTextDiffers(hwnd: win.HWND, expected: []const u8) !bool {
-        const raw_len = win.GetWindowTextLengthW(hwnd);
+    fn controlTextDiffers(control_hwnd: win.HWND, expected: []const u8) !bool {
+        const raw_len = win.GetWindowTextLengthW(control_hwnd);
         if (raw_len < 0) return true;
         const utf16_len: usize = @intCast(raw_len);
         if (utf16_len == 0) return expected.len != 0;
@@ -559,165 +627,202 @@ pub const Editor = struct {
         if (utf16_len > expected.len or utf16_len * 3 < expected.len) return true;
         var stack = std.heap.stackFallback(512, allocator);
         const alloc = stack.get();
-        const value = try windows.text(hwnd, alloc);
+        const value = try windows.text(control_hwnd, alloc);
         defer alloc.free(value);
         return !std.mem.eql(u8, value, expected);
     }
 
-    fn dirty(self: *const Editor) !bool {
-        if (self.name == null) return false;
-        if (try controlTextDiffers(self.name, self.original_name)) return true;
-        if (self.text == null) return false;
-        if (windows.getComboChoice(self.choice) != self.original_slot) return true;
-        return controlTextDiffers(self.text, self.original_text);
+    fn dirty(ed: *const OpenEditor) !bool {
+        return switch (ed.form) {
+            .item_form => |f| (try controlTextDiffers(f.name, f.original_name)) or
+                windows.getComboChoice(f.choice) != f.original_slot or
+                (try controlTextDiffers(f.text, f.original_text)),
+            .profile_name => |f| controlTextDiffers(f.name, f.original_name),
+            .link_profile => |f| controlTextDiffers(f.name, f.original_name),
+            .move_item => false,
+        };
     }
 
     pub fn cancel(self: *Editor) void {
-        if (self.lifecycle.isOpening()) {
-            self.lifecycle = .opening_cancel_pending;
-            return;
-        }
-        const host = self.host orelse return;
-        if (host.isConfirming() or (self.lifecycle == .saving and self.mode != .link_profile)) return;
-        const before_window = self.window;
-        const before_generation = self.generation;
-        if (self.dirty() catch true) {
-            if (!host.confirm(self.window, wide("保存せずに閉じますか？"), wide("未保存の変更"))) return;
+        if (self.lifecycle.requestCancelWhileOpening()) return;
+        if (!self.lifecycle.isActive()) return;
+        const ed = self.openEditor() orelse return;
+        const host = ed.host;
+        if (host.query(.is_confirming) or (self.isSaving() and ed.form != .link_profile)) return;
+        const before_window = self.lifecycle.window;
+        const before_generation = self.lifecycle.generation;
+        if (dirty(ed) catch true) {
+            if (!host.query(.{ .confirm = .{ .owner = before_window, .message = wide("保存せずに閉じますか？"), .title = wide("未保存の変更") } })) return;
         }
         // Re-check liveness after MessageBoxW nested loop (e.g., async save or teardown may have closed the editor).
-        if (self.window == null or self.window != before_window or self.generation != before_generation) return;
-        const return_to_palette = self.return_to_palette;
-        if (self.lifecycle == .saving) {
-            self.generation +%= 1;
-            self.lifecycle = .idle;
-        }
+        const current = self.openEditor() orelse return;
+        if (self.lifecycle.window != before_window or self.lifecycle.generation != before_generation) return;
+        const return_to_palette = current.return_to_palette;
         self.close();
-        host.onEditorCancelled(return_to_palette);
+        host.send(.{ .cancelled = return_to_palette });
     }
 
     const ClosingState = struct {
-        host: ?EditorHost,
-        shell: WindowShell,
-        arena: std.heap.ArenaAllocator,
-        had_arena: bool,
-        owner: windows.ModalOwner,
+        hwnd: win.HWND,
+        editor: *OpenEditor,
         generation: u64,
     };
 
-    fn takeClosingState(self: *Editor) ClosingState {
-        const state: ClosingState = .{
-            .host = self.host,
-            .shell = self.shell,
-            .arena = self.arena,
-            .had_arena = self.arena_initialized,
-            .owner = self.owner,
-            .generation = self.generation,
+    /// Atomically transitions `Editor` to `.closed` via `ParentLockedLifecycle.markClosed()` (which
+    /// clears `window`/`cancel_pending` and advances `generation` so any in-flight async
+    /// `link_profile` callback is guaranteed stale) and transfers heap ownership of `*OpenEditor`.
+    fn takeClosingState(self: *Editor) ?ClosingState {
+        const extracted = self.editor;
+        const win_hwnd = self.lifecycle.window;
+        self.editor = null;
+        self.lifecycle.markClosed();
+        const ed = extracted orelse return null;
+        return .{
+            .hwnd = win_hwnd,
+            .editor = ed,
+            .generation = self.lifecycle.generation,
         };
-        self.resetWindowState();
-        return state;
     }
 
     pub fn close(self: *Editor) void {
-        const editor = self.window orelse return;
-        var closing = self.takeClosingState();
-        defer if (closing.had_arena) closing.arena.deinit();
-        const was_foreground = win.GetForegroundWindow() == editor;
-        const parent = closing.owner.parent;
-        const had_enabled_parent = closing.owner.was_enabled;
-        const unlocked = closing.owner.releaseAndRestoreFocus(editor, support_document.modeless_document_property, null);
-        var closing_hwnd: win.HWND = editor;
-        closing.shell.closeWindowWithProp(&closing_hwnd, windows.modal_dialog_property);
-        if (closing.host) |h| {
-            const request: ParentRestore = .{ .parent = parent, .generation = closing.generation };
-            // Trust `ModalOwner.releaseAndRestoreFocus`: a successor modal legitimately keeps `parent` disabled.
-            if (had_enabled_parent and !unlocked) {
-                h.noteParentRestoreNeeded(request);
-                return;
+        const closing = self.takeClosingState() orelse return;
+        const ed = closing.editor;
+        const port = ed.shell.host_port;
+        const notify_closed = ed.host_notified_open;
+        defer {
+            ed.arena.deinit();
+            allocator.destroy(ed);
+            if (notify_closed) {
+                if (port) |p| p.send(.{ .management_editor_state = .{ .open = false } });
             }
-            if (was_foreground and self.generation == closing.generation and self.window == null and
-                parent == h.window() and win.GetForegroundWindow() == parent)
-            {
-                h.onEditorFocusReturned();
-            }
+        }
+        const outcome = window_shell.ModalDialogShell.closeAndRelease(
+            &ed.shell,
+            &ed.owner,
+            closing.hwnd,
+            null,
+        );
+        const request: ParentRestore = .{ .parent = outcome.parent, .generation = closing.generation };
+        // Trust `ModalOwner.releaseAndRestoreFocus`: a successor modal legitimately keeps `parent` disabled.
+        if (outcome.had_enabled_parent and !outcome.unlocked) {
+            ed.host.send(.{ .parent_restore_needed = request });
+            return;
+        }
+        if (outcome.was_foreground and self.lifecycle.generation == closing.generation and self.lifecycle.window == null and
+            outcome.parent == ed.host.parent and win.GetForegroundWindow() == outcome.parent)
+        {
+            ed.host.send(.focus_returned);
         }
     }
 
-    fn commitAndClose(self: *Editor, host: EditorHost, next_editing: ?[]const u8, item_selection: ?[]const u8) void {
-        const return_to_palette = self.return_to_palette;
+    fn commitAndClose(self: *Editor, host: EditorHost, next_editing: ?[]const u8, item_selection: ?[]const u8, preserve_selection_if_same_scope: bool) void {
+        const return_to_palette = if (self.openEditorConst()) |ed| ed.return_to_palette else false;
+        // Copy borrowed slices BEFORE self.close() so synchronous SetFocus(list) -> LVN_ITEMCHANGED
+        // freeing `Management.selection` cannot cause a use-after-free in `onEditorCommitted`.
+        var stack = std.heap.stackFallback(256, allocator);
+        const scratch = stack.get();
+        const owned_editing: ?[]u8 = if (next_editing) |s| scratch.dupe(u8, s) catch null else null;
+        defer if (owned_editing) |buf| scratch.free(buf);
+        const owned_selection: ?[]u8 = if (item_selection) |s| scratch.dupe(u8, s) catch null else null;
+        defer if (owned_selection) |buf| scratch.free(buf);
+        // Never fall back to borrowed slices after `self.close()`, because synchronous focus
+        // restoration can free `Management.editing` / `Management.selection`.
+        const final_editing: ?[]const u8 = owned_editing;
+        const final_selection: []const u8 = owned_selection orelse "";
         self.close();
-        self.lifecycle = .idle;
-        host.onEditorCommitted(next_editing, item_selection orelse "", return_to_palette);
+        host.send(.{ .committed = .{
+            .editing_scope = final_editing,
+            .selection = final_selection,
+            .preserve_selection_if_same_scope = preserve_selection_if_same_scope,
+            .return_to_palette = return_to_palette,
+        } });
     }
 
     pub fn save(self: *Editor) !void {
-        const host = self.host orelse return;
-        if (self.lifecycle != .idle or !host.editAllowed()) return;
-        const mode = self.mode;
+        const ed = self.editor orelse return;
+        if (!self.lifecycle.isOpen()) return;
+        const host = ed.host;
+        if (!host.query(.edit_allowed)) return;
+        const request_window = self.lifecycle.window;
+        const request_generation = self.lifecycle.generation;
         var async_pending = false;
         var committed = false;
-        self.lifecycle = .saving;
+        if (!self.beginSaving()) return;
         defer if (!async_pending) {
-            self.lifecycle = .idle;
-            if (self.save_button != null) _ = win.EnableWindow(self.save_button, 1);
-            if (!committed) host.updateActions();
+            if (self.lifecycle.window == request_window and self.endSaving(request_generation)) {
+                if (self.editor) |active_ed| {
+                    if (active_ed.save_button != null) _ = win.EnableWindow(active_ed.save_button, 1);
+                }
+            }
+            if (!committed) host.send(.update_actions);
         };
-        const request_window = self.window;
-        const request_generation = self.generation;
-        const name = if (self.name != null) try windows.text(self.name, allocator) else null;
-        defer if (name) |value| allocator.free(value);
-        const content = if (self.text != null) try windows.text(self.text, allocator) else null;
-        defer if (content) |value| allocator.free(value);
-        const selected = if (self.choice != null) windows.getComboChoice(self.choice) else null;
-        const db = host.storage.db;
-        const snap = host.storage.snapshot;
-        const hist = host.storage.history;
-        const origin_copy = try allocator.dupe(u8, self.origin);
+        const st = host.storage orelse return error.ProfileMissing;
+        const db = st.db;
+        const snap = st.snapshot;
+        const origin_copy = try allocator.dupe(u8, ed.origin);
         defer allocator.free(origin_copy);
         var item_selection: ?[]const u8 = null;
         var next_editing: ?[]const u8 = null;
-        switch (mode) {
-            .add_item, .edit_item => {
+        var committed_item_id: storage.OwnedId = .{};
+        var committed_profile_id: storage.OwnedId = .{};
+        switch (ed.form) {
+            .item_form => |f| {
+                const name = try windows.text(f.name, allocator);
+                defer allocator.free(name);
+                const content = try windows.text(f.text, allocator);
+                defer allocator.free(content);
+                const selected = windows.getComboChoice(f.choice) orelse return error.InvalidSlot;
                 const values: @FieldType(storage.ItemCommand, "add") = .{
-                    .name = name.?,
-                    .text = content.?,
-                    .slot = @intCast(selected orelse return error.InvalidSlot),
+                    .name = name,
+                    .text = content,
+                    .slot = @intCast(selected),
                 };
-                const value: storage.ItemCommand = if (mode == .add_item) .{ .add = values } else .{ .edit = .{ .id = self.id, .values = values } };
-                item_selection = try hist.item(db, snap, origin_copy, value);
+                const value: storage.ItemCommand = if (!f.is_edit) .{ .add = values } else .{ .edit = .{ .id = f.id, .values = values } };
+                committed_item_id = try db.applyItem(snap, origin_copy, value);
+                item_selection = if (committed_item_id.len != 0) committed_item_id.slice() else null;
                 next_editing = origin_copy;
             },
-            .move_item => {
-                const index = selected orelse return error.ProfileMissing;
-                if (index >= self.scopes.len) return error.ProfileMissing;
-                const destination = self.scopes[index].id;
-                _ = try hist.item(db, snap, origin_copy, .{ .move = .{ .id = self.id, .destination = destination } });
-                const remaining = snap.itemsFor(origin_copy) catch storage.ScopeItems.empty;
-                if (remaining.len() != 0) item_selection = remaining.at(0).id;
+            .move_item => |f| {
+                const index = windows.getComboChoice(f.choice) orelse return error.ProfileMissing;
+                if (index >= f.scopes.len) return error.ProfileMissing;
+                const destination = f.scopes[index].id;
+                _ = try db.applyItem(snap, origin_copy, .{ .move = .{ .id = f.id, .destination = destination } });
+                const remaining = snap.data.itemsFor(origin_copy) catch &[_]storage.Item{};
+                if (remaining.len != 0) item_selection = remaining[0].id;
                 next_editing = origin_copy;
             },
-            .add_profile, .rename_profile => {
-                const value: storage.ProfileCommand = if (mode == .add_profile)
-                    .{ .add = .{ .name = name.? } }
+            .profile_name => |f| {
+                const name = try windows.text(f.name, allocator);
+                defer allocator.free(name);
+                const value: storage.ProfileCommand = if (!f.is_rename)
+                    .{ .add = .{ .name = name } }
                 else
-                    .{ .rename = .{ .id = origin_copy, .name = name.? } };
-                const id = try hist.profile(db, snap, value);
-                if (id) |profile_id| next_editing = profile_id;
+                    .{ .rename = .{ .id = origin_copy, .name = name } };
+                committed_profile_id = try db.applyProfile(snap, value);
+                if (committed_profile_id.len != 0) next_editing = committed_profile_id.slice();
             },
-            .link_profile => {
-                const index = selected orelse return error.ProfileMissing;
-                if (index >= self.scopes.len) return error.ProfileMissing;
-                const target = try allocator.dupe(u8, self.scopes[index].id);
+            .link_profile => |f| {
+                const index = windows.getComboChoice(f.choice) orelse return error.ProfileMissing;
+                if (index >= f.scopes.len) return error.ProfileMissing;
+                const name = try windows.text(f.name, allocator);
+                defer allocator.free(name);
+                const target = try allocator.dupe(u8, f.scopes[index].id);
                 defer allocator.free(target);
-                const sink = host.hostSink() orelse return error.ChannelMissing;
-                if (self.save_button != null) _ = win.EnableWindow(self.save_button, 0);
-                async_pending = sink.managementStartChannelVerify(request_window, request_generation, target, name.?);
+                const port = ed.shell.host_port orelse return error.ChannelMissing;
+                if (ed.save_button != null) _ = win.EnableWindow(ed.save_button, 0);
+                async_pending = port.query(.{ .management_start_channel_verify = .{
+                    .editor_window = request_window,
+                    .editor_generation = request_generation,
+                    .target_id = target,
+                    .display_name = name,
+                } });
                 return;
             },
         }
         // Infallible post-commit handoff: origin_copy is stack-deferred, snap.data
-        // holds committed IDs, and host.selection is guarded by self.lifecycle == .saving during close().
+        // holds committed IDs, and `state == .saving` guards against re-entrant edits during close().
         committed = true;
-        self.commitAndClose(host, next_editing, item_selection);
+        self.commitAndClose(host, next_editing, item_selection, false);
     }
 
     pub fn finishAsyncLinkSave(
@@ -728,102 +833,101 @@ pub const Editor = struct {
         display_name: []const u8,
         result: anyerror!*const ChannelRequest,
     ) void {
-        const host = self.host orelse return;
-        if (self.window != request_window or self.generation != request_generation or self.lifecycle != .saving) return;
+        const ed = self.editor orelse return;
+        if (!self.isSaving() or self.lifecycle.window != request_window or self.lifecycle.generation != request_generation) return;
+        const host = ed.host;
         var committed = false;
         defer {
-            self.lifecycle = .idle;
-            if (self.save_button != null and self.window == request_window and self.generation == request_generation)
-                _ = win.EnableWindow(self.save_button, 1);
-            if (!committed) host.updateActions();
+            if (self.lifecycle.window == request_window and self.endSaving(request_generation)) {
+                if (self.editor) |active_ed| {
+                    if (active_ed.save_button != null) _ = win.EnableWindow(active_ed.save_button, 1);
+                }
+            }
+            if (!committed) host.send(.update_actions);
         }
         const latest = result catch |failure| {
-            if (failure == error.ChannelLookupStale) {
-                self.setStatus("");
-                return;
-            }
-            host.showError(failure);
+            host.send(.{ .show_error = failure });
             return;
         };
-        if (!host.editAllowed()) return;
+        if (!host.query(.edit_allowed)) return;
         const channel = latest.channel orelse {
-            host.showError(error.ChannelMissing);
+            host.send(.{ .show_error = error.ChannelMissing });
             return;
         };
-        if (latest.target != self.browser_target or latest.target_pid != self.browser_pid or
-            !std.mem.eql(u8, channel, self.channel))
+        const link_form = switch (ed.form) {
+            .link_profile => |f| f,
+            else => return,
+        };
+        if (latest.target != link_form.browser_target or latest.target_pid != link_form.browser_pid or
+            !std.mem.eql(u8, channel, link_form.channel))
         {
-            host.showError(error.ChannelChanged);
+            host.send(.{ .show_error = error.ChannelChanged });
             return;
         }
         const value: storage.ProfileCommand = if (target.len == 0)
             .{ .add = .{ .name = display_name, .channel = channel } }
         else
             .{ .bind = .{ .id = target, .channel = channel } };
-        const id = host.storage.history.profile(host.storage.db, host.storage.snapshot, value) catch |failure| {
-            host.showError(failure);
+        const st = host.storage orelse return;
+        const id = st.db.applyProfile(st.snapshot, value) catch |failure| {
+            host.send(.{ .show_error = failure });
             return;
         };
-        var item_selection: ?[]const u8 = null;
-        var next_editing: ?[]const u8 = null;
-        if (id) |profile_id| {
-            if (std.mem.eql(u8, host.editingId(), profile_id)) item_selection = host.selection();
-            next_editing = profile_id;
-        }
+        const next_editing: ?[]const u8 = if (id.len != 0) id.slice() else null;
         committed = true;
-        self.commitAndClose(host, next_editing, item_selection);
+        self.commitAndClose(host, next_editing, null, id.len != 0);
     }
 };
 
-fn editorCtlColorErased(ctx: *anyopaque, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) ?win.LRESULT {
-    const self: *Editor = @ptrCast(@alignCast(ctx));
-    return windows.handleCtlColorRoles(message, wparam, lparam, .{
-        .muted = &.{self.details},
-        .alert = &.{self.status},
-    });
-}
-
-fn editorOnNestedLoopErased(ctx: *anyopaque, entering: bool, is_menu: bool) void {
-    const self: *Editor = @ptrCast(@alignCast(ctx));
-    if (self.host) |h| {
-        if (h.hostSink()) |sink| sink.managementNestedLoop(entering, is_menu);
-    }
-}
-
-fn editorOnDestroyErased(ctx: *anyopaque, hwnd: win.HWND) void {
-    const self: *Editor = @ptrCast(@alignCast(ctx));
-    _ = win.RemovePropW(hwnd, windows.modal_dialog_property);
-    if (self.window == hwnd) {
-        var closing = self.takeClosingState();
-        const parent = closing.owner.parent;
-        const had_enabled_parent = closing.owner.was_enabled;
-        const restored = closing.owner.releaseAndRestoreFocus(hwnd, support_document.modeless_document_property, null);
-        closing.shell.deinit();
-        if (closing.had_arena) closing.arena.deinit();
-        if (closing.host) |h| {
-            // Trust `releaseAndRestoreFocus`: a successor modal legitimately keeps `parent` disabled.
-            if (had_enabled_parent and !restored) {
-                h.noteParentRestoreNeeded(.{ .parent = parent, .generation = closing.generation });
+fn finishEditorDestroyed(self: *Editor, win_hwnd: win.HWND) void {
+    if (self.lifecycle.window == win_hwnd) {
+        const closing = self.takeClosingState() orelse {
+            _ = win.RemovePropW(win_hwnd, windows.modal_dialog_property);
+            return;
+        };
+        const ed = closing.editor;
+        const port = ed.shell.host_port;
+        const notify_closed = ed.host_notified_open;
+        defer {
+            ed.arena.deinit();
+            allocator.destroy(ed);
+            if (notify_closed) {
+                if (port) |p| p.send(.{ .management_editor_state = .{ .open = false } });
             }
-            h.updateActions();
         }
+        const parent = ed.owner.parent;
+        const had_enabled_parent = ed.owner.was_enabled;
+        const restored = window_shell.ModalDialogShell.finishDestroyed(&ed.shell, &ed.owner, win_hwnd, null);
+        // Trust `releaseAndRestoreFocus`: a successor modal legitimately keeps `parent` disabled.
+        if (had_enabled_parent and !restored) {
+            ed.host.send(.{ .parent_restore_needed = .{ .parent = parent, .generation = closing.generation } });
+        }
+        ed.host.send(.update_actions);
+    } else {
+        _ = win.RemovePropW(win_hwnd, windows.modal_dialog_property);
     }
 }
 
-const editor_window_hooks: window_shell.WindowHooks = .{
-    .ctlColor = editorCtlColorErased,
-    .applyFonts = Editor.applyFontsErased,
-    .resize = Editor.resizeErased,
-    .onNestedLoop = editorOnNestedLoopErased,
-    .onDestroy = editorOnDestroyErased,
-};
+const editor_window_hooks = window_shell.makeWindowHooks(Editor, .{
+    .roleEntries = Editor.roleEntriesForHooks,
+    .resize = Editor.resize,
+});
 
-pub fn procedure(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) callconv(.winapi) win.LRESULT {
-    const self = windows.bindWindow(Editor, hwnd, message, lparam) orelse
-        return WindowShell.handleUnboundWindow(hwnd, message, wparam, lparam, true);
-    if (self.window != hwnd)
-        return WindowShell.handleUnboundWindow(hwnd, message, wparam, lparam, true);
-    if (self.shell.handleCommon(hwnd, message, wparam, lparam, false, self, &editor_window_hooks)) |result| return result;
+/// Resolves the live editor shell, treating stale `GWLP_USERDATA` (`lifecycle.window != hwnd`) as unbound.
+fn liveEditorShell(self: *Editor, win_hwnd: win.HWND) ?*WindowShell {
+    if (self.lifecycle.window != win_hwnd) return null;
+    const ed = self.openEditor() orelse return null;
+    return &ed.shell;
+}
+
+pub const procedure = window_shell.makeWndProc(Editor, &editor_window_hooks, .{
+    .track_minimum = false,
+    .unbound_ctl_color = true,
+    .shell = liveEditorShell,
+    .destroyed = finishEditorDestroyed,
+}, onEditorMessage);
+
+fn onEditorMessage(self: *Editor, win_hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) win.LRESULT {
     switch (message) {
         win.DM_GETDEFID => return windows.defaultButtonResult(@intFromEnum(Id.confirm)),
         win.WM_CLOSE => self.cancel(),
@@ -832,11 +936,62 @@ pub fn procedure(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: 
             const command_code = windows.high(wparam);
             if (id == @intFromEnum(Id.cancel) and command_code == win.BN_CLICKED) self.cancel();
             if (id == @intFromEnum(Id.confirm) and command_code == win.BN_CLICKED) self.save() catch |err| {
-                if (self.host) |h| h.showError(err);
+                if (self.openEditorConst()) |active| active.host.send(.{ .show_error = err });
             };
             if (id == @intFromEnum(Id.choice) and command_code == win.CBN_SELCHANGE) self.updateChoice();
         },
-        else => return win.DefWindowProcW(hwnd, message, wparam, lparam),
+        else => return win.DefWindowProcW(win_hwnd, message, wparam, lparam),
     }
     return 0;
+}
+
+test "V38 22A-1: Editor.close unwinds active nested menu loop after takeClosingState clears Editor.state" {
+    const t = std.testing;
+    const Tracker = struct {
+        menu_depth: i32 = 0,
+        nested_depth: i32 = 0,
+
+        fn dispatch(ctx: *anyopaque, cmd: host_bridge.HostCommand) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (cmd) {
+                .nested_loop => |entering| {
+                    const delta: i32 = if (entering) 1 else -1;
+                    self.nested_depth += delta;
+                    self.menu_depth += delta;
+                },
+                else => {},
+            }
+        }
+    };
+    var tracker: Tracker = .{};
+    const host_port: host_bridge.HostPort = .{ .context = &tracker, .command_fn = Tracker.dispatch };
+    const noop = struct {
+        fn call(_: *anyopaque, _: EditorAction) bool {
+            return false;
+        }
+    }.call;
+
+    const ed_ptr = try allocator.create(OpenEditor);
+    ed_ptr.* = .{
+        .host = .{ .ctx = &tracker, .host_port = host_port, .dispatch = noop },
+        .shell = .{ .host_port = host_port },
+        .arena = std.heap.ArenaAllocator.init(t.allocator),
+        .origin = "",
+        .form = .{ .item_form = .{ .is_edit = false } },
+    };
+    var editor: Editor = .{
+        .lifecycle = .{ .phase = .open, .generation = 1 },
+        .editor = ed_ptr,
+    };
+    // Simulate WM_ENTERMENULOOP entering on the editor's WindowShell.
+    const ed = editor.openEditor().?;
+    try t.expect(ed.shell.handleCommon(null, win.WM_ENTERMENULOOP, 0, 0, false, &editor, &editor_window_hooks) == .unhandled);
+    try t.expectEqual(@as(i32, 1), tracker.menu_depth);
+    try t.expectEqual(@as(i32, 1), tracker.nested_depth);
+
+    // Programmatic Editor.close() transitions self.state = .closed FIRST, then unwinds shell nested loops.
+    editor.close();
+    try t.expectEqual(@as(i32, 0), tracker.menu_depth);
+    try t.expectEqual(@as(i32, 0), tracker.nested_depth);
+    try t.expect(!editor.isActive());
 }

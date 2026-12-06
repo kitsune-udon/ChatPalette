@@ -1,10 +1,11 @@
 const std = @import("std");
+const ui_contract = @import("ui_contract");
 const windows = @import("desktop_win");
-const layout_mod = @import("layout.zig");
+const layout_mod = @import("desktop_core").layout;
 const win = windows.api;
 
-const wm_focus_changed = windows.app_msg.viewport_focus_changed;
-const wm_reflow = windows.app_msg.viewport_reflow;
+const wm_focus_changed = ui_contract.wm_viewport_focus_changed;
+const wm_reflow = ui_contract.wm_viewport_reflow;
 
 fn minimumTrack(window: win.HWND, dpi: windows.Dpi, limits: *win.MINMAXINFO) void {
     // The legacy minimum is a DPI-scaled client size. Its outer frame
@@ -29,13 +30,8 @@ fn trackAxis(requested: i32, system_minimum: i32, system_maximum: i32, work_area
 
 fn trackFocus(child: win.HWND, parent: win.HWND, styles: win.DWORD) !void {
     if (styles & win.WS_TABSTOP == 0) return;
-    if (windows.SetWindowSubclass(child, focusProcedure, 1, windows.number(parent)) == 0) return error.TrackViewportFocus;
+    if (win.SetWindowSubclass(child, focusProcedure, 1, windows.number(parent)) == 0) return error.TrackViewportFocus;
 }
-
-pub const static_class = windows.wide("STATIC");
-pub const edit_class = windows.wide("EDIT");
-pub const button_class = windows.wide("BUTTON");
-pub const combo_class = windows.wide("COMBOBOX");
 
 inline fn resolveControlId(id: anytype) u16 {
     const T = @TypeOf(id);
@@ -50,10 +46,7 @@ inline fn resolveControlId(id: anytype) u16 {
 
 /// Non-generic child control creation core shared across all desktop screens (zero monomorphizations).
 pub fn createControlRaw(parent: win.HWND, kind: [:0]const u16, caption: [:0]const u16, styles: win.DWORD, id: u16, visible: bool) !win.HWND {
-    const hwnd = if (visible)
-        windows.createChildControlWide(parent, kind, caption, styles, id)
-    else
-        windows.createChildControlWideHidden(parent, kind, caption, styles, id);
+    const hwnd = windows.createChildControlWide(parent, kind, caption, styles, id, visible);
     if (hwnd == null) return error.CreateDesktopControl;
     try trackFocus(hwnd, parent, styles);
     return hwnd;
@@ -92,9 +85,12 @@ fn isReadOnlyMultilineEdit(child: win.HWND) bool {
 }
 
 fn focusProcedure(child: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM, id: usize, parent: usize) callconv(.winapi) win.LRESULT {
-    if (message == win.WM_NCDESTROY) _ = windows.RemoveWindowSubclass(child, focusProcedure, id);
-    const result = windows.DefSubclassProc(child, message, wparam, lparam);
-    if (message == win.WM_GETDLGCODE and (wparam == win.VK_TAB or wparam == win.VK_RETURN) and lparam != 0 and isReadOnlyMultilineEdit(child)) {
+    if (message == win.WM_NCDESTROY) _ = win.RemoveWindowSubclass(child, focusProcedure, id);
+    if (message == win.WM_ENTERMENULOOP or message == win.WM_EXITMENULOOP) {
+        _ = win.SendMessageW(@ptrFromInt(parent), message, wparam, lparam);
+    }
+    const result = win.DefSubclassProc(child, message, wparam, lparam);
+    if (message == win.WM_GETDLGCODE and (wparam == win.VK_TAB or wparam == windows.core.VK_RETURN) and lparam != 0 and isReadOnlyMultilineEdit(child)) {
         return result & ~@as(win.LRESULT, win.DLGC_WANTALLKEYS | win.DLGC_WANTTAB);
     }
     if (message == win.WM_SETFOCUS and win.GetFocus() == child)
@@ -111,13 +107,8 @@ pub const Viewport = struct {
     follow_focus: bool = false,
     pending_scroll: ?Position = null,
     posted: bool = false,
-    scroll_revision: u64 = 0,
     batch: win.HDWP = null,
     const Position = struct { x: i32, y: i32 };
-
-    pub fn arrange(self: *Viewport, window: win.HWND, ctx: *anyopaque, draw: *const fn (*anyopaque) void) void {
-        self.arrangeWithCapacity(window, 24, ctx, draw);
-    }
 
     pub fn arrangeWithCapacity(self: *Viewport, window: win.HWND, capacity: c_int, ctx: *anyopaque, draw: *const fn (*anyopaque) void) void {
         if (self.owner != window) self.* = .{ .owner = window };
@@ -173,6 +164,7 @@ pub const Viewport = struct {
         wparam: win.WPARAM,
         lparam: win.LPARAM,
         dpi: windows.Dpi,
+        scrollable: bool,
         track_minimum: bool,
         ctx: *anyopaque,
         resize_fn: ?*const fn (*anyopaque) void,
@@ -180,11 +172,10 @@ pub const Viewport = struct {
         switch (message) {
             win.WM_SIZE => {
                 if (!self.updating and wparam != win.SIZE_MINIMIZED) {
-                    const revision = self.scroll_revision;
+                    const prev_follow = self.follow_focus;
+                    if (scrollable) self.follow_focus = true;
                     if (resize_fn) |cb| cb(ctx);
-                    if (revision == self.scroll_revision and self.revealFocus(hwnd)) {
-                        if (resize_fn) |cb| cb(ctx);
-                    }
+                    if (!prev_follow) self.follow_focus = false;
                 }
                 return true;
             },
@@ -195,19 +186,20 @@ pub const Viewport = struct {
                 return true;
             },
             wm_focus_changed => {
+                if (!scrollable) return false;
                 if (self.revealFocus(hwnd)) {
                     if (resize_fn) |cb| cb(ctx);
                 }
                 return true;
             },
             win.WM_GETMINMAXINFO => {
-                if (!track_minimum) return false;
+                if (!scrollable or !track_minimum) return false;
                 const limits: *win.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lparam)));
                 minimumTrack(hwnd, dpi, limits);
                 return true;
             },
             win.WM_HSCROLL, win.WM_VSCROLL => {
-                if (lparam != 0) return false;
+                if (!scrollable or lparam != 0) return false;
                 const bar: c_int = if (message == win.WM_HSCROLL) win.SB_HORZ else win.SB_VERT;
                 if (self.scroll(hwnd, bar, wparam, dpi)) {
                     if (resize_fn) |cb| cb(ctx);
@@ -215,6 +207,7 @@ pub const Viewport = struct {
                 return true;
             },
             win.WM_MOUSEWHEEL => {
+                if (!scrollable) return false;
                 if (self.wheel(hwnd, wparam, dpi)) {
                     if (resize_fn) |cb| cb(ctx);
                 }
@@ -230,7 +223,6 @@ pub const Viewport = struct {
     }
 
     fn acceptScroll(self: *Viewport, destination: Position, changed: bool) bool {
-        self.scroll_revision +%= 1;
         self.follow_focus = false;
         if (self.updating) {
             if (changed) self.pending_scroll = destination;
@@ -292,7 +284,7 @@ pub const Viewport = struct {
         const info = scrollInfo(window, bar) orelse return false;
         var destination = self.scrollPosition();
         const offset = if (bar == win.SB_HORZ) &destination.x else &destination.y;
-        const page: i32 = @intCast(info.nPage);
+        const page: i32 = @intCast(@min(info.nPage, @as(win.UINT, std.math.maxInt(i32))));
         const line = dpi.pixels(24);
         const next = switch (windows.low(wparam)) {
             win.SB_LINEUP => offset.* - line,
@@ -346,23 +338,26 @@ pub const Viewport = struct {
     }
 
     fn setBar(window: win.HWND, style: u32, bar: c_int, offset: *i32, visible: i32, content: i32) void {
-        offset.* = std.math.clamp(offset.*, 0, content - visible);
+        const safe_visible = @max(1, visible);
+        const safe_content = @max(safe_visible, content);
+        const page_u32: win.UINT = @intCast(safe_visible);
+        offset.* = std.math.clamp(offset.*, 0, safe_content - safe_visible);
         const style_flag: u32 = if (bar == win.SB_HORZ) win.WS_HSCROLL else win.WS_VSCROLL;
         const currently_shown = (style & style_flag) != 0;
-        const needs_bar = content > visible;
+        const needs_bar = safe_content > safe_visible;
         if (!currently_shown and !needs_bar) return;
         if (scrollInfo(window, bar)) |existing| {
             if (currently_shown == needs_bar and
                 existing.nMin == 0 and
-                existing.nMax == content - 1 and
-                existing.nPage == @as(win.UINT, @intCast(visible)) and
+                existing.nMax == safe_content - 1 and
+                existing.nPage == page_u32 and
                 existing.nPos == offset.*) return;
         }
         var info = std.mem.zeroes(win.SCROLLINFO);
         info.cbSize = @sizeOf(win.SCROLLINFO);
         info.fMask = win.SIF_RANGE | win.SIF_PAGE | win.SIF_POS;
-        info.nMax = content - 1;
-        info.nPage = @intCast(visible);
+        info.nMax = safe_content - 1;
+        info.nPage = page_u32;
         info.nPos = offset.*;
         _ = win.SetScrollInfo(window, bar, &info, 1);
     }
@@ -377,7 +372,9 @@ fn scrollInfo(window: win.HWND, bar: c_int) ?win.SCROLLINFO {
 
 fn moveOffset(offset: *i32, info: win.SCROLLINFO, next: i32) bool {
     if (info.nPage == 0) return false;
-    const clipped = std.math.clamp(next, info.nMin, @max(info.nMin, info.nMax + 1 - @as(i32, @intCast(info.nPage))));
+    const page: i32 = @intCast(@min(info.nPage, @as(win.UINT, std.math.maxInt(i32))));
+    const max_pos = @max(info.nMin, info.nMax -| (page - 1));
+    const clipped = std.math.clamp(next, info.nMin, max_pos);
     if (offset.* == clipped) return false;
     offset.* = clipped;
     return true;
@@ -410,7 +407,6 @@ fn revealOffset(near: i32, far: i32, extent: i32) i32 {
 }
 
 test "one scrollbar reserves space for the other only when necessary" {
-    try @import("test_mode.zig").requireHeadless();
     const minimum: Viewport.Size = .{ .width = 344, .height = 405 };
     try std.testing.expectEqual(Viewport.Size{ .width = 343, .height = 388 }, pageSize(.{ .width = 360, .height = 405 - 1 }, minimum, 17, 16));
     try std.testing.expectEqual(Viewport.Size{ .width = 360, .height = 405 }, pageSize(.{ .width = 360, .height = 405 }, minimum, 17, 16));
@@ -418,7 +414,6 @@ test "one scrollbar reserves space for the other only when necessary" {
 }
 
 test "desktop DPI scales compact viewport thresholds and scrollbar pages once" {
-    try @import("test_mode.zig").requireHeadless();
     const dpi: windows.Dpi = .{ .value = 144 };
     const normal: Viewport.Size = .{ .width = 344, .height = 373 };
     const compact: Viewport.Compact = .{ .below_width = 535, .minimum_height = 405 };
@@ -433,10 +428,38 @@ test "desktop DPI scales compact viewport thresholds and scrollbar pages once" {
 }
 
 test "viewport minimum track preserves the OS floor and respects the available ceiling" {
-    try @import("test_mode.zig").requireHeadless();
     try std.testing.expectEqual(@as(i32, 192), trackAxis(192, 100, 1400, 1000));
     try std.testing.expectEqual(@as(i32, 212), trackAxis(192, 212, 1400, 1000));
     try std.testing.expectEqual(@as(i32, 180), trackAxis(192, 100, 180, 1000));
     try std.testing.expectEqual(@as(i32, 170), trackAxis(192, 100, 1400, 170));
     try std.testing.expectEqual(@as(i32, 100), trackAxis(192, 100, 1400, 60));
+}
+
+test "desktop_win copyText and fmtTruncate preserve UTF-8/UTF-16 surrogate boundaries" {
+    var wide_buf: [16]u16 = undefined;
+    windows.copyText(&wide_buf, "A\xff\xfe😀B");
+    try std.testing.expectEqual(@as(u16, 'A'), wide_buf[0]);
+    try std.testing.expectEqual(@as(u16, 0xFFFD), wide_buf[1]);
+    try std.testing.expectEqual(@as(u16, 0xFFFD), wide_buf[2]);
+    try std.testing.expectEqual(@as(u16, 0xD83D), wide_buf[3]);
+    try std.testing.expectEqual(@as(u16, 0xDE00), wide_buf[4]);
+    try std.testing.expectEqual(@as(u16, 'B'), wide_buf[5]);
+    try std.testing.expectEqual(@as(u16, 0), wide_buf[6]);
+
+    var small_utf8: [7]u8 = undefined;
+    const truncated = windows.fmtTruncate(&small_utf8, "A{s}", .{"日本語テスト"});
+    try std.testing.expect(std.unicode.utf8ValidateSlice(truncated));
+    try std.testing.expectEqualStrings("A日本", truncated);
+    var tiny_utf8: [3]u8 = undefined;
+    const emoji_trunc = windows.fmtTruncate(&tiny_utf8, "{s}", .{"😀X"});
+    try std.testing.expect(std.unicode.utf8ValidateSlice(emoji_trunc));
+    try std.testing.expectEqualStrings("", emoji_trunc);
+
+    var small: [3]u16 = undefined;
+    windows.copyText(&small, "A👏B");
+    try std.testing.expectEqual(@as(u16, 'A'), small[0]);
+    try std.testing.expectEqual(@as(u16, 0), small[1]);
+    var bigger: [5]u16 = undefined;
+    windows.copyText(&bigger, "A👏B");
+    try std.testing.expectEqualSlices(u16, &.{ 'A', 0xd83d, 0xdc4f, 'B', 0 }, &bigger);
 }

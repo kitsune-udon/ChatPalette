@@ -1,27 +1,26 @@
 const std = @import("std");
-const sdk = @import("win.zig").sdk;
+const win_core = @import("win_abi_core");
+const http = win_core.http;
+const test_abi = @import("../test_win_abi.zig");
+const harness = @import("../harness.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const Value = std.json.Value;
 const maximum_message = 1024 * 1024;
 
 pub const fixture_url = "https://www.youtube.com/watch?v=ZigTest0001&fixture=Native";
 const html = @import("page.zig").html;
-var html_base64_buf: [std.base64.standard.Encoder.calcSize(html.len)]u8 = undefined;
-var html_base64_ready = false;
-
-fn encodedHtml() []const u8 {
-    if (!html_base64_ready) {
-        _ = std.base64.standard.Encoder.encode(&html_base64_buf, html);
-        html_base64_ready = true;
-    }
-    return &html_base64_buf;
-}
+const encoded_html: [std.base64.standard.Encoder.calcSize(html.len)]u8 = blk: {
+    @setEvalBranchQuota(html.len * 32 + 20_000);
+    var buf: [std.base64.standard.Encoder.calcSize(html.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&buf, html);
+    break :blk buf;
+};
 
 pub const Page = struct {
     allocator: std.mem.Allocator,
-    session: sdk.HINTERNET,
-    connection: sdk.HINTERNET,
-    socket: sdk.HINTERNET,
+    session: http.HINTERNET,
+    connection: http.HINTERNET,
+    socket: http.HINTERNET,
     port: u16,
     target_id: [32]u8,
     next_id: i64 = 0,
@@ -32,14 +31,14 @@ pub const Page = struct {
 
     fn openSelected(allocator: std.mem.Allocator, port: u16, selected: ?[32]u8) !Page {
         if (port == 0) return error.InvalidDebuggingPort;
-        const session = sdk.WinHttpOpen(wide("ChatPalette offline fixture"), sdk.WINHTTP_ACCESS_TYPE_NO_PROXY, null, null, 0) orelse return error.DevToolsHttp;
-        errdefer _ = sdk.WinHttpCloseHandle(session);
-        if (sdk.WinHttpSetTimeouts(session, 2000, 2000, 5000, 5000) == 0) return error.DevToolsHttp;
-        const connection = sdk.WinHttpConnect(session, wide("127.0.0.1"), port, 0) orelse return error.DevToolsHttp;
-        errdefer _ = sdk.WinHttpCloseHandle(connection);
+        const session = http.WinHttpOpen(wide("ChatPalette offline fixture"), http.WINHTTP_ACCESS_TYPE_NO_PROXY, null, null, 0) orelse return error.DevToolsHttp;
+        errdefer _ = http.WinHttpCloseHandle(session);
+        if (http.WinHttpSetTimeouts(session, 2000, 2000, 5000, 5000) == 0) return error.DevToolsHttp;
+        const connection = http.WinHttpConnect(session, wide("127.0.0.1"), port, 0) orelse return error.DevToolsHttp;
+        errdefer _ = http.WinHttpCloseHandle(connection);
 
         const list = try request(connection, wide("/json/list"), false);
-        defer _ = sdk.WinHttpCloseHandle(list);
+        defer _ = http.WinHttpCloseHandle(list);
         if (try status(list) != 200) return error.DevToolsHttp;
         const raw = try body(allocator, list);
         defer allocator.free(raw);
@@ -49,10 +48,10 @@ pub const Page = struct {
         const path_w = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
         defer allocator.free(path_w);
         const upgrade = try request(connection, path_w, true);
-        defer _ = sdk.WinHttpCloseHandle(upgrade);
+        defer _ = http.WinHttpCloseHandle(upgrade);
         if (try status(upgrade) != 101) return error.DevToolsUpgrade;
-        const socket = sdk.WinHttpWebSocketCompleteUpgrade(upgrade, 0) orelse return error.DevToolsUpgrade;
-        errdefer _ = sdk.WinHttpCloseHandle(socket);
+        const socket = test_abi.WinHttpWebSocketCompleteUpgrade(upgrade, 0) orelse return error.DevToolsUpgrade;
+        errdefer _ = http.WinHttpCloseHandle(socket);
         return .{
             .allocator = allocator,
             .session = session,
@@ -64,9 +63,9 @@ pub const Page = struct {
     }
 
     pub fn close(self: Page) void {
-        _ = sdk.WinHttpCloseHandle(self.socket);
-        _ = sdk.WinHttpCloseHandle(self.connection);
-        _ = sdk.WinHttpCloseHandle(self.session);
+        _ = http.WinHttpCloseHandle(self.socket);
+        _ = http.WinHttpCloseHandle(self.connection);
+        _ = http.WinHttpCloseHandle(self.session);
     }
 
     pub fn navigate(self: *Page) !void {
@@ -85,15 +84,22 @@ pub const Page = struct {
         const reply = try self.command(arena.allocator(), "Target.createTarget", .{ .url = "about:blank", .newWindow = false });
         const id = try targetId(string(reply, "targetId"));
         errdefer self.closeTab(id) catch {};
-        const until = sdk.GetTickCount64() + 5000;
-        while (sdk.GetTickCount64() < until) {
-            return openSelected(self.allocator, self.port, id) catch |failure| {
-                if (failure != error.DevToolsTabPending) return failure;
-                sdk.Sleep(30);
-                continue;
-            };
-        }
-        return error.DevToolsTabPending;
+        const Ctx = struct {
+            alloc: std.mem.Allocator,
+            port: u16,
+            id: [32]u8,
+            fn probe(ctx: @This()) !?Page {
+                return openSelected(ctx.alloc, ctx.port, ctx.id) catch |failure| {
+                    if (failure != error.DevToolsTabPending) return failure;
+                    return null;
+                };
+            }
+        };
+        return harness.pollUntil(Page, 5000, 25, error.DevToolsTabPending, null, Ctx{
+            .alloc = self.allocator,
+            .port = self.port,
+            .id = id,
+        }, Ctx.probe);
     }
 
     pub fn closeTab(self: *Page, id: [32]u8) !void {
@@ -119,8 +125,10 @@ pub const Page = struct {
 
     fn command(self: *Page, alloc: std.mem.Allocator, method: []const u8, parameters: anytype) !Value {
         const id = try self.send(method, parameters);
+        const deadline = win_core.GetTickCount64() + 10_000;
         var count: usize = 0;
         while (count < 256) : (count += 1) {
+            if (win_core.GetTickCount64() >= deadline) return error.DevToolsTimeout;
             const bytes = try self.read(self.allocator);
             defer self.allocator.free(bytes);
             const message = try std.json.parseFromSliceLeaky(Value, alloc, bytes, .{ .allocate = .alloc_always });
@@ -141,7 +149,7 @@ pub const Page = struct {
             _ = try self.send("Fetch.fulfillRequest", .{
                 .requestId = id,
                 .responseCode = @as(u16, 200),
-                .body = encodedHtml(),
+                .body = &encoded_html,
                 .responseHeaders = .{
                     .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
                     .{ .name = "Cache-Control", .value = "no-store" },
@@ -156,7 +164,7 @@ pub const Page = struct {
         self.next_id += 1;
         const raw = try std.json.Stringify.valueAlloc(self.allocator, .{ .id = self.next_id, .method = method, .params = parameters }, .{});
         defer self.allocator.free(raw);
-        if (sdk.WinHttpWebSocketSend(self.socket, sdk.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, @constCast(raw.ptr), @intCast(raw.len)) != 0)
+        if (test_abi.WinHttpWebSocketSend(self.socket, test_abi.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, @constCast(raw.ptr), @intCast(raw.len)) != 0)
             return error.DevToolsSend;
         return self.next_id;
     }
@@ -167,50 +175,46 @@ pub const Page = struct {
         while (true) {
             var chunk: [8192]u8 = undefined;
             var size: u32 = 0;
-            var kind: sdk.WINHTTP_WEB_SOCKET_BUFFER_TYPE = undefined;
-            if (sdk.WinHttpWebSocketReceive(self.socket, &chunk, chunk.len, &size, &kind) != 0) return error.DevToolsReceive;
-            if (kind != sdk.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE and kind != sdk.WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
+            var kind: test_abi.WINHTTP_WEB_SOCKET_BUFFER_TYPE = undefined;
+            if (test_abi.WinHttpWebSocketReceive(self.socket, &chunk, chunk.len, &size, &kind) != 0) return error.DevToolsReceive;
+            if (kind != test_abi.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE and kind != test_abi.WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE)
                 return error.DevToolsMessageType;
             if (data.items.len + size > maximum_message) return error.DevToolsMessageTooLarge;
             try data.appendSlice(alloc, chunk[0..size]);
-            if (kind == sdk.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) return data.toOwnedSlice(alloc);
+            if (kind == test_abi.WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) return data.toOwnedSlice(alloc);
         }
     }
 };
 
-fn request(connection: sdk.HINTERNET, path: [:0]const u16, upgrade: bool) !sdk.HINTERNET {
-    const handle = sdk.WinHttpOpenRequest(connection, wide("GET"), path, null, null, null, 0) orelse return error.DevToolsHttp;
-    errdefer _ = sdk.WinHttpCloseHandle(handle);
-    var redirect: u32 = sdk.WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    if (sdk.WinHttpSetOption(handle, sdk.WINHTTP_OPTION_REDIRECT_POLICY, &redirect, @sizeOf(u32)) == 0) return error.DevToolsHttp;
-    if (upgrade and sdk.WinHttpSetOption(handle, sdk.WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, null, 0) == 0) return error.DevToolsUpgrade;
-    if (sdk.WinHttpSendRequest(handle, null, 0, null, 0, 0, 0) == 0 or sdk.WinHttpReceiveResponse(handle, null) == 0) return error.DevToolsHttp;
+fn request(connection: http.HINTERNET, path: [:0]const u16, upgrade: bool) !http.HINTERNET {
+    const handle = http.WinHttpOpenRequest(connection, wide("GET"), path, null, null, null, 0) orelse return error.DevToolsHttp;
+    errdefer _ = http.WinHttpCloseHandle(handle);
+    var redirect: u32 = http.WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (http.WinHttpSetOption(handle, http.WINHTTP_OPTION_REDIRECT_POLICY, &redirect, @sizeOf(u32)) == 0) return error.DevToolsHttp;
+    if (upgrade and http.WinHttpSetOption(handle, http.WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, null, 0) == 0) return error.DevToolsUpgrade;
+    if (http.WinHttpSendRequest(handle, null, 0, null, 0, 0, 0) == 0 or http.WinHttpReceiveResponse(handle, null) == 0) return error.DevToolsHttp;
     return handle;
 }
 
-fn status(handle: sdk.HINTERNET) !u32 {
+fn status(handle: http.HINTERNET) !u32 {
     var code: u32 = 0;
     var size: u32 = @sizeOf(u32);
-    if (sdk.WinHttpQueryHeaders(handle, sdk.WINHTTP_QUERY_STATUS_CODE | sdk.WINHTTP_QUERY_FLAG_NUMBER, null, &code, &size, null) == 0)
+    if (http.WinHttpQueryHeaders(handle, http.WINHTTP_QUERY_STATUS_CODE | http.WINHTTP_QUERY_FLAG_NUMBER, null, &code, &size, null) == 0)
         return error.DevToolsHttp;
     return code;
 }
 
-fn body(allocator: std.mem.Allocator, handle: sdk.HINTERNET) ![]u8 {
+fn body(allocator: std.mem.Allocator, handle: http.HINTERNET) ![]u8 {
     var data: std.ArrayList(u8) = .empty;
     errdefer data.deinit(allocator);
     var chunk: [4096]u8 = undefined;
     while (true) {
         var size: u32 = 0;
-        if (sdk.WinHttpReadData(handle, &chunk, chunk.len, &size) == 0) return error.DevToolsHttp;
+        if (http.WinHttpReadData(handle, &chunk, chunk.len, &size) == 0) return error.DevToolsHttp;
         if (size == 0) return data.toOwnedSlice(allocator);
         if (data.items.len + size > maximum_message) return error.DevToolsMessageTooLarge;
         try data.appendSlice(allocator, chunk[0..size]);
     }
-}
-
-fn singlePagePath(tabs: Value, port: u16) ![]const u8 {
-    return pagePath(tabs, port, null);
 }
 
 fn pagePath(tabs: Value, port: u16, selected: ?[32]u8) ![]const u8 {
@@ -294,11 +298,11 @@ test "only the absence of a DevTools page permits waiting for startup" {
     for (expected) |item| {
         const parsed = try std.json.parseFromSlice(Value, allocator, item.json, .{});
         defer parsed.deinit();
-        try std.testing.expectError(item.failure, singlePagePath(parsed.value, 8123));
+        try std.testing.expectError(item.failure, pagePath(parsed.value, 8123, null));
     }
     const parsed = try std.json.parseFromSlice(Value, allocator, "[" ++ tab ++ "]", .{});
     defer parsed.deinit();
-    try std.testing.expectEqualStrings(path, try singlePagePath(parsed.value, 8123));
+    try std.testing.expectEqualStrings(path, try pagePath(parsed.value, 8123, null));
 }
 
 test "the additional fixture tab must match the request and the loopback websocket target" {

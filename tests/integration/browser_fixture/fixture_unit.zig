@@ -19,7 +19,6 @@ pub const restarted_keys: [storage.action_count][]const u8 = .{
     "^+q", "^+1", "^+2", "^+3", "^+4", "^+f", "^+w", "^+r", "^+t", "^+e", "^+s",
 };
 pub const original_video = "ZigTest0001";
-pub const changed_video = "ZigTest0002";
 
 pub const Arguments = struct {
     candidate: []const u8,
@@ -52,9 +51,7 @@ pub fn parsePort(data: []const u8) !u16 {
 }
 
 pub fn seed(path: []const u8) !void {
-    var db = try storage.Store.open(allocator, path);
-    defer db.close();
-    try db.save(.{
+    try storage.writeSeedFile(allocator, path, .{
         .preferences = .{ .auto_mode = false, .input_profile_id = manual_a, .reaction_count = 10, .reaction_interval_ms = 1000 },
         .profiles = &.{
             .{ .id = manual_a, .name = "配信者A", .items = &.{
@@ -74,18 +71,17 @@ pub fn seed(path: []const u8) !void {
 }
 
 pub fn changeFixturePreferences(path: []const u8) !void {
-    var db = try storage.Store.open(allocator, path);
-    defer db.close();
-    var snapshot = try db.load(allocator);
-    defer snapshot.deinit();
-    var prefs = snapshot.data.preferences;
+    var opened = try storage.Store.openAndLoad(allocator, path);
+    defer opened.store.close();
+    defer opened.snapshot.deinit();
+    var prefs = opened.snapshot.data.preferences;
     if (prefs.auto_mode or !std.mem.eql(u8, prefs.input_profile_id, manual_a)) return error.FixtureManualCasterMismatch;
     for (prefs.shortcut_keys, storage.default_shortcut_keys) |saved, expected| {
         if (!std.mem.eql(u8, saved, expected)) return error.FixtureDefaultBindingMismatch;
     }
     prefs.shortcut_keys = restarted_keys;
     prefs.input_profile_id = manual_b;
-    try db.savePreferences(prefs);
+    try opened.store.savePreferencesForSnapshot(&opened.snapshot, prefs);
 }
 
 test "browser fixture refuses invalid executable arguments and malformed debugging ports before any GUI work" {
@@ -103,7 +99,7 @@ test "browser fixture refuses invalid executable arguments and malformed debuggi
 }
 
 test "delivery checks detect DOM input plus both Enter edges" {
-    var state: observations.State = .{ .active = "input", .chat = "", .search = "", .video = original_video, .retired_chat = null, .events = &.{}, .reactions = &.{}, .pointers = &.{} };
+    var state: observations.State = .{ .active = "input", .chat = "", .search = "", .video = original_video, .events = &.{}, .reactions = &.{}, .pointers = &.{} };
     try std.testing.expect(state.noDelivery());
     for ([_]observations.Event{
         .{ .type = "input", .id = "input" },
@@ -121,15 +117,14 @@ test "restart preferences preserve all remapped keys and distinct caster and sha
     defer temp.cleanup();
     const root = try temp.dir.realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(root);
-    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "slots.db" });
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "slots.json" });
     defer std.testing.allocator.free(path);
     try seed(path);
     try changeFixturePreferences(path);
-    var db = try storage.Store.open(allocator, path);
-    defer db.close();
-    var snapshot = try db.load(std.testing.allocator);
-    defer snapshot.deinit();
-    const data = snapshot.data;
+    var opened = try storage.Store.openAndLoad(std.testing.allocator, path);
+    defer opened.store.close();
+    defer opened.snapshot.deinit();
+    const data = opened.snapshot.data;
     try std.testing.expect(!data.preferences.auto_mode);
     try std.testing.expectEqualStrings(manual_b, data.preferences.input_profile_id);
     for (restarted_keys, data.preferences.shortcut_keys) |expected, actual| {

@@ -1,17 +1,13 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const spec_constants = @import("spec_constants");
+const domain = @import("domain");
 
-pub const sdk = @import("win_abi.zig");
-
-pub var test_window_alive_override: if (builtin.is_test) ?*const fn (usize) bool else void = if (builtin.is_test) null else {};
+pub const core = @import("win_abi_core");
+pub const sdk = core.uia;
 
 pub fn isWindowAlive(hwnd: usize) bool {
     if (hwnd == 0) return false;
-    if (builtin.is_test) {
-        if (test_window_alive_override) |hook| return hook(hwnd);
-        return true;
-    }
-    return sdk.IsWindow(@ptrFromInt(hwnd)) != sdk.FALSE;
+    return core.IsWindow(@ptrFromInt(hwnd)) != core.FALSE;
 }
 
 pub const Automation = sdk.IUIAutomation;
@@ -20,43 +16,52 @@ pub const Walker = sdk.IUIAutomationTreeWalker;
 pub const Condition = sdk.IUIAutomationCondition;
 pub const CacheRequest = sdk.IUIAutomationCacheRequest;
 pub const Elements = sdk.IUIAutomationElementArray;
-pub const Point = sdk.POINT;
+pub const Point = core.POINT;
 
 pub fn windowProcessId(hwnd: usize) u32 {
     var pid: u32 = 0;
-    _ = sdk.GetWindowThreadProcessId(@ptrFromInt(hwnd), &pid);
+    _ = core.GetWindowThreadProcessId(@ptrFromInt(hwnd), &pid);
     return pid;
+}
+
+pub fn queryProcessBrowserBuf(allocator: std.mem.Allocator, pid: u32, out_buf: *[spec_constants.max_browser_name_bytes]u8) ![]const u8 {
+    if (pid == 0) return error.WindowUnavailable;
+    var stack_path: [1024]u16 = undefined;
+    var heap_path: ?[]u16 = null;
+    defer if (heap_path) |buf| allocator.free(buf);
+    const path = (try core.queryProcessImageNameW(allocator, pid, &stack_path, &heap_path)) orelse return error.BrowserUnavailable;
+    return domain.browser.fromExecutablePathUtf16(path, out_buf, false) orelse return error.BrowserUnavailable;
 }
 
 // Values are the DEFINE_GUID constants in uiautomationclient.h.
 fn guid(a: u32, b: u16, c: u16, d: [8]u8) sdk.GUID {
     return .{ .Data1 = a, .Data2 = b, .Data3 = c, .Data4 = d };
 }
-const automation_class = guid(0xff48dba4, 0x60ef, 0x4201, .{ 0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e });
-const automation_iid = guid(0x30cbe57d, 0xd9d0, 0x452a, .{ 0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee });
+const automation8_class = guid(0xe22ad333, 0xb25f, 0x460c, .{ 0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9 });
+const automation2_iid = guid(0x34723aff, 0x0c9d, 0x49d0, .{ 0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a });
 const value_iid = guid(0xa94cd8b1, 0x0844, 0x4cd6, .{ 0x9d, 0x2d, 0x64, 0x05, 0x37, 0xab, 0x39, 0xe9 });
 const text_iid = guid(0x32eba289, 0x3583, 0x42c9, .{ 0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a });
 const invoke_iid = guid(0xfb377fbe, 0x8ea6, 0x46d5, .{ 0x9c, 0x73, 0x64, 0x99, 0x64, 0x2d, 0x30, 0x59 });
 const legacy_iid = guid(0x828055ad, 0x355b, 0x4435, .{ 0x86, 0xd5, 0x3b, 0x51, 0xc1, 0x4a, 0x9b, 0x1b });
 
-pub fn acquire() !*Automation {
-    try check(sdk.CoInitializeEx(null, sdk.COINIT_MULTITHREADED));
-    errdefer sdk.CoUninitialize();
-    var out: ?*anyopaque = null;
-    try check(sdk.CoCreateInstance(&automation_class, null, sdk.CLSCTX_INPROC_SERVER, &automation_iid, &out));
-    return @ptrCast(@alignCast(out orelse return error.AutomationUnavailable));
-}
+pub const uia_timeout_ms: sdk.DWORD = spec_constants.uia_timeout_ms;
 
-pub fn isTerminalComError(err: anyerror) bool {
-    return switch (err) {
-        error.OutOfMemory,
-        error.ElementNotAvailable,
-        error.AutomationTimeout,
-        error.AutomationDisconnected,
-        error.AccessDenied,
-        => true,
-        else => false,
-    };
+/// Acquires COM/MTA and `IUIAutomation2` with strict 2-second Connection/Transaction timeouts.
+/// Fails explicitly if `IUIAutomation2` or timeout configuration is unavailable.
+pub fn acquire() !*Automation {
+    try check(core.CoInitializeEx(null, core.COINIT_MULTITHREADED));
+    errdefer core.CoUninitialize();
+    var out: ?*anyopaque = null;
+    try check(core.CoCreateInstance(&automation8_class, null, core.CLSCTX_INPROC_SERVER, &automation2_iid, &out));
+    const ptr = out orelse return error.AutomationUnavailable;
+    const auto2: *sdk.IUIAutomation2 = @ptrCast(@alignCast(ptr));
+    const base: *Automation = @ptrCast(@alignCast(ptr));
+    errdefer release(base);
+    const set_conn = auto2.lpVtbl.put_ConnectionTimeout orelse return error.AutomationUnavailable;
+    const set_tx = auto2.lpVtbl.put_TransactionTimeout orelse return error.AutomationUnavailable;
+    try check(set_conn(auto2, uia_timeout_ms));
+    try check(set_tx(auto2, uia_timeout_ms));
+    return base;
 }
 
 /// Returns true only for per-element transient UIA errors safe to skip during tree scans.
@@ -73,28 +78,37 @@ pub fn isTransientElementError(err: anyerror) bool {
 
 pub fn check(hr: sdk.HRESULT) !void {
     if (hr >= 0) return;
-    const code: u32 = @bitCast(hr);
-    return switch (code) {
-        @as(u32, @bitCast(sdk.E_OUTOFMEMORY)) => error.OutOfMemory,
+    return switch (hr) {
+        sdk.E_OUTOFMEMORY => error.OutOfMemory,
         sdk.UIA_E_ELEMENTNOTAVAILABLE => error.ElementNotAvailable,
+        sdk.UIA_E_ELEMENTNOTENABLED => error.ElementNotEnabled,
+        sdk.UIA_E_INVALIDOPERATION => error.InvalidAutomationOperation,
         sdk.UIA_E_TIMEOUT => error.AutomationTimeout,
-        @as(u32, @bitCast(sdk.E_ACCESSDENIED)) => error.AccessDenied,
-        @as(u32, @bitCast(sdk.E_INVALIDARG)) => error.CachePropertyNotRequested,
-        @as(u32, @bitCast(sdk.RPC_E_DISCONNECTED)), sdk.RPC_S_SERVER_UNAVAILABLE, sdk.CO_E_OBJNOTCONNECTED => error.AutomationDisconnected,
+        sdk.E_ACCESSDENIED => error.AccessDenied,
+        sdk.E_INVALIDARG => error.InvalidAutomationArg,
+        sdk.RPC_E_DISCONNECTED, sdk.RPC_S_SERVER_UNAVAILABLE, sdk.CO_E_OBJNOTCONNECTED => error.AutomationDisconnected,
         else => error.AutomationUnavailable,
     };
 }
 
+/// Checks a cached UIA getter HRESULT, mapping `E_INVALIDARG` to `error.CachePropertyNotRequested`
+/// without conflating non-cache argument errors from `ElementFromHandle` / `SafeArray*`.
+pub fn checkCached(hr: sdk.HRESULT) !void {
+    if (hr == sdk.E_INVALIDARG) return error.CachePropertyNotRequested;
+    return check(hr);
+}
+
 pub fn call(comptime method: []const u8, instance: anytype, arguments: anytype) sdk.HRESULT {
-    return @call(.auto, @field(instance.lpVtbl.*, method).?, .{instance} ++ arguments);
+    const func = @field(instance.lpVtbl.*, method) orelse return sdk.E_NOINTERFACE;
+    return @call(.auto, func, .{instance} ++ arguments);
 }
 
 pub fn release(instance: anytype) void {
-    _ = instance.lpVtbl.*.Release.?(instance);
+    if (instance.lpVtbl.*.Release) |f| _ = f(instance);
 }
 
 pub fn retain(instance: anytype) void {
-    _ = instance.lpVtbl.*.AddRef.?(instance);
+    if (instance.lpVtbl.*.AddRef) |f| _ = f(instance);
 }
 
 /// RAII smart pointer for COM interfaces that manage AddRef / Release lifetimes.
@@ -266,89 +280,73 @@ pub const SafeArray = struct {
     }
 };
 
-/// RAII wrapper for WinHTTP session, connection, and request handles.
-pub const WinHttpHandle = struct {
-    raw: ?sdk.HINTERNET = null,
-
-    pub fn fromOwned(raw: ?sdk.HINTERNET) WinHttpHandle {
-        return .{ .raw = raw };
-    }
-
-    pub fn get(self: WinHttpHandle) ?sdk.HINTERNET {
-        return self.raw;
-    }
-
-    pub fn take(self: *WinHttpHandle) ?sdk.HINTERNET {
-        const out = self.raw;
-        self.raw = null;
-        return out;
-    }
-
-    pub fn reset(self: *WinHttpHandle, next: ?sdk.HINTERNET) void {
-        if (self.raw) |handle| _ = sdk.WinHttpCloseHandle(handle);
-        self.raw = next;
-    }
-
-    pub fn deinit(self: *WinHttpHandle) void {
-        self.reset(null);
-    }
-};
-
 pub fn get(comptime T: type, comptime method: []const u8, instance: anytype, arguments: anytype) !T {
     var out = std.mem.zeroes(T);
-    try check(call(method, instance, arguments ++ .{&out}));
+    const hr = call(method, instance, arguments ++ .{&out});
+    if (comptime std.mem.startsWith(u8, method, "get_Cached") or std.mem.startsWith(u8, method, "GetCached")) {
+        try checkCached(hr);
+    } else {
+        try check(hr);
+    }
     return out;
 }
 
-pub fn objectOrNull(comptime T: type, comptime method: []const u8, instance: anytype, arguments: anytype) !?*T {
-    return try get([*c]T, method, instance, arguments);
+pub fn objectOrNull(comptime T: type, comptime method: []const u8, instance: anytype, arguments: anytype) !ComPtr(T) {
+    return ComPtr(T).fromOwned(try get([*c]T, method, instance, arguments));
 }
 
-pub fn object(comptime T: type, comptime method: []const u8, instance: anytype, arguments: anytype) !*T {
-    return (try objectOrNull(T, method, instance, arguments)) orelse error.AutomationUnavailable;
+pub fn object(comptime T: type, comptime method: []const u8, instance: anytype, arguments: anytype) !ComPtr(T) {
+    const raw: ?*T = try get([*c]T, method, instance, arguments);
+    return ComPtr(T).fromOwned(raw orelse return error.AutomationUnavailable);
 }
 
-pub fn objectOrNullPtr(comptime T: type, comptime method: []const u8, instance: anytype, arguments: anytype) !ComPtr(T) {
-    return ComPtr(T).fromOwned(try objectOrNull(T, method, instance, arguments));
+pub fn integerCondition(client: *Automation, property: i32, value: i32) !ComPtr(Condition) {
+    return object(Condition, "CreatePropertyCondition", client, .{ property, Variant.initI4(value).raw });
 }
 
-pub fn objectPtr(comptime T: type, comptime method: []const u8, instance: anytype, arguments: anytype) !ComPtr(T) {
-    return ComPtr(T).fromOwned(try object(T, method, instance, arguments));
+pub fn booleanConditionValue(client: *Automation, property: i32, value: bool) !ComPtr(Condition) {
+    return object(Condition, "CreatePropertyCondition", client, .{ property, Variant.initBool(value).raw });
 }
 
-pub fn integerConditionPtr(client: *Automation, property: i32, value: i32) !ComPtr(Condition) {
-    return ComPtr(Condition).fromOwned(try integerCondition(client, property, value));
-}
-
-pub fn booleanConditionPtr(client: *Automation, property: i32) !ComPtr(Condition) {
-    return ComPtr(Condition).fromOwned(try booleanCondition(client, property));
-}
-
-pub fn booleanConditionValuePtr(client: *Automation, property: i32, value: bool) !ComPtr(Condition) {
-    return ComPtr(Condition).fromOwned(try booleanConditionValue(client, property, value));
+pub fn booleanCondition(client: *Automation, property: i32) !ComPtr(Condition) {
+    return booleanConditionValue(client, property, true);
 }
 
 /// Wraps `base` in `base AND (IsEnabled == true) AND (IsOffscreen == false)` so UIA filters disabled/offscreen nodes server-side.
-pub fn enabledVisibleConditionPtr(client: *Automation, base: *Condition) !ComPtr(Condition) {
-    var enabled = try booleanConditionValuePtr(client, sdk.UIA_IsEnabledPropertyId, true);
+pub fn enabledVisibleCondition(client: *Automation, base: *Condition) !ComPtr(Condition) {
+    var enabled = try booleanConditionValue(client, sdk.UIA_IsEnabledPropertyId, true);
     defer enabled.deinit();
-    var onscreen = try booleanConditionValuePtr(client, sdk.UIA_IsOffscreenPropertyId, false);
+    var onscreen = try booleanConditionValue(client, sdk.UIA_IsOffscreenPropertyId, false);
     defer onscreen.deinit();
-    var visible = try objectPtr(Condition, "CreateAndCondition", client, .{ enabled.get().?, onscreen.get().? });
+    var visible = try object(Condition, "CreateAndCondition", client, .{ enabled.get().?, onscreen.get().? });
     defer visible.deinit();
-    return objectPtr(Condition, "CreateAndCondition", client, .{ base, visible.get().? });
+    return object(Condition, "CreateAndCondition", client, .{ base, visible.get().? });
 }
 
-pub fn textConditionPtr(client: *Automation, property: i32, text: []const u8) !ComPtr(Condition) {
-    return ComPtr(Condition).fromOwned(try textCondition(client, property, text));
+pub fn textCondition(client: *Automation, property: i32, text: []const u8) !ComPtr(Condition) {
+    var value = try Bstr.fromUtf8(text);
+    defer value.deinit();
+    return object(Condition, "CreatePropertyCondition", client, .{ property, BorrowedVariant.fromBstr(value.raw).raw });
 }
 
-pub fn cacheRequestWithPatternsPtr(client: *Automation, properties: []const i32, patterns: []const i32) !ComPtr(CacheRequest) {
-    return ComPtr(CacheRequest).fromOwned(try cacheRequestWithPatterns(client, properties, patterns));
+pub fn cacheRequestWithPatterns(client: *Automation, properties: []const i32, patterns: []const i32) !ComPtr(CacheRequest) {
+    var request = try object(CacheRequest, "CreateCacheRequest", client, .{});
+    errdefer request.deinit();
+    for (properties) |property| {
+        try check(call("AddProperty", request.get().?, .{property}));
+    }
+    for (patterns) |pattern_id| {
+        try check(call("AddPattern", request.get().?, .{pattern_id}));
+    }
+    return request.move();
 }
 
 pub fn flag(comptime method: []const u8, element: *Element) !bool {
     return try get(sdk.BOOL, method, element, .{}) != sdk.FALSE;
+}
+
+pub fn isEnabledOnscreenCached(element: *Element) !bool {
+    return (try flag("get_CachedIsEnabled", element)) and !(try flag("get_CachedIsOffscreen", element));
 }
 
 pub fn string(allocator: std.mem.Allocator, comptime method: []const u8, instance: anytype) ![]const u8 {
@@ -362,53 +360,15 @@ pub fn string(allocator: std.mem.Allocator, comptime method: []const u8, instanc
     };
 }
 
-pub fn integerCondition(client: *Automation, property: i32, value: i32) !*Condition {
-    return object(Condition, "CreatePropertyCondition", client, .{ property, Variant.initI4(value).raw });
-}
-
-pub fn booleanConditionValue(client: *Automation, property: i32, value: bool) !*Condition {
-    return object(Condition, "CreatePropertyCondition", client, .{ property, Variant.initBool(value).raw });
-}
-
-pub fn booleanCondition(client: *Automation, property: i32) !*Condition {
-    return booleanConditionValue(client, property, true);
-}
-
-pub fn textCondition(client: *Automation, property: i32, text: []const u8) !*Condition {
-    var value = try Bstr.fromUtf8(text);
-    defer value.deinit();
-    return object(Condition, "CreatePropertyCondition", client, .{ property, BorrowedVariant.fromBstr(value.raw).raw });
-}
-
-pub fn cacheRequest(client: *Automation, properties: []const i32) !*CacheRequest {
-    return cacheRequestWithPatterns(client, properties, &.{});
-}
-
-pub fn cacheRequestWithPatterns(client: *Automation, properties: []const i32, patterns: []const i32) !*CacheRequest {
-    var request = try objectPtr(CacheRequest, "CreateCacheRequest", client, .{});
-    errdefer request.deinit();
-    for (properties) |property| {
-        try check(call("AddProperty", request.get().?, .{property}));
-    }
-    for (patterns) |pattern_id| {
-        try check(call("AddPattern", request.get().?, .{pattern_id}));
-    }
-    return request.take().?;
-}
-
-fn pattern(comptime T: type, element: *Element, id: i32, iid: *const sdk.GUID) !ComPtr(T) {
+fn queryPattern(comptime T: type, comptime method: []const u8, element: *Element, id: i32, iid: *const sdk.GUID) !ComPtr(T) {
     var out: ?*anyopaque = null;
-    const hr = call("GetCurrentPatternAs", element, .{ id, iid, &out });
-    if (hr == sdk.E_NOINTERFACE or @as(u32, @bitCast(hr)) == sdk.UIA_E_NOTSUPPORTED) return .{};
-    try check(hr);
-    return ComPtr(T).fromOwned(@ptrCast(@alignCast(out)));
-}
-
-fn cachedPattern(comptime T: type, element: *Element, id: i32, iid: *const sdk.GUID) !ComPtr(T) {
-    var out: ?*anyopaque = null;
-    const hr = call("GetCachedPatternAs", element, .{ id, iid, &out });
-    if (hr == sdk.E_NOINTERFACE or @as(u32, @bitCast(hr)) == sdk.UIA_E_NOTSUPPORTED) return .{};
-    try check(hr);
+    const hr = call(method, element, .{ id, iid, &out });
+    if (hr == sdk.E_NOINTERFACE or hr == sdk.UIA_E_NOTSUPPORTED) return .{};
+    if (comptime std.mem.eql(u8, method, "GetCachedPatternAs")) {
+        try checkCached(hr);
+    } else {
+        try check(hr);
+    }
     return ComPtr(T).fromOwned(@ptrCast(@alignCast(out)));
 }
 
@@ -423,15 +383,15 @@ fn ResolvedPattern(comptime T: type) type {
     };
 }
 
-fn cachedOrLivePattern(comptime T: type, element: *Element, id: i32, iid: *const sdk.GUID, comptime use_cache: bool) !ResolvedPattern(T) {
+fn cachedOrLivePattern(comptime T: type, element: *Element, id: i32, iid: *const sdk.GUID, use_cache: bool) !ResolvedPattern(T) {
     if (use_cache) {
-        if (cachedPattern(T, element, id, iid)) |owned| {
+        if (queryPattern(T, "GetCachedPatternAs", element, id, iid)) |owned| {
             return .{ .ptr = owned, .from_cache = true };
         } else |err| {
             if (err != error.CachePropertyNotRequested) return err;
         }
     }
-    return .{ .ptr = try pattern(T, element, id, iid), .from_cache = false };
+    return .{ .ptr = try queryPattern(T, "GetCurrentPatternAs", element, id, iid), .from_cache = false };
 }
 
 pub fn addressCached(allocator: std.mem.Allocator, element: *Element) ![]const u8 {
@@ -444,44 +404,73 @@ pub fn addressCached(allocator: std.mem.Allocator, element: *Element) ![]const u
         string(allocator, "get_CurrentValue", ptr);
 }
 
-fn editableWith(element: *Element, comptime use_cache: bool) !bool {
-    var resolved = try cachedOrLivePattern(sdk.IUIAutomationValuePattern, element, sdk.UIA_ValuePatternId, &value_iid, use_cache);
+fn cachedOrCurrentGet(
+    comptime T: type,
+    comptime cached_method: []const u8,
+    comptime current_method: []const u8,
+    ptr: anytype,
+    from_cache: bool,
+) !T {
+    if (from_cache) {
+        return get(T, cached_method, ptr, .{}) catch |err| {
+            if (err != error.CachePropertyNotRequested) return err;
+            return get(T, current_method, ptr, .{});
+        };
+    }
+    return get(T, current_method, ptr, .{});
+}
+
+pub fn editableCached(element: *Element) !bool {
+    var resolved = try cachedOrLivePattern(sdk.IUIAutomationValuePattern, element, sdk.UIA_ValuePatternId, &value_iid, true);
     defer resolved.deinit();
     if (resolved.ptr.get()) |ptr| {
-        const ro = if (resolved.from_cache)
-            get(sdk.BOOL, "get_CachedIsReadOnly", ptr, .{}) catch |err| blk: {
-                if (err != error.CachePropertyNotRequested) return err;
-                break :blk try get(sdk.BOOL, "get_CurrentIsReadOnly", ptr, .{});
-            }
-        else
-            try get(sdk.BOOL, "get_CurrentIsReadOnly", ptr, .{});
+        const ro = try cachedOrCurrentGet(sdk.BOOL, "get_CachedIsReadOnly", "get_CurrentIsReadOnly", ptr, resolved.from_cache);
         return ro == sdk.FALSE;
     }
     return editableViaTextPattern(element, resolved.from_cache);
 }
 
-pub fn editable(element: *Element) !bool {
-    return editableWith(element, false);
-}
-
-pub fn editableCached(element: *Element) !bool {
-    return editableWith(element, true);
+fn textRangeEndpointEditable(
+    range_ptr: *sdk.IUIAutomationTextRange,
+    move_endpoint: sdk.TextPatternRangeEndpoint,
+    target_endpoint: sdk.TextPatternRangeEndpoint,
+) !bool {
+    if (range_ptr.lpVtbl.Clone == null or range_ptr.lpVtbl.MoveEndpointByRange == null) return false;
+    var cloned = try objectOrNull(sdk.IUIAutomationTextRange, "Clone", range_ptr, .{});
+    defer cloned.deinit();
+    const clone_ptr = cloned.get() orelse return false;
+    const move_hr = call("MoveEndpointByRange", clone_ptr, .{ move_endpoint, range_ptr, target_endpoint });
+    if (move_hr < 0) {
+        if (move_hr == sdk.E_NOTIMPL or move_hr == sdk.E_INVALIDARG or move_hr == sdk.E_NOINTERFACE) return false;
+        check(move_hr) catch |err| {
+            if (isTransientElementError(err)) return false;
+            return err;
+        };
+    }
+    var attr: Variant = .{};
+    defer attr.deinit();
+    try check(call("GetAttributeValue", clone_ptr, .{ sdk.UIA_IsReadOnlyAttributeId, &attr.raw }));
+    return attr.boolVal() == false;
 }
 
 fn editableViaTextPattern(element: *Element, use_cache: bool) !bool {
-    var resolved = if (use_cache)
-        try cachedOrLivePattern(sdk.IUIAutomationTextPattern, element, sdk.UIA_TextPatternId, &text_iid, true)
-    else
-        try cachedOrLivePattern(sdk.IUIAutomationTextPattern, element, sdk.UIA_TextPatternId, &text_iid, false);
+    var resolved = try cachedOrLivePattern(sdk.IUIAutomationTextPattern, element, sdk.UIA_TextPatternId, &text_iid, use_cache);
     defer resolved.deinit();
     const text_ptr = resolved.ptr.get() orelse return false;
-    var range = try objectOrNullPtr(sdk.IUIAutomationTextRange, "get_DocumentRange", text_ptr, .{});
+    var range = try objectOrNull(sdk.IUIAutomationTextRange, "get_DocumentRange", text_ptr, .{});
     defer range.deinit();
     const range_ptr = range.get() orelse return false;
     var attribute: Variant = .{};
     defer attribute.deinit();
     try check(call("GetAttributeValue", range_ptr, .{ sdk.UIA_IsReadOnlyAttributeId, &attribute.raw }));
-    return attribute.boolVal() == false;
+    if (attribute.boolVal()) |is_ro| return !is_ro;
+    // Mixed read-only attributes (VT_UNKNOWN / ReservedMixedAttributeValue, e.g. custom emoji <img>
+    // mixed with editable text in YouTube live chat): probe degenerate end/start endpoints strictly.
+    if (attribute.raw.vt == sdk.VT_UNKNOWN) {
+        if (try textRangeEndpointEditable(range_ptr, sdk.TextPatternRangeEndpoint_Start, sdk.TextPatternRangeEndpoint_End)) return true;
+        if (try textRangeEndpointEditable(range_ptr, sdk.TextPatternRangeEndpoint_End, sdk.TextPatternRangeEndpoint_Start)) return true;
+    }
+    return false;
 }
 
 pub const Invoker = union(enum) {
@@ -492,12 +481,6 @@ pub const Invoker = union(enum) {
         switch (self.*) {
             inline else => |*ptr| ptr.deinit(),
         }
-    }
-
-    /// Preserved compatibility alias for integration tests holding a const `Invoker`.
-    pub fn releasePattern(self: Invoker) void {
-        var owned = self;
-        owned.deinit();
     }
 
     pub fn operate(self: Invoker) !void {
@@ -516,13 +499,7 @@ fn invokerWith(element: *Element, comptime use_cache: bool) !?Invoker {
     var legacy = try cachedOrLivePattern(sdk.IUIAutomationLegacyIAccessiblePattern, element, sdk.UIA_LegacyIAccessiblePatternId, &legacy_iid, use_cache);
     errdefer legacy.deinit();
     const ptr = legacy.ptr.get() orelse return null;
-    const role = if (legacy.from_cache)
-        get(sdk.DWORD, "get_CachedRole", ptr, .{}) catch |err| blk: {
-            if (err != error.CachePropertyNotRequested) return err;
-            break :blk try get(sdk.DWORD, "get_CurrentRole", ptr, .{});
-        }
-    else
-        try get(sdk.DWORD, "get_CurrentRole", ptr, .{});
+    const role = try cachedOrCurrentGet(sdk.DWORD, "get_CachedRole", "get_CurrentRole", ptr, legacy.from_cache);
     if (role != sdk.ROLE_SYSTEM_PUSHBUTTON) {
         legacy.deinit();
         return null;

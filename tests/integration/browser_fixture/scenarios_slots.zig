@@ -1,11 +1,13 @@
 const std = @import("std");
+const files = @import("tool_support").files;
+const ui_contract = @import("ui_contract");
 const r = @import("runner.zig");
+const driver = @import("win.zig");
+const fixture_unit = @import("fixture_unit.zig");
+
 const Runner = r.Runner;
-const files = r.files;
-const ui_contract = r.ui_contract;
-const storage = r.storage;
-const driver = r.driver;
-const sdk = r.sdk;
+const w = driver.w;
+const win_core = driver.win_core;
 const equal = r.equal;
 const require = r.require;
 
@@ -16,45 +18,59 @@ fn slots(self: *Runner, modifier: i16, payloads: [4][]const u8) !void {
         try self.reset(.input, "");
         try self.chordWith(key, modifier);
         _ = try self.waitState(.{ .chat = payload }, label, 3500);
-        sdk.Sleep(150);
+        win_core.Sleep(150);
         const stable = try self.observe(label, false);
         try require(equal(stable.active, "input") and equal(stable.chat, payload) and equal(stable.search, "KEEP") and stable.count("input") > 0);
-        for (stable.events) |event| {
-            if (equal(event.type, "Enter") or (equal(event.type, "keyup") and equal(event.key orelse "", "Enter")))
-                return error.UnexpectedEnterForSlot;
-        }
+        if (!stable.noEnter()) return error.UnexpectedEnterForSlot;
     }
 }
 
 pub fn defaultSlots(self: *Runner) !void {
-    try slots(self, sdk.VK_LMENU, .{ r.a1, r.a2, r.alpha, r.beta });
+    try slots(self, win_core.VK_LMENU, .{ fixture_unit.a1, fixture_unit.a2, fixture_unit.alpha, fixture_unit.beta });
 }
 
 pub fn paletteDoubleClick(self: *Runner) !void {
     try self.reset(.input, "leftREMOVEright");
     try self.action("(document.getElementById('input').setSelectionRange(4, 10), true)");
     try self.chord('Q');
-    const palette = try self.app.waitWindow(r.palette_class, true, 3500);
+    const palette = try self.app.waitWindow(ui_contract.palette_class, true, 3500);
     const list_id = @intFromEnum(ui_contract.PaletteId.list);
-    const list = sdk.GetDlgItem(palette, list_id) orelse return error.FixturePaletteListMissing;
-    try require(driver.windowPid(list) == self.app.pid and sdk.GetParent(list) == palette);
-    const first_row_point: sdk.LPARAM = 8 | (8 << 16);
-    if (sdk.PostMessageW(list, sdk.WM_LBUTTONDBLCLK, sdk.MK_LBUTTON, first_row_point) == 0) return error.FixtureWindowMessage;
-    _ = sdk.PostMessageW(list, sdk.WM_LBUTTONUP, 0, first_row_point);
-    _ = try self.waitState(.{ .chat = "left" ++ r.a1 ++ "right" }, "palette double-click replaces only the selection", 4000);
+    const list = w.GetDlgItem(palette, list_id) orelse return error.FixturePaletteListMissing;
+    try require(driver.windowPid(list) == self.app.pid and w.GetParent(list) == palette);
+    const first_row = try self.listViewItemCenter(list, 0);
+    const first_row_x: w.LPARAM = @as(u16, @bitCast(@as(i16, @intCast(first_row.x))));
+    const first_row_y: w.LPARAM = @as(u16, @bitCast(@as(i16, @intCast(first_row.y))));
+    const first_row_point: w.LPARAM = first_row_x | (first_row_y << 16);
+    if (w.PostMessageW(list, w.WM_LBUTTONDBLCLK, w.MK_LBUTTON, first_row_point) == 0) return error.FixtureWindowMessage;
+    _ = w.PostMessageW(list, w.WM_LBUTTONUP, 0, first_row_point);
+    // Allow Palette to dequeue the double-click and hand foreground back to the browser via handoffForeground.
+    const HandoffCtx = struct {
+        runner: *Runner,
+        palette: win_core.HWND,
+        fn probe(ctx: @This()) !?void {
+            const fg = win_core.GetForegroundWindow();
+            if (win_core.IsWindowVisible(ctx.palette) == 0 and fg == ctx.runner.browser_hwnd) return {};
+            if (fg != null and fg != ctx.runner.browser_hwnd and driver.windowPid(fg) != ctx.runner.app.pid) return error.FixturePaletteHandoffStolen;
+            return null;
+        }
+    };
+    try self.pollApp(void, 1500, 15, error.FixturePaletteHandoffTimeout, HandoffCtx{
+        .runner = self,
+        .palette = palette,
+    }, HandoffCtx.probe);
+    _ = try self.waitState(.{ .chat = "left" ++ fixture_unit.a1 ++ "right" }, "palette double-click replaces only the selection", 4000);
     try self.waitUntilEditable();
     const inserted = try self.observe("palette double-click inserted without sending Enter", false);
-    try require(equal(inserted.chat, "left" ++ r.a1 ++ "right") and equal(inserted.search, "KEEP"));
-    try require(inserted.count("Enter") == 0 and inserted.count("input") > 0);
-    for (inserted.events) |event| try require(!equal(event.key orelse "", "Enter"));
+    try require(equal(inserted.chat, "left" ++ fixture_unit.a1 ++ "right") and equal(inserted.search, "KEEP"));
+    try require(inserted.noEnter() and inserted.count("input") > 0);
 }
 
 pub fn paletteAndReactionHover(self: *Runner) !void {
     try self.reset(.input, "UNCHANGED");
     try self.action("window.fixture.resetReactions() && window.fixture.showReactions(false)");
-    try require(self.app.window(r.palette_class, true) == null);
+    try require(self.app.window(ui_contract.palette_class, true) == null);
     try self.chord('Q');
-    const palette = try self.app.waitWindow(r.palette_class, true, 3500);
+    const palette = try self.app.waitWindow(ui_contract.palette_class, true, 3500);
     try self.record("default palette key opened the owned palette", .{ .pid = self.app.pid, .hwnd = driver.number(palette) });
     try self.closePalette(palette);
     const after_palette = try self.observe("palette key has no input or Enter effect", false);
@@ -66,67 +82,46 @@ pub fn paletteAndReactionHover(self: *Runner) !void {
     try require(before_hover.count("launcher_hover") == 0);
     try self.chord('R');
     _ = try self.waitState(.{ .event = "launcher_hover" }, "reaction display key hovered the launcher", 3500);
-    sdk.Sleep(200);
+    win_core.Sleep(200);
     const after_hover = try self.observe("launcher hover did not input, press Enter, or click", false);
     try require(after_hover.noDelivery() and after_hover.count("launcher_click") == 0 and after_hover.reactions.len == 0 and
         after_hover.pointers.len == 0 and equal(after_hover.chat, "UNCHANGED") and equal(after_hover.search, "KEEP"));
     try self.waitStatusTip("表示用UIへマウスを移動しました（表示は未確認）。");
-    try self.expectPageDiagnostic("diagnostic after moving to the reaction launcher", .{
-        .action = "reactions_show",
-        .state = "hovered",
-        .stage = "表示操作",
-        .worker = "reactions_show",
-    });
+    try self.waitUntilEditable();
 }
 
-pub const changeFixturePreferences = r.fixture_unit.changeFixturePreferences;
-
 pub fn restartedSlots(self: *Runner) !void {
-    const until = sdk.GetTickCount64() + 2000;
-    while (self.app.window(r.document_class, true) != null or self.app.window(r.shortcut_class, true) != null) {
-        if (sdk.GetTickCount64() >= until) return error.FixtureResultDialogDidNotClose;
-        sdk.Sleep(20);
-    }
     try self.returnFromOwnedUi();
     const previous = self.app;
     const previous_host = self.host;
-    if (!previous.owned(previous_host, r.host_class)) return error.FixtureWindowOwnership;
+    if (!previous.owned(previous_host, ui_contract.instance_class)) return error.FixtureWindowOwnership;
     try self.reset(.input, "");
     try self.chord('3');
-    _ = try self.waitState(.{ .chat = r.alpha }, "original candidate inserted with its live worker", 4500);
-    const previous_worker = try driver.ownedWorker(previous);
-    defer _ = sdk.CloseHandle(previous_worker.handle);
+    _ = try self.waitState(.{ .chat = fixture_unit.alpha }, "original candidate inserted with its live worker", 4500);
 
     const candidate_dir = std.fs.path.dirname(previous.path) orelse return error.FixtureCandidateCopy;
-    try changeFixturePreferences(try std.fs.path.join(self.alloc, &.{ candidate_dir, r.database }));
+    try fixture_unit.changeFixturePreferences(try std.fs.path.join(self.alloc, &.{ candidate_dir, r.database }));
     const image = try files.openImmutable(self.alloc, previous.path);
     defer image.close();
     const digest = files.hex(try files.fileDigest(image));
     if (!std.mem.eql(u8, &digest, &self.report.sha256.?)) return error.FixtureCandidateCopy;
     try self.record("isolated DB saved manual caster B and all eleven remapped shortcuts", .{});
 
-    if (!previous.running() or sdk.WaitForSingleObject(previous_worker.handle, 0) != sdk.WAIT_TIMEOUT) return error.FixtureWorkerMissing;
-    try self.record("original worker is alive before same-path restart", .{ .pid = previous_worker.pid });
-    const code = try previous.closeGracefully(r.host_class);
+    if (!previous.running()) return error.FixtureWorkerMissing;
+    const code = try previous.closeGracefully(ui_contract.instance_class);
     if (code != 0) return error.FixtureOriginalAppDidNotExitCleanly;
     self.report.app_exit = code;
-    if (sdk.WaitForSingleObject(previous_worker.handle, 0) != sdk.WAIT_OBJECT_0) return error.FixturePreviousWorkerSurvivedRestart;
-    var worker_exit: sdk.DWORD = undefined;
-    if (sdk.GetExitCodeProcess(previous_worker.handle, &worker_exit) == 0 or worker_exit != 1)
-        return error.FixtureUnexpectedPreviousWorkerExit;
-    self.report.previous_worker_exit = worker_exit;
     try previous.finishJob();
-    try self.record("original app exited before same-path relaunch", .{ .pid = previous.pid, .hwnd = driver.number(previous_host) });
-    try self.record("original worker exited with the disconnect code", .{ .pid = previous_worker.pid });
+    try self.record("original app exited cleanly before same-path relaunch", .{ .pid = previous.pid, .hwnd = driver.number(previous_host) });
 
     // A duplicate quiet launch recalls the resident. Relaunch after closing it.
     const replacement = try driver.Child.start(&.{ previous.path, "--quiet" }, candidate_dir, false);
     defer replacement.deinit();
-    defer r.closeChild(replacement, r.host_class, &self.report.restarted_app_exit, self.report);
+    defer r.closeChild(replacement, ui_contract.instance_class, &self.report.restarted_app_exit, self.report);
     try require(replacement.pid != previous.pid);
     self.report.restarted_app_pid = replacement.pid;
-    const host = try replacement.waitWindow(r.host_class, false, 9500);
-    try replacement.waitForDispatch(host, r.host_class);
+    const host = try replacement.waitWindow(ui_contract.instance_class, false, 9500);
+    try replacement.waitForDispatch(host, ui_contract.instance_class);
     self.app = replacement;
     self.host = host;
     defer {
@@ -139,17 +134,19 @@ pub fn restartedSlots(self: *Runner) !void {
 
     try self.reset(.input, "UNCHANGED");
     for ([_]i16{ '1', '2', '3', '4' }) |key| try self.chord(key);
-    sdk.Sleep(3000);
+    try self.app.waitForDispatch(self.host, ui_contract.instance_class);
+    try self.waitUntilEditable();
+    win_core.Sleep(300);
     const obsolete = try self.observe("old Ctrl+Alt bindings perform no insertion or Enter after restart", false);
     try require(obsolete.noDelivery() and equal(obsolete.chat, "UNCHANGED") and equal(obsolete.search, "KEEP"));
-    try slots(self, sdk.VK_LSHIFT, .{ r.b1, r.b2, r.alpha, r.beta });
+    try slots(self, win_core.VK_LSHIFT, .{ fixture_unit.b1, fixture_unit.b2, fixture_unit.alpha, fixture_unit.beta });
     try verifyRestartedPageKeys(self);
 }
 
 fn verifyRestartedPageKeys(self: *Runner) !void {
-    const shift = sdk.VK_LSHIFT;
+    const shift: i16 = @intCast(win_core.VK_LSHIFT);
     try self.chordWith('Q', shift);
-    const palette = try self.app.waitWindow(r.palette_class, true, 3500);
+    const palette = try self.app.waitWindow(ui_contract.palette_class, true, 3500);
     try self.foregroundPalette(palette);
     try self.record("remapped palette shortcut opened the owned palette", .{ .hwnd = driver.number(palette), .pid = self.app.pid });
     try self.closePalette(palette);
@@ -170,7 +167,7 @@ fn verifyRestartedPageKeys(self: *Runner) !void {
     try self.reset(.input, "SEND_CHAT");
     try self.chordWith('E', shift);
     _ = try self.waitState(.enter, "remapped explicit Enter shortcut reached chat", 3500);
-    sdk.Sleep(150);
+    win_core.Sleep(150);
     const sent = try self.observe("remapped explicit Enter produced one Enter and no insertion", false);
     try require(sent.count("Enter") == 1 and sent.count("input") == 0 and equal(sent.chat, "SEND_CHAT"));
     try self.waitUntilEditable();
@@ -180,16 +177,12 @@ fn verifyRestartedPageKeys(self: *Runner) !void {
     try self.reset(.input, "KEEP_CHAT");
     try self.chordWith('T', shift);
     _ = try self.waitState(.{ .reactions = 1 }, "remapped reaction shortcut started a real operation", 4500);
-    try self.keys(&.{ sdk.VK_LCONTROL, shift, 'S' });
-    const result = try self.waitProgress("中止しました", "remapped stop took effect while its keys were held", 4500);
-    try self.keys(&.{ -'S', -shift, -sdk.VK_LCONTROL });
-    const stopped = try self.observe("remapped stop retained the acknowledged count", false);
-    try require(stopped.reactions.len > 0 and stopped.reactions.len < 10 and stopped.noDelivery());
-    var counts: [32]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&counts, "{d} / 10", .{stopped.reactions.len});
-    try require(std.mem.indexOf(u8, result, expected) != null);
-    sdk.Sleep(1150);
-    try require((try self.observe("no later operation followed the remapped stop", false)).reactions.len == stopped.reactions.len);
+    const vk_lctrl: i16 = @intCast(win_core.VK_LCONTROL);
+    try self.keys(&.{ vk_lctrl, shift, 'S' });
+    const result = try self.waitReactionFinished(.stopped, "remapped stop took effect while its keys were held", 4500);
+    try self.keys(&.{ -'S', -shift, -vk_lctrl });
+    const after_stop = try self.assertStoppedReactions(result.snapshot, 1, 1150, "remapped stop retained the acknowledged count", "no later operation followed the remapped stop");
+    try require(after_stop.noDelivery());
     try self.waitUntilEditable();
 
     try self.action("window.fixture.resetReactions() && window.fixture.showReactions(false)");

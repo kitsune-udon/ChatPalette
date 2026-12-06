@@ -1,367 +1,478 @@
-//! Level-4 Worker session state: page/focus proof cache, reply payload, and shared context validation.
+//! Worker session state: 4-slot fixed-array `PageSession` cache (page proof + chat/comment inputs
+//! + reaction button group), focus proof, reply payload, and shared context validation.
 const std = @import("std");
+const builtin = @import("builtin");
 const domain = @import("domain");
-const spec_constants = @import("spec_constants");
-const framing = @import("worker_frame");
-const resolution = @import("resolve_deadline");
-const input_channel = @import("input_channel");
-const fixed_lru = @import("fixed_lru.zig");
-const uia = @import("uia.zig");
+const protocol = @import("protocol.zig");
+const uia_core = @import("uia_core.zig");
+const uia_chrome = @import("uia_chrome.zig");
+const uia_input = @import("uia_input.zig");
 const win = @import("windows.zig");
 
 const eq = std.mem.eql;
 
-pub const chat_cache_slots: usize = spec_constants.chat_cache_slots;
+pub const page_session_slots: usize = 4;
+pub const ReactionGroup = [domain.reaction.token_count]win.ComPtr(win.Element);
 
-pub const Reply = struct {
-    state: framing.State = .unavailable,
-    video: ?uia.Video = null,
-    author: []const u8 = "",
-    channel: []const u8 = "",
-    detail: []const u8 = "",
-    page: ?[32]u8 = null,
-};
+pub fn cloneReactionGroup(group: *const ReactionGroup) ReactionGroup {
+    var out: ReactionGroup = undefined;
+    for (group, 0..) |slot, i| out[i] = slot.clone();
+    return out;
+}
+
+pub fn deinitReactionGroup(group: *ReactionGroup) void {
+    for (group) |*element| element.deinit();
+}
+
+pub const Reply = protocol.Reply;
 
 pub const FocusProof = struct {
     hwnd: usize,
+    window_pid: u32 = 0,
     element: win.ComPtr(win.Element),
     token: [32]u8,
-    video: uia.Video,
+    video: uia_core.Video,
+    page_token: ?[32]u8 = null,
 
     pub fn deinit(self: *FocusProof) void {
         self.element.deinit();
     }
 };
 
-pub const PageProof = struct {
+pub const ReactionGroupSlot = struct {
+    browser_len: u8 = 0,
+    browser_buf: [64]u8 = undefined,
+    group: ReactionGroup = @splat(.{}),
+
+    pub fn isSet(self: *const ReactionGroupSlot) bool {
+        return self.browser_len != 0 and self.group[0].get() != null;
+    }
+
+    pub fn browser(self: *const ReactionGroupSlot) []const u8 {
+        return self.browser_buf[0..self.browser_len];
+    }
+
+    pub fn set(self: *ReactionGroupSlot, browser_name: []const u8, next: ReactionGroup) void {
+        self.clear();
+        self.browser_len = @intCast(@min(browser_name.len, self.browser_buf.len));
+        @memcpy(self.browser_buf[0..self.browser_len], browser_name[0..self.browser_len]);
+        self.group = next;
+    }
+
+    pub fn clear(self: *ReactionGroupSlot) void {
+        deinitReactionGroup(&self.group);
+        self.browser_len = 0;
+    }
+};
+
+pub const PageSession = struct {
     hwnd: usize,
+    window_pid: u32 = 0,
     element: win.ComPtr(win.Element),
     token: [32]u8,
-    video: uia.Video,
+    video: uia_core.Video,
+    chat_input: win.ComPtr(win.Element) = .{},
+    comment_input: win.ComPtr(win.Element) = .{},
+    reactions: ReactionGroupSlot = .{},
 
-    pub fn deinit(self: *PageProof) void {
+    pub fn deinit(self: *PageSession) void {
+        self.reactions.clear();
+        self.comment_input.deinit();
+        self.chat_input.deinit();
         self.element.deinit();
     }
 };
 
-pub const PreparedInput = struct {
-    element: win.ComPtr(win.Element),
-    page_token: [32]u8,
-    kind: domain.youtube.InputKind,
-    used_focus_proof: bool,
-
-    pub fn deinit(self: *PreparedInput) void {
-        self.element.deinit();
-    }
+/// Flat page binding state passed through `RequestContext` without intermediate union conversions.
+pub const BoundPage = struct {
+    document: ?*win.Element = null,
+    token: ?[32]u8 = null,
+    token_resolved: bool = false,
+    lookup: ?uia_chrome.DocumentLookup = null,
+    polled: bool = false,
+    saved_video: ?uia_core.Video = null,
 };
 
-pub const ChatCacheEntry = struct {
-    hwnd: usize,
-    page: ?[32]u8,
-    video: uia.Video,
-    element: win.ComPtr(win.Element),
+pub const VerifiedInput = struct {
+    element: win.ComPtr(win.Element) = .{},
+    kind: domain.youtube.InputKind = .chat,
+    stored: bool = false,
+
+    pub fn set(self: *VerifiedInput, element: *win.Element, kind: domain.youtube.InputKind, already_stored: bool) void {
+        self.element.resetRetained(element);
+        self.kind = kind;
+        self.stored = already_stored;
+    }
+
+    pub fn deinit(self: *VerifiedInput) void {
+        self.element.deinit();
+        self.stored = false;
+    }
 };
 
 pub const RequestContext = struct {
-    mode: framing.Mode,
-    req: framing.ParsedRequest,
-    window: *uia.Window,
-    video: uia.Video,
-    binding: ?uia.DocumentLookup,
-    existing: ?*const PageProof,
-    page: ?*win.Element,
-    page_token: ?[32]u8,
-    proof: ?*const FocusProof,
-    prepared_input: ?*const PreparedInput,
-    committed_state: ?framing.State,
-    permit: ?*const input_channel.Authorization = null,
-    obs: *uia.RequestObservation,
-    verified_chat: ?*win.ComPtr(win.Element) = null,
-};
+    window: *uia_core.Window,
+    video: uia_core.Video,
+    page: BoundPage = .{},
+    fg_loss_state: protocol.State = .wrong_window,
+    exec: protocol.ExecutionToken = .{},
+    obs: *uia_chrome.RequestObservation,
+    scratch: std.mem.Allocator = std.heap.c_allocator,
 
-pub const PageSessionCache = struct {
-    pub const EvictHook = struct {
-        ctx: *anyopaque,
-        onEvict: *const fn (*anyopaque, usize, [32]u8) void,
+    pub const RecheckOptions = struct {
+        video: bool = false,
+        page: bool = false,
+        foreground: bool = false,
+        fresh: bool = false,
+        fg_loss_state: ?protocol.State = null,
     };
 
-    page_proofs: fixed_lru.FixedLru(PageProof, chat_cache_slots) = .{},
-    chat_cache: fixed_lru.FixedLru(ChatCacheEntry, chat_cache_slots) = .{},
-    evict_hook: ?EvictHook = null,
-
-    fn deinitPageOnly(_: void, proof: *PageProof) void {
-        proof.deinit();
+    fn checkExec(self: RequestContext, reply: *Reply) bool {
+        if (self.exec.isCancelled()) {
+            reply.state = .cancelled;
+            reply.clearPayload();
+            return false;
+        }
+        if (self.exec.isTimedOut()) {
+            reply.state = .changed;
+            return false;
+        }
+        return true;
     }
 
-    fn deinitChat(_: void, entry: *ChatCacheEntry) void {
-        entry.element.deinit();
+    pub fn recheck(self: RequestContext, core: *uia_core.UiaCore, opts: RecheckOptions, reply: *Reply) !bool {
+        if (!self.checkExec(reply)) return false;
+        const page_obs: ?*uia_chrome.RequestObservation = if (opts.fresh) null else self.obs;
+        const fg_loss = opts.fg_loss_state orelse self.fg_loss_state;
+        if (opts.video) {
+            if (opts.fresh) self.obs.clearVideo();
+            if (!try sameVideoObserved(core, self.window, self.video, self.obs, self.scratch)) {
+                reply.state = .changed;
+                return false;
+            }
+        }
+        if (opts.page) {
+            if (self.page.document) |doc| {
+                switch (try uia_chrome.documentActiveStateObserved(core, self.window, doc, page_obs)) {
+                    .active => {},
+                    .wrong_window => {
+                        reply.state = fg_loss;
+                        return false;
+                    },
+                    .changed => {
+                        reply.state = .changed;
+                        return false;
+                    },
+                }
+            } else if (opts.video) {
+                if (!try uia_chrome.foregroundObserved(core, self.window, page_obs)) {
+                    reply.state = fg_loss;
+                    return false;
+                }
+            }
+        }
+        if (opts.foreground and !self.window.isForeground()) {
+            reply.state = fg_loss;
+            return false;
+        }
+        return self.checkExec(reply);
+    }
+};
+
+/// Simple 4-slot address-stable fixed-array cache for per-page sessions,
+/// owning the active `FocusProof` directly so evictions never need external focus-slot plumbing.
+pub const PageSessionCache = struct {
+    const Lru = uia_core.FixedLru(PageSession, page_session_slots);
+
+    lru: Lru = .{},
+    focus: ?FocusProof = null,
+
+    fn isWindowAndPidAlive(hwnd: usize, window_pid: u32) bool {
+        const alive = if (builtin.is_test) hwnd != 0 else win.isWindowAlive(hwnd);
+        if (!alive) return false;
+        if (!builtin.is_test and window_pid == 0) return false;
+        if (window_pid != 0) {
+            const live_pid = win.windowProcessId(hwnd);
+            if (live_pid == 0 or live_pid != window_pid) return false;
+        }
+        return true;
     }
 
-    fn evictPageWithChat(self: *PageSessionCache, proof: *PageProof) void {
-        const evicted_hwnd = proof.hwnd;
-        const evicted_token = proof.token;
-        proof.deinit();
-        self.evictChat(evicted_hwnd, evicted_token);
-        if (self.evict_hook) |hook| hook.onEvict(hook.ctx, evicted_hwnd, evicted_token);
+    fn isSessionAlive(page: *const PageSession) bool {
+        return isWindowAndPidAlive(page.hwnd, page.window_pid);
+    }
+
+    pub fn setFocus(self: *PageSessionCache, next: FocusProof) void {
+        self.clearFocus();
+        self.focus = next;
+    }
+
+    pub fn clearFocus(self: *PageSessionCache) void {
+        if (self.focus) |*saved| {
+            saved.deinit();
+            self.focus = null;
+        }
+    }
+
+    pub fn consumeFocus(self: *PageSessionCache, preserve: bool, hwnd: usize) ?FocusProof {
+        if (preserve) {
+            if (self.focus) |saved| {
+                if (saved.hwnd != hwnd) {
+                    self.focus = null;
+                    return saved;
+                }
+            }
+            return null;
+        }
+        const saved = self.focus;
+        self.focus = null;
+        return saved;
+    }
+
+    pub fn clearFocusIfVideoDiffers(self: *PageSessionCache, video: uia_core.Video) void {
+        if (self.focus) |saved| {
+            if (!eq(u8, &saved.video, &video)) self.clearFocus();
+        }
+    }
+
+    pub fn bindFocusPageToken(self: *PageSessionCache, hwnd: usize, tok: [32]u8) void {
+        if (self.focus) |*saved| {
+            if (saved.hwnd == hwnd and saved.page_token == null) {
+                saved.page_token = tok;
+            }
+        }
+    }
+
+    pub fn clearFocusIfUnbound(self: *PageSessionCache, hwnd: usize) void {
+        if (self.focus) |saved| {
+            if (saved.hwnd == hwnd and saved.page_token == null) self.clearFocus();
+        }
+    }
+
+    fn clearMatchingFocus(self: *PageSessionCache, hwnd: usize, token: [32]u8) void {
+        if (self.focus) |saved| {
+            if (saved.hwnd == hwnd and std.meta.eql(saved.page_token, token)) self.clearFocus();
+        }
+    }
+
+    pub fn pruneDeadSessions(self: *PageSessionCache) void {
+        for (0..page_session_slots) |i| {
+            if (self.lru.slots[i]) |*page| {
+                if (!isSessionAlive(page)) self.evictSlot(i);
+            }
+        }
+        if (self.focus) |saved| {
+            if (!isWindowAndPidAlive(saved.hwnd, saved.window_pid)) self.clearFocus();
+        }
+    }
+
+    fn evictSlot(self: *PageSessionCache, idx: usize) void {
+        if (self.lru.slots[idx]) |*page| {
+            const evicted_hwnd = page.hwnd;
+            const evicted_token = page.token;
+            self.lru.evictSlot(idx);
+            self.clearMatchingFocus(evicted_hwnd, evicted_token);
+        }
     }
 
     pub fn deinit(self: *PageSessionCache) void {
-        self.page_proofs.clear({}, deinitPageOnly);
-        self.chat_cache.clear({}, deinitChat);
+        self.clearFocus();
+        for (0..page_session_slots) |i| self.evictSlot(i);
     }
 
-    /// Evicts the page proof matching `(hwnd, token)` and cascades cleanup to `chat_cache` and `evict_hook`.
-    pub fn evictPage(self: *PageSessionCache, hwnd: usize, token: [32]u8) void {
-        var i: usize = 0;
-        while (i < self.page_proofs.len) {
-            const proof = &self.page_proofs.items[i];
-            if (proof.hwnd == hwnd and eq(u8, &proof.token, &token)) {
-                self.page_proofs.removeAt(i, self, evictPageWithChat);
-                return;
+    pub fn len(self: *const PageSessionCache) usize {
+        return self.lru.len;
+    }
+
+    pub fn evictWindow(self: *PageSessionCache, hwnd: usize) void {
+        for (0..page_session_slots) |i| {
+            if (self.lru.slots[i]) |*page| {
+                if (page.hwnd == hwnd) self.evictSlot(i);
             }
-            i += 1;
+        }
+        if (self.focus) |saved| {
+            if (saved.hwnd == hwnd) self.clearFocus();
         }
     }
 
-    pub fn pageProof(self: *PageSessionCache, hwnd: usize, token: []const u8) ?*const PageProof {
-        const Ctx = struct {
-            cache: *PageSessionCache,
-            hwnd: usize,
-            token: []const u8,
-            fn visit(c: @This(), proof: *PageProof) fixed_lru.FixedLru(PageProof, chat_cache_slots).ScanAction {
-                if (!win.isWindowAlive(proof.hwnd)) {
-                    return if (proof.hwnd == c.hwnd and eq(u8, c.token, &proof.token)) .remove_and_stop else .remove;
-                }
-                if (proof.hwnd == c.hwnd and eq(u8, c.token, &proof.token)) return .hit;
-                return .skip;
-            }
-            fn onRemove(c: @This(), proof: *PageProof) void {
-                c.cache.evictPageWithChat(proof);
-            }
-        };
-        return self.page_proofs.scanMru(Ctx{ .cache = self, .hwnd = hwnd, .token = token }, Ctx.visit, Ctx.onRemove);
-    }
-
-    /// Single MRU-first pass over `page_proofs`: returns an existing proof token for `(hwnd, doc, video)` (promoting it to MRU),
-    /// evicts dead HWNDs and `ElementNotAvailable` closed-tab proofs, propagates fatal COM errors,
-    /// and stops immediately after SPA-evicting a mismatched-video proof for the same `(hwnd, doc)`.
-    pub fn resolveDocToken(self: *PageSessionCache, client: *uia.Client, hwnd: usize, doc: *win.Element, video: uia.Video) !?[32]u8 {
-        var fatal_err: ?anyerror = null;
-        const Ctx = struct {
-            cache: *PageSessionCache,
-            client: *uia.Client,
-            hwnd: usize,
-            doc: *win.Element,
-            video: uia.Video,
-            fatal: *?anyerror,
-            fn visit(c: @This(), saved: *PageProof) fixed_lru.FixedLru(PageProof, chat_cache_slots).ScanAction {
-                if (!win.isWindowAlive(saved.hwnd)) return .remove;
-                if (saved.hwnd != c.hwnd) return .skip;
-                const same = c.client.same(saved.element.get().?, c.doc) catch |err| {
-                    if (err == error.ElementNotAvailable) return .remove;
-                    if (win.isTransientElementError(err)) return .skip;
-                    c.fatal.* = err;
-                    return .stop;
-                };
-                if (!same) return .skip;
-                if (eq(u8, &saved.video, &c.video)) return .hit;
-                return .remove_and_stop;
-            }
-            fn onRemove(c: @This(), proof: *PageProof) void {
-                c.cache.evictPageWithChat(proof);
-            }
-        };
-        const hit = self.page_proofs.scanMru(
-            Ctx{ .cache = self, .client = client, .hwnd = hwnd, .doc = doc, .video = video, .fatal = &fatal_err },
-            Ctx.visit,
-            Ctx.onRemove,
-        );
-        if (fatal_err) |err| return err;
-        return if (hit) |found| found.token else null;
-    }
-
-    /// Inserts a fresh page proof for a document already verified absent by `resolveDocToken`,
-    /// avoiding a redundant `CompareElements` pass and skipping guaranteed-miss bound-chat scans.
-    pub fn insertPageProof(
-        self: *PageSessionCache,
-        client: *uia.Client,
-        window: *uia.Window,
-        doc: *win.Element,
-        video: uia.Video,
-        deadline: ?u64,
-    ) ![32]u8 {
-        if (deadline) |value| try resolution.check(value);
-        var bytes: [16]u8 = undefined;
-        std.crypto.random.bytes(&bytes);
-        const token = std.fmt.bytesToHex(bytes, .lower);
-        _ = self.page_proofs.push(.{
-            .hwnd = window.hwnd,
-            .element = win.ComPtr(win.Element).initRetained(doc),
-            .token = token,
-            .video = video,
-        }, self, evictPageWithChat);
-        self.promoteUnboundChatChecked(client, window, doc, video, token, false);
-        return token;
-    }
-
-    pub fn promoteUnboundChat(
-        self: *PageSessionCache,
-        client: *uia.Client,
-        window: *uia.Window,
-        doc: *win.Element,
-        video: uia.Video,
-        token: [32]u8,
-    ) void {
-        self.promoteUnboundChatChecked(client, window, doc, video, token, true);
-    }
-
-    fn promoteUnboundChatChecked(
-        self: *PageSessionCache,
-        client: *uia.Client,
-        window: *uia.Window,
-        doc: *win.Element,
-        video: uia.Video,
-        token: [32]u8,
-        check_existing_bound: bool,
-    ) void {
-        var has_bound: ?bool = null;
-        var i: usize = 0;
-        while (i < self.chat_cache.len) {
-            const entry = &self.chat_cache.items[i];
-            if (entry.hwnd == window.hwnd and entry.page == null and eq(u8, &entry.video, &video)) {
-                const belongs = client.inDocumentCached(window, entry.element.get().?, doc) catch false;
-                if (belongs) {
-                    if (has_bound == null) {
-                        has_bound = check_existing_bound and self.cachedChat(window.hwnd, token, video) != null;
-                    }
-                    if (has_bound.?) {
-                        self.chat_cache.removeAt(i, {}, deinitChat);
-                        continue;
-                    }
-                    entry.page = token;
-                    _ = self.chat_cache.promote(i);
+    pub fn evictPage(self: *PageSessionCache, hwnd: usize, token: [32]u8) void {
+        for (0..page_session_slots) |i| {
+            if (self.lru.slots[i]) |*page| {
+                if (page.hwnd == hwnd and eq(u8, &page.token, &token)) {
+                    self.evictSlot(i);
                     return;
                 }
             }
-            i += 1;
         }
     }
 
-    pub fn cachedChat(self: *PageSessionCache, hwnd: usize, page: ?[32]u8, video: uia.Video) ?*win.Element {
-        const Ctx = struct {
-            hwnd: usize,
-            page: ?[32]u8,
-            video: uia.Video,
-            fn visit(c: @This(), entry: *ChatCacheEntry) fixed_lru.FixedLru(ChatCacheEntry, chat_cache_slots).ScanAction {
-                if (!win.isWindowAlive(entry.hwnd)) return .remove;
-                if (entry.hwnd == c.hwnd and std.meta.eql(entry.page, c.page) and eq(u8, &entry.video, &c.video)) return .hit;
-                return .skip;
-            }
-            fn onRemove(_: @This(), entry: *ChatCacheEntry) void {
-                entry.element.deinit();
-            }
-        };
-        const hit = self.chat_cache.scanMru(Ctx{ .hwnd = hwnd, .page = page, .video = video }, Ctx.visit, Ctx.onRemove) orelse return null;
-        return hit.element.get();
+    pub fn pageProof(self: *PageSessionCache, hwnd: usize, token: [32]u8) ?*const PageSession {
+        return self.findSessionMut(hwnd, token, null);
     }
 
-    pub fn storeChat(self: *PageSessionCache, hwnd: usize, page: ?[32]u8, video: uia.Video, element: *win.Element) void {
-        const Ctx = struct {
-            hwnd: usize,
-            page: ?[32]u8,
-            video: uia.Video,
-            element: *win.Element,
-            fn visit(c: @This(), entry: *ChatCacheEntry) fixed_lru.FixedLru(ChatCacheEntry, chat_cache_slots).ScanAction {
-                if (!win.isWindowAlive(entry.hwnd)) return .remove;
-                if (entry.hwnd == c.hwnd and std.meta.eql(entry.page, c.page)) {
-                    entry.video = c.video;
-                    entry.element.resetRetained(c.element);
-                    return .hit;
+    pub fn resolveDocToken(self: *PageSessionCache, core: *uia_core.UiaCore, hwnd: usize, doc: *win.Element, video: uia_core.Video) !?[32]u8 {
+        // Scan in MRU order (at most 4 slots).
+        var order: [page_session_slots]usize = undefined;
+        var count: usize = 0;
+        for (0..page_session_slots) |i| {
+            if (self.lru.slots[i] != null) {
+                order[count] = i;
+                count += 1;
+            }
+        }
+        for (0..count) |a| {
+            var best = a;
+            for (a + 1..count) |b| {
+                if (self.lru.ticks[order[b]] > self.lru.ticks[order[best]]) best = b;
+            }
+            const tmp = order[a];
+            order[a] = order[best];
+            order[best] = tmp;
+        }
+        for (order[0..count]) |i| {
+            const saved = &(self.lru.slots[i] orelse continue);
+            if (!isSessionAlive(saved)) {
+                self.evictSlot(i);
+                continue;
+            }
+            if (saved.hwnd != hwnd) continue;
+            const same = core.same(saved.element.get().?, doc) catch |err| {
+                if (err == error.ElementNotAvailable) {
+                    self.evictSlot(i);
+                    continue;
                 }
-                return .skip;
+                if (win.isTransientElementError(err)) continue;
+                return err;
+            };
+            if (!same) continue;
+            if (eq(u8, &saved.video, &video)) {
+                self.lru.touch(i);
+                return saved.token;
             }
-            fn onRemove(_: @This(), entry: *ChatCacheEntry) void {
-                entry.element.deinit();
-            }
-        };
-        if (self.chat_cache.scanMru(
-            Ctx{ .hwnd = hwnd, .page = page, .video = video, .element = element },
-            Ctx.visit,
-            Ctx.onRemove,
-        ) != null) return;
-        _ = self.chat_cache.push(.{
+            self.evictSlot(i);
+            return null;
+        }
+        return null;
+    }
+
+    pub fn insertPageSession(
+        self: *PageSessionCache,
+        hwnd: usize,
+        doc: *win.Element,
+        video: uia_core.Video,
+        deadline: ?u64,
+    ) ![32]u8 {
+        if (deadline) |value| try protocol.checkDeadline(value);
+        var bytes: [16]u8 = undefined;
+        std.crypto.random.bytes(&bytes);
+        const token = std.fmt.bytesToHex(bytes, .lower);
+        const live_pid = win.windowProcessId(hwnd);
+
+        const picked = self.lru.selectSlot();
+        if (picked.occupied) self.evictSlot(picked.idx);
+        self.lru.len += 1;
+        self.lru.slots[picked.idx] = .{
             .hwnd = hwnd,
-            .page = page,
+            .window_pid = live_pid,
+            .element = win.ComPtr(win.Element).initRetained(doc),
+            .token = token,
             .video = video,
-            .element = win.ComPtr(win.Element).initRetained(element),
-        }, {}, deinitChat);
+        };
+        self.lru.touch(picked.idx);
+        return token;
+    }
+
+    fn findSessionMut(self: *PageSessionCache, hwnd: usize, page: [32]u8, video: ?uia_core.Video) ?*PageSession {
+        for (0..page_session_slots) |i| {
+            if (self.lru.slots[i]) |*entry| {
+                if (!isSessionAlive(entry)) {
+                    self.evictSlot(i);
+                    continue;
+                }
+                if (entry.hwnd == hwnd and eq(u8, &entry.token, &page)) {
+                    if (video) |v| {
+                        if (!eq(u8, &entry.video, &v)) continue;
+                    }
+                    self.lru.touch(i);
+                    return &self.lru.slots[i].?;
+                }
+            }
+        }
+        return null;
+    }
+
+    pub fn cachedInput(self: *PageSessionCache, hwnd: usize, page: ?[32]u8, video: uia_core.Video, kind: ?domain.youtube.InputKind) ?uia_input.CachedInput {
+        const tok = page orelse return null;
+        const entry = self.findSessionMut(hwnd, tok, video) orelse return null;
+        if (kind) |want| {
+            const ptr = switch (want) {
+                .chat => entry.chat_input.get(),
+                .comment => entry.comment_input.get(),
+            } orelse return null;
+            return .{ .element = ptr, .kind = want };
+        }
+        if (entry.chat_input.get()) |ptr| return .{ .element = ptr, .kind = .chat };
+        if (entry.comment_input.get()) |ptr| return .{ .element = ptr, .kind = .comment };
+        return null;
+    }
+
+    pub fn cachedChat(self: *PageSessionCache, hwnd: usize, page: ?[32]u8, video: uia_core.Video) ?*win.Element {
+        const hit = self.cachedInput(hwnd, page, video, .chat) orelse return null;
+        return hit.element;
+    }
+
+    pub fn storeInput(self: *PageSessionCache, hwnd: usize, page: ?[32]u8, video: uia_core.Video, element: *win.Element, kind: domain.youtube.InputKind) void {
+        const tok = page orelse return;
+        const entry = self.findSessionMut(hwnd, tok, video) orelse return;
+        switch (kind) {
+            .chat => entry.chat_input.resetRetained(element),
+            .comment => entry.comment_input.resetRetained(element),
+        }
+    }
+
+    pub fn evictInput(self: *PageSessionCache, hwnd: usize, page: ?[32]u8, kind: ?domain.youtube.InputKind) void {
+        const tok = page orelse return;
+        const entry = self.findSessionMut(hwnd, tok, null) orelse return;
+        if (kind) |want| {
+            switch (want) {
+                .chat => entry.chat_input.deinit(),
+                .comment => entry.comment_input.deinit(),
+            }
+            return;
+        }
+        entry.chat_input.deinit();
+        entry.comment_input.deinit();
     }
 
     pub fn evictChat(self: *PageSessionCache, hwnd: usize, page: ?[32]u8) void {
-        var i: usize = 0;
-        while (i < self.chat_cache.len) {
-            const entry = &self.chat_cache.items[i];
-            if (entry.hwnd == hwnd and std.meta.eql(entry.page, page)) {
-                self.chat_cache.removeAt(i, {}, deinitChat);
-                continue;
-            }
-            i += 1;
+        self.evictInput(hwnd, page, .chat);
+    }
+
+    pub fn findReactions(self: *PageSessionCache, hwnd: usize, page: [32]u8, video: uia_core.Video, browser: []const u8) ?*ReactionGroupSlot {
+        const entry = self.findSessionMut(hwnd, page, video) orelse return null;
+        if (!entry.reactions.isSet()) return null;
+        if (!eq(u8, entry.reactions.browser(), browser)) return null;
+        return &entry.reactions;
+    }
+
+    pub fn storeReactions(self: *PageSessionCache, hwnd: usize, page: [32]u8, video: uia_core.Video, browser: []const u8, group: ReactionGroup) void {
+        const entry = self.findSessionMut(hwnd, page, video) orelse {
+            var owned = group;
+            deinitReactionGroup(&owned);
+            return;
+        };
+        entry.reactions.set(browser, group);
+    }
+
+    pub fn clearAllReactions(self: *PageSessionCache) void {
+        for (&self.lru.slots) |*slot| {
+            if (slot.*) |*page| page.reactions.clear();
         }
     }
 };
 
-pub fn sameVideo(client: *uia.Client, window: *uia.Window, video: uia.Video) !bool {
-    const latest = try client.readVideo(window) orelse return false;
-    return eq(u8, &latest, &video);
-}
-
-pub fn validContextObserved(client: *uia.Client, window: *uia.Window, video: uia.Video, obs: ?*uia.RequestObservation, reply: *Reply) !bool {
-    if (!try sameVideo(client, window, video)) {
-        reply.state = .changed;
-        return false;
-    }
-    if (!try client.foregroundObserved(window, obs)) {
-        reply.state = .wrong_window;
-        return false;
-    }
-    return true;
-}
-
-pub fn activePageMatchesObserved(client: *uia.Client, window: *uia.Window, page: ?*win.Element, obs: ?*uia.RequestObservation, reply: *Reply) !bool {
-    const doc = page orelse return true;
-    return switch (try client.documentActiveStateObserved(window, doc, obs)) {
-        .active => true,
-        .wrong_window => blk: {
-            reply.state = .wrong_window;
-            break :blk false;
-        },
-        .changed => blk: {
-            reply.state = .changed;
-            break :blk false;
-        },
-    };
-}
-
-pub fn activePageMatches(client: *uia.Client, window: *uia.Window, page: ?*win.Element, reply: *Reply) !bool {
-    return activePageMatchesObserved(client, window, page, null, reply);
-}
-
-pub fn validPageContextObserved(client: *uia.Client, window: *uia.Window, video: uia.Video, page: ?*win.Element, obs: ?*uia.RequestObservation, reply: *Reply) !bool {
-    if (page == null) return validContextObserved(client, window, video, obs, reply);
-    if (!try sameVideo(client, window, video)) {
-        reply.state = .changed;
-        return false;
-    }
-    return activePageMatchesObserved(client, window, page, obs, reply);
-}
-
-pub fn validPageContext(client: *uia.Client, window: *uia.Window, video: uia.Video, page: ?*win.Element, reply: *Reply) !bool {
-    return validPageContextObserved(client, window, video, page, null, reply);
-}
-
-pub fn requireForeground(window: *const uia.Window, reply: *Reply) bool {
-    // UI Automation can observe old focus while Windows changes the foreground during a COM call.
-    if (window.isForeground()) return true;
-    reply.state = .wrong_window;
-    return false;
+pub fn sameVideoObserved(core: *uia_core.UiaCore, window: *uia_core.Window, video: uia_core.Video, obs: ?*uia_chrome.RequestObservation, allocator: std.mem.Allocator) !bool {
+    const latest = try uia_chrome.readVideoObserved(core, window, obs, allocator);
+    const id = latest orelse return false;
+    return eq(u8, &id, &video);
 }

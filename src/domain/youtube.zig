@@ -29,7 +29,7 @@ fn among(value: []const u8, options: []const []const u8) bool {
 /// Parses a browser address bar value (with or without scheme) into a normalized YouTube video context
 /// without heap allocation or large stack buffers.
 pub fn videoContext(raw_address: []const u8) ?VideoContext {
-    const address = std.mem.trimEnd(u8, raw_address, " \t\r\n");
+    const address = std.mem.trim(u8, raw_address, " \t\r\n");
     if (address.len == 0) return null;
     for (address) |ch| {
         if (ch <= 0x20 or ch == 0x7f) return null;
@@ -88,21 +88,19 @@ pub fn videoContext(raw_address: []const u8) ?VideoContext {
     }
 
     if (is_short) {
-        var first: usize = 0;
-        var last: usize = seg_count;
-        while (first < last and segs[first].len == 0) first += 1;
-        while (last > first and segs[last - 1].len == 0) last -= 1;
-        if (last - first != 1) return null;
+        // Accept `youtu.be/<id>` with at most one optional trailing slash; reject repeated slashes (`//`).
+        if (seg_count == 0 or seg_count > 2) return null;
+        if (seg_count == 2 and (segs[1].len != 0 or trailing_slash)) return null;
         return .{
-            .id = videoId(segs[first]) orelse return null,
+            .id = videoId(segs[0]) orelse return null,
             .page = .watch,
         };
     }
 
     if (seg_count >= 2 and among(segs[0], &.{ "live", "shorts", "embed" })) {
-        var last: usize = seg_count;
-        while (last > 2 and segs[last - 1].len == 0) last -= 1;
-        if (last != 2) return null;
+        // Accept `/<kind>/<id>` with at most one optional trailing slash; reject repeated slashes (`//`).
+        if (seg_count > 3) return null;
+        if (seg_count == 3 and (segs[2].len != 0 or trailing_slash)) return null;
         return .{
             .id = videoId(segs[1]) orelse return null,
             .page = .watch,
@@ -161,36 +159,48 @@ pub fn channelKey(allocator: std.mem.Allocator, address: []const u8) ![]u8 {
             }
         }
     }
-    // Trim only literal trailing slashes BEFORE percent-decoding so `%2F` is never silently stripped.
+    // Trim only literal trailing slashes and match the channel prefix BEFORE percent-decoding
+    // so encoded delimiters like `/channel%2FUC123` or `/%40handle` are always rejected.
     const trimmed_orig = std.mem.trimEnd(u8, original_path, "/");
-    const trimmed_comp: std.Uri.Component = switch (uri.path) {
-        .raw => .{ .raw = trimmed_orig },
-        .percent_encoded => .{ .percent_encoded = trimmed_orig },
-    };
     var stack = std.heap.stackFallback(512, allocator);
     const scratch = stack.get();
-    const raw = try trimmed_comp.toRawMaybeAlloc(scratch);
-    const allocated_raw = raw.ptr != trimmed_orig.ptr;
-    defer if (allocated_raw) scratch.free(raw);
-    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidChannel;
-    for (raw) |ch| {
-        if (ch <= 0x20 or ch == 0x7f or ch == '\\') return error.InvalidChannel;
-    }
     for ([_][]const u8{ "/@", "/channel/", "/user/", "/c/" }) |prefix| {
-        if (!std.ascii.startsWithIgnoreCase(raw, prefix)) continue;
-        const segment = raw[prefix.len..];
-        if (segment.len != 0 and
-            std.mem.indexOfScalar(u8, segment, '/') == null and
-            !std.mem.eql(u8, segment, ".") and
-            !std.mem.eql(u8, segment, ".."))
-        {
-            const out = try allocator.alloc(u8, prefix.len + segment.len);
-            @memcpy(out[0..prefix.len], prefix);
-            @memcpy(out[prefix.len..], segment);
-            return out;
-        }
+        if (!std.ascii.startsWithIgnoreCase(trimmed_orig, prefix)) continue;
+        const encoded_segment = trimmed_orig[prefix.len..];
+        const seg_comp: std.Uri.Component = switch (uri.path) {
+            .raw => .{ .raw = encoded_segment },
+            .percent_encoded => .{ .percent_encoded = encoded_segment },
+        };
+        const segment = try seg_comp.toRawMaybeAlloc(scratch);
+        const allocated_seg = segment.ptr != encoded_segment.ptr;
+        defer if (allocated_seg) scratch.free(segment);
+        if (!isValidChannelSegment(segment)) return error.InvalidChannel;
+        const out = try allocator.alloc(u8, prefix.len + segment.len);
+        @memcpy(out[0..prefix.len], prefix);
+        @memcpy(out[prefix.len..], segment);
+        return out;
     }
     return error.InvalidChannel;
+}
+
+fn isValidChannelSegment(segment: []const u8) bool {
+    if (segment.len == 0) return false;
+    _ = text.validateStorageText(segment, false) catch return false;
+    if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return false;
+    for (segment) |ch| {
+        if (ch <= 0x20 or ch == '/' or ch == '\\') return false;
+    }
+    return true;
+}
+
+/// Returns true when `value` is a normalized YouTube channel key produced by `channelKey`
+/// (`/@handle`, `/channel/UC...`, `/user/...`, or `/c/...`).
+pub fn isValidChannelKey(value: []const u8) bool {
+    for ([_][]const u8{ "/@", "/channel/", "/user/", "/c/" }) |prefix| {
+        if (!std.mem.startsWith(u8, value, prefix)) continue;
+        return isValidChannelSegment(value[prefix.len..]);
+    }
+    return false;
 }
 
 pub fn addressLabel(id: []const u8, name: []const u8) bool {
@@ -203,7 +213,7 @@ pub fn addressLabel(id: []const u8, name: []const u8) bool {
     return std.ascii.indexOfIgnoreCase(name[index + term.len ..], "URL") != null;
 }
 
-fn rejectField(id: []const u8, name: []const u8) bool {
+pub fn rejectField(id: []const u8, name: []const u8) bool {
     for ([_][]const u8{ "search", "urlbar", "address" }) |word| {
         if (std.ascii.indexOfIgnoreCase(id, word) != null) return true;
     }
@@ -239,10 +249,6 @@ fn trimPunctuation(name: []const u8, allow_full_stop: bool) []const u8 {
 pub const InputKind = enum {
     chat,
     comment,
-
-    pub fn name(self: InputKind) []const u8 {
-        return @tagName(self);
-    }
 };
 
 pub const CandidateHints = struct {
@@ -268,7 +274,8 @@ fn isChatLabel(name: []const u8) bool {
 
 fn isCommentLabel(name: []const u8) bool {
     const label = trimPunctuation(name, true);
-    return among(label, &.{ "コメントを追加", "公開コメントを入力", "返信を追加", "返信を入力", "Add a comment", "Add a public comment", "Add a reply", "Write a reply" });
+    return among(label, &.{ "コメントを追加", "公開コメントを入力", "返信を追加", "返信を入力" }) or
+        among(trimPunctuation(name, false), &.{ "Add a comment", "Add a public comment", "Add a reply", "Write a reply" });
 }
 
 pub fn inspectCandidate(id: []const u8, name: []const u8) CandidateHints {
@@ -312,6 +319,7 @@ test "youtube domain unifies video context, channel key, input hints, and launch
         "https://youtube.com/shorts/Abc-def_012",
         "https://youtube.com/live/Abc-def_012/",
         "youtu.be/Abc-def_012/",
+        " https://www.youtube.com/watch?v=Abc-def_012 ",
     }) |url| try t.expectEqualDeep(VideoContext{ .id = "Abc-def_012".*, .page = .watch }, videoContext(url) orelse return error.MissingVideoContext);
     for ([_][]const u8{
         "https://youtube.com/live_chat?v=Abc-def_012",
@@ -335,7 +343,17 @@ test "youtube domain unifies video context, channel key, input hints, and launch
         "https://youtube.com/live/Abc-def_012/extra",
         "https://youtube.com/shorts/Abc-def_012/details",
         "https://youtube.com/watch#v=Abc-def_012",
+        "https://youtube.com/live/Abc-def_012//",
+        "https://youtube.com/shorts//Abc-def_012",
+        "https://youtube.com/embed/Abc-def_012///",
+        "https://youtu.be//Abc-def_012",
+        "https://youtu.be/Abc-def_012//",
+        "https://youtu.be/Abc-def_012//.",
+        "https://www.youtube.com/live/Abc-def_012//.",
+        "https://www.youtube.com/shorts/Abc-def_012//a/..",
     }) |url| try t.expect(videoContext(url) == null);
+    try t.expectEqualStrings("Abc-def_012", &videoContext("https://youtu.be/Abc-def_012/.").?.id);
+    try t.expectEqualStrings("Abc-def_012", &videoContext("https://www.youtube.com/live/Abc-def_012/.").?.id);
 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -359,6 +377,11 @@ test "youtube domain unifies video context, channel key, input hints, and launch
     try t.expectError(error.InvalidChannel, channelKey(arena.allocator(), "https://www.youtube.com/@foo%ZZ"));
     try t.expectError(error.InvalidChannel, channelKey(arena.allocator(), "https://www.youtube.com/@foo%"));
     try t.expectError(error.InvalidChannel, channelKey(arena.allocator(), "https://www.youtube.com/@foo%2F"));
+    // V36 20C-2: prefix must match literally before percent-decoding; English comment labels reject Japanese full-stop.
+    try t.expectError(error.InvalidChannel, channelKey(arena.allocator(), "https://www.youtube.com/channel%2FUCAbC123"));
+    try t.expectError(error.InvalidChannel, channelKey(arena.allocator(), "https://www.youtube.com/%40handle"));
+    try t.expectError(error.InvalidChannel, channelKey(arena.allocator(), "https://www.youtube.com/@bad%C2%85name"));
+    try t.expect(!isValidChannelKey("/@bad\u{0085}name"));
 
     try t.expectEqual(@as(?InputKind, .chat), inspectCandidate("", "チャットを入力。…").resolve(false, false));
     try t.expectEqual(@as(?InputKind, .chat), inspectCandidate("Input", "").resolve(true, false));
@@ -366,6 +389,7 @@ test "youtube domain unifies video context, channel key, input hints, and launch
     try t.expectEqual(@as(?InputKind, .comment), inspectCandidate("input", "Add a comment").resolve(false, false));
     try t.expectEqual(@as(?InputKind, .comment), inspectCandidate("contenteditable-root", "").resolve(false, true));
     try t.expectEqual(@as(?InputKind, .comment), inspectCandidate("", "Add a reply...").resolve(false, false));
+    try t.expectEqual(@as(?InputKind, null), inspectCandidate("", "Add a comment。").resolve(false, false));
     try t.expectEqual(@as(?InputKind, null), inspectCandidate("search-box", "チャット").resolve(true, false));
     try t.expectEqual(@as(?InputKind, null), inspectCandidate("input", "検索　動画").resolve(true, false));
     try t.expectEqual(@as(?InputKind, null), inspectCandidate("", "Chat。").resolve(false, false));

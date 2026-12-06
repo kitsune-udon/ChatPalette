@@ -1,9 +1,16 @@
 //! Shared pure-Zig Win64 core OS ABI declarations (zero `@cImport`).
-//! Leaf module imported by `ipc`, `worker`, `desktop_win`, `tools`, and `tests/integration`.
+//! Leaf module imported by `worker`, `desktop_win`, `tools`, and `tests/integration`.
+//! Domain-specific ABI slices (`http`, `ui`, `uia`, `tools`) are lazily exposed as sub-namespaces
+//! so only modules that reference a slice compile and link its DLLs.
 //! All Win64 struct sizes and critical field offsets are verified at comptime against MinGW x86_64-windows-gnu.
 const std = @import("std");
 
-// ── Primitive Win32 scalar & handle types (NO_STRICT handle model) ───────────
+pub const http = @import("http.zig");
+pub const ui = @import("ui.zig");
+pub const uia = @import("uia.zig");
+pub const tools = @import("tools.zig");
+
+// ── Primitive Win32 scalar & type-safe opaque handle types ───────────────────
 pub const BOOL = c_int;
 pub const BYTE = u8;
 pub const WORD = u16;
@@ -11,7 +18,6 @@ pub const DWORD = u32;
 pub const ULONG = u32;
 pub const UINT = u32;
 pub const LONG = i32;
-pub const INT = c_int;
 pub const SHORT = i16;
 pub const USHORT = u16;
 pub const WCHAR = u16;
@@ -33,70 +39,58 @@ pub const TRUE: BOOL = 1;
 pub const FALSE: BOOL = 0;
 
 pub const HANDLE = ?*anyopaque;
-pub const HWND = ?*anyopaque;
-pub const HINSTANCE = ?*anyopaque;
-pub const HMODULE = ?*anyopaque;
+pub const HWND = ?*opaque {};
+pub const HINSTANCE = ?*opaque {};
+pub const HMODULE = HINSTANCE;
 pub const LPCWSTR = ?[*:0]const u16;
 pub const LPWSTR = ?[*:0]u16;
 pub const LPCSTR = ?[*:0]const u8;
 pub const LPVOID = ?*anyopaque;
 pub const LPCVOID = ?*const anyopaque;
+pub const FARPROC = *const fn () callconv(.winapi) isize;
 
 pub const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
 pub const INFINITE: DWORD = 0xFFFF_FFFF;
 
-// ── Wait, error, file, pipe, event, mapping, process, and job constants ──────
+// ── Wait, error, file, pipe, process, and job constants ──────────────────────
 pub const WAIT_OBJECT_0: DWORD = 0x0000_0000;
 pub const WAIT_ABANDONED: DWORD = 0x0000_0080;
 pub const WAIT_TIMEOUT: DWORD = 0x0000_0102;
 pub const WAIT_FAILED: DWORD = 0xFFFF_FFFF;
 
 pub const ERROR_FILE_NOT_FOUND: DWORD = 2;
+pub const ERROR_PATH_NOT_FOUND: DWORD = 3;
 pub const ERROR_ACCESS_DENIED: DWORD = 5;
-pub const ERROR_INVALID_HANDLE: DWORD = 6;
-pub const ERROR_BROKEN_PIPE: DWORD = 109;
-pub const ERROR_SEM_TIMEOUT: DWORD = 121;
+pub const ERROR_SHARING_VIOLATION: DWORD = 32;
+pub const ERROR_LOCK_VIOLATION: DWORD = 33;
+pub const ERROR_FILE_EXISTS: DWORD = 80;
+pub const ERROR_DISK_FULL: DWORD = 112;
 pub const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
 pub const ERROR_ALREADY_EXISTS: DWORD = 183;
-pub const ERROR_NO_DATA: DWORD = 232;
-pub const ERROR_PIPE_CONNECTED: DWORD = 535;
-pub const ERROR_IO_PENDING: DWORD = 997;
 
 pub const GENERIC_READ: DWORD = 0x8000_0000;
 pub const GENERIC_WRITE: DWORD = 0x4000_0000;
 pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
 pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
-pub const FILE_SHARE_DELETE: DWORD = 0x0000_0004;
 pub const OPEN_EXISTING: DWORD = 3;
+pub const OPEN_ALWAYS: DWORD = 4;
 pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
-pub const FILE_FLAG_FIRST_PIPE_INSTANCE: DWORD = 0x0008_0000;
-pub const FILE_FLAG_OVERLAPPED: DWORD = 0x4000_0000;
-pub const PIPE_ACCESS_DUPLEX: DWORD = 0x0000_0003;
-pub const PIPE_TYPE_BYTE: DWORD = 0x0000_0000;
-pub const PIPE_READMODE_BYTE: DWORD = 0x0000_0000;
-pub const PIPE_WAIT: DWORD = 0x0000_0000;
-pub const PIPE_REJECT_REMOTE_CLIENTS: DWORD = 0x0000_0008;
+pub const FILE_ATTRIBUTE_TEMPORARY: DWORD = 0x0000_0100;
+pub const FILE_FLAG_DELETE_ON_CLOSE: DWORD = 0x0400_0000;
+pub const LOCKFILE_FAIL_IMMEDIATELY: DWORD = 0x0000_0001;
+pub const LOCKFILE_EXCLUSIVE_LOCK: DWORD = 0x0000_0002;
+pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x0000_0001;
+pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x0000_0008;
 
-pub const EVENT_MODIFY_STATE: DWORD = 0x0002;
 pub const SYNCHRONIZE: DWORD = 0x0010_0000;
-pub const PAGE_READWRITE: DWORD = 0x04;
-pub const FILE_MAP_WRITE: DWORD = 0x0002;
-pub const FILE_MAP_READ: DWORD = 0x0004;
 
-pub const PROCESS_TERMINATE: DWORD = 0x0001;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 pub const CREATE_SUSPENDED: DWORD = 0x0000_0004;
 pub const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
-pub const DEBUG_PROCESS: DWORD = 0x0000_0001;
 pub const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
 pub const LOAD_LIBRARY_SEARCH_SYSTEM32: DWORD = 0x0000_0800;
 
-pub const STD_INPUT_HANDLE: DWORD = @bitCast(@as(i32, -10));
-pub const STD_OUTPUT_HANDLE: DWORD = @bitCast(@as(i32, -11));
-pub const STD_ERROR_HANDLE: DWORD = @bitCast(@as(i32, -12));
-
 pub const JobObjectBasicAccountingInformation: c_int = 1;
-pub const JobObjectBasicProcessIdList: c_int = 3;
 pub const JobObjectExtendedLimitInformation: c_int = 9;
 pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x2000;
 
@@ -108,7 +102,12 @@ pub const KEYEVENTF_UNICODE: DWORD = 0x0004;
 
 pub const VK_BACK: u16 = 0x08;
 pub const VK_RETURN: u16 = 0x0D;
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
 pub const VK_IME_OFF: u16 = 0x1A;
+pub const VK_LWIN: u16 = 0x5B;
+pub const VK_RWIN: u16 = 0x5C;
 pub const VK_LSHIFT: u16 = 0xA0;
 pub const VK_RSHIFT: u16 = 0xA1;
 pub const VK_LCONTROL: u16 = 0xA2;
@@ -118,13 +117,12 @@ pub const VK_RMENU: u16 = 0xA5;
 
 // ── Common HRESULT & COM init constants ──────────────────────────────────────
 pub const S_OK: HRESULT = 0;
-pub const S_FALSE: HRESULT = 1;
+pub const E_NOTIMPL: HRESULT = @bitCast(@as(u32, 0x8000_4001));
 pub const E_NOINTERFACE: HRESULT = @bitCast(@as(u32, 0x8000_4002));
 pub const E_FAIL: HRESULT = @bitCast(@as(u32, 0x8000_4005));
 pub const E_ACCESSDENIED: HRESULT = @bitCast(@as(u32, 0x8007_0005));
 pub const E_INVALIDARG: HRESULT = @bitCast(@as(u32, 0x8007_0057));
 pub const E_OUTOFMEMORY: HRESULT = @bitCast(@as(u32, 0x8007_000E));
-pub const RPC_E_CHANGED_MODE: HRESULT = @bitCast(@as(u32, 0x8001_0106));
 pub const RPC_E_DISCONNECTED: HRESULT = @bitCast(@as(u32, 0x8001_0108));
 pub const COINIT_MULTITHREADED: DWORD = 0x0;
 pub const COINIT_APARTMENTTHREADED: DWORD = 0x2;
@@ -299,42 +297,28 @@ comptime {
 
 // ── Core kernel32 externs ────────────────────────────────────────────────────
 pub extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
-pub extern "kernel32" fn SetLastError(dwErrCode: DWORD) callconv(.winapi) void;
 pub extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 pub extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
 pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
-pub extern "kernel32" fn WaitForMultipleObjects(nCount: DWORD, lpHandles: [*]const HANDLE, bWaitAll: BOOL, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
-pub extern "kernel32" fn CreateEventW(lpEventAttributes: ?*SECURITY_ATTRIBUTES, bManualReset: BOOL, bInitialState: BOOL, lpName: LPCWSTR) callconv(.winapi) HANDLE;
-pub extern "kernel32" fn OpenEventW(dwDesiredAccess: DWORD, bInheritHandle: BOOL, lpName: LPCWSTR) callconv(.winapi) HANDLE;
-pub extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
-pub extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CreateMutexW(lpMutexAttributes: ?*SECURITY_ATTRIBUTES, bInitialOwner: BOOL, lpName: LPCWSTR) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn ReleaseMutex(hMutex: HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CreateFileW(lpFileName: LPCWSTR, dwDesiredAccess: DWORD, dwShareMode: DWORD, lpSecurityAttributes: ?*SECURITY_ATTRIBUTES, dwCreationDisposition: DWORD, dwFlagsAndAttributes: DWORD, hTemplateFile: HANDLE) callconv(.winapi) HANDLE;
-pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: LPVOID, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: ?*DWORD, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-pub extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: LPCVOID, nNumberOfBytesToWrite: DWORD, lpNumberOfBytesWritten: ?*DWORD, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-pub extern "kernel32" fn CreatePipe(hReadPipe: *HANDLE, hWritePipe: *HANDLE, lpPipeAttributes: ?*SECURITY_ATTRIBUTES, nSize: DWORD) callconv(.winapi) BOOL;
-pub extern "kernel32" fn CreateNamedPipeW(lpName: LPCWSTR, dwOpenMode: DWORD, dwPipeMode: DWORD, nMaxInstances: DWORD, nOutBufferSize: DWORD, nInBufferSize: DWORD, nDefaultTimeOut: DWORD, lpSecurityAttributes: ?*SECURITY_ATTRIBUTES) callconv(.winapi) HANDLE;
-pub extern "kernel32" fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-pub extern "kernel32" fn PeekNamedPipe(hNamedPipe: HANDLE, lpBuffer: LPVOID, nBufferSize: DWORD, lpBytesRead: ?*DWORD, lpTotalBytesAvail: ?*DWORD, lpBytesLeftThisMessage: ?*DWORD) callconv(.winapi) BOOL;
-pub extern "kernel32" fn GetOverlappedResult(hFile: HANDLE, lpOverlapped: *OVERLAPPED, lpNumberOfBytesTransferred: *DWORD, bWait: BOOL) callconv(.winapi) BOOL;
-pub extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-pub extern "kernel32" fn GetNamedPipeClientProcessId(Pipe: HANDLE, ClientProcessId: *ULONG) callconv(.winapi) BOOL;
-pub extern "kernel32" fn CreateFileMappingW(hFile: HANDLE, lpFileMappingAttributes: ?*SECURITY_ATTRIBUTES, flProtect: DWORD, dwMaximumSizeHigh: DWORD, dwMaximumSizeLow: DWORD, lpName: LPCWSTR) callconv(.winapi) HANDLE;
-pub extern "kernel32" fn OpenFileMappingW(dwDesiredAccess: DWORD, bInheritHandle: BOOL, lpName: LPCWSTR) callconv(.winapi) HANDLE;
-pub extern "kernel32" fn MapViewOfFile(hFileMappingObject: HANDLE, dwDesiredAccess: DWORD, dwFileOffsetHigh: DWORD, dwFileOffsetLow: DWORD, dwNumberOfBytesToMap: SIZE_T) callconv(.winapi) LPVOID;
-pub extern "kernel32" fn UnmapViewOfFile(lpBaseAddress: LPCVOID) callconv(.winapi) BOOL;
+pub extern "kernel32" fn LockFileEx(hFile: HANDLE, dwFlags: DWORD, dwReserved: DWORD, nNumberOfBytesToLockLow: DWORD, nNumberOfBytesToLockHigh: DWORD, lpOverlapped: *OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn UnlockFileEx(hFile: HANDLE, dwReserved: DWORD, nNumberOfBytesToUnlockLow: DWORD, nNumberOfBytesToUnlockHigh: DWORD, lpOverlapped: *OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn MoveFileExW(lpExistingFileName: LPCWSTR, lpNewFileName: LPCWSTR, dwFlags: DWORD) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CreateProcessW(lpApplicationName: LPCWSTR, lpCommandLine: LPWSTR, lpProcessAttributes: ?*SECURITY_ATTRIBUTES, lpThreadAttributes: ?*SECURITY_ATTRIBUTES, bInheritHandles: BOOL, dwCreationFlags: DWORD, lpEnvironment: LPVOID, lpCurrentDirectory: LPCWSTR, lpStartupInfo: *STARTUPINFOW, lpProcessInformation: *PROCESS_INFORMATION) callconv(.winapi) BOOL;
 pub extern "kernel32" fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) callconv(.winapi) HANDLE;
 pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: UINT) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetProcessId(Process: HANDLE) callconv(.winapi) DWORD;
 pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) DWORD;
+pub extern "kernel32" fn GetCurrentThread() callconv(.winapi) HANDLE;
 pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) DWORD;
 pub extern "kernel32" fn QueryFullProcessImageNameW(hProcess: HANDLE, dwFlags: DWORD, lpExeName: [*]u16, lpdwSize: *DWORD) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetModuleHandleW(lpModuleName: LPCWSTR) callconv(.winapi) HMODULE;
 pub extern "kernel32" fn GetModuleFileNameW(hModule: HMODULE, lpFilename: [*]u16, nSize: DWORD) callconv(.winapi) DWORD;
-pub extern "kernel32" fn GetEnvironmentVariableW(lpName: LPCWSTR, lpBuffer: ?[*]u16, nSize: DWORD) callconv(.winapi) DWORD;
-pub extern "kernel32" fn GetHandleInformation(hObject: HANDLE, lpdwFlags: *DWORD) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: LPCSTR) callconv(.winapi) ?FARPROC;
 pub extern "kernel32" fn CreateJobObjectW(lpJobAttributes: ?*SECURITY_ATTRIBUTES, lpName: LPCWSTR) callconv(.winapi) HANDLE;
 pub extern "kernel32" fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn SetInformationJobObject(hJob: HANDLE, JobObjectInformationClass: c_int, lpJobObjectInformation: LPCVOID, cbJobObjectInformationLength: DWORD) callconv(.winapi) BOOL;
@@ -356,3 +340,72 @@ pub extern "user32" fn SendInput(cInputs: UINT, pInputs: [*c]const INPUT, cbSize
 pub extern "ole32" fn CoInitializeEx(pvReserved: LPVOID, dwCoInit: DWORD) callconv(.winapi) HRESULT;
 pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
 pub extern "ole32" fn CoCreateInstance(rclsid: *const CLSID, pUnkOuter: ?*anyopaque, dwClsContext: DWORD, riid: *const IID, ppv: *?*anyopaque) callconv(.winapi) HRESULT;
+
+/// Queries the full executable path (UTF-16LE) for `pid` into `stack_buf`, falling back to a 32768-unit
+/// heap buffer (`heap_out`) on `ERROR_INSUFFICIENT_BUFFER`. Caller frees `heap_out.*` if non-null.
+pub fn queryProcessImageNameW(
+    allocator: std.mem.Allocator,
+    pid: DWORD,
+    stack_buf: *[1024]u16,
+    heap_out: *?[]u16,
+) !?[]const u16 {
+    if (pid == 0) return null;
+    const process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) orelse return null;
+    defer _ = CloseHandle(process);
+    var len: DWORD = stack_buf.len;
+    if (QueryFullProcessImageNameW(process, 0, stack_buf, &len) != FALSE) {
+        return stack_buf[0..len];
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return null;
+    const wide = try allocator.alloc(u16, 32768);
+    heap_out.* = wide;
+    len = @intCast(wide.len);
+    if (QueryFullProcessImageNameW(process, 0, wide.ptr, &len) == FALSE) return null;
+    return wide[0..len];
+}
+
+/// Names the calling Win32 thread for debugger and crash-dump diagnostics (Windows 10 1607+; no-op if unavailable).
+pub fn setCurrentThreadName(comptime label: []const u8) void {
+    const SetDescFn = *const fn (HANDLE, [*:0]const u16) callconv(.winapi) HRESULT;
+    const k32 = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("kernel32.dll")) orelse return;
+    const raw = GetProcAddress(k32, "SetThreadDescription") orelse return;
+    const func: SetDescFn = @ptrCast(@alignCast(raw));
+    _ = func(GetCurrentThread(), std.unicode.utf8ToUtf16LeStringLiteral(label));
+}
+
+/// Converts a Windows path to a NUL-terminated UTF-16LE extended-length Win32 path (`\\?\...` or `\\?\UNC\...`)
+/// when its normalized length approaches or exceeds `MAX_PATH`. Resolves relative paths against CWD and
+/// normalizes `.` / `..` / `/` before applying `\\?\` so Win32 never rejects unnormalized long paths.
+pub fn toExtendedWinPathW(allocator: std.mem.Allocator, path: []const u8) ![:0]u16 {
+    if (std.mem.startsWith(u8, path, "\\\\?\\")) {
+        return std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
+    }
+    var owned_abs: ?[]u8 = null;
+    defer if (owned_abs) |buf| allocator.free(buf);
+    const resolved: []const u8 = if (std.fs.path.isAbsolute(path)) blk: {
+        if (path.len < 240) return std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
+        owned_abs = try std.fs.path.resolveWindows(allocator, &.{path});
+        break :blk owned_abs.?;
+    } else blk: {
+        const cwd = try std.process.getCwdAlloc(allocator);
+        defer allocator.free(cwd);
+        if (cwd.len + 1 + path.len < 240) return std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
+        owned_abs = try std.fs.path.resolveWindows(allocator, &.{ cwd, path });
+        break :blk owned_abs.?;
+    };
+    if (resolved.len < 240) {
+        return std.unicode.utf8ToUtf16LeAllocZ(allocator, resolved);
+    }
+    const is_unc = std.mem.startsWith(u8, resolved, "\\\\");
+    const is_drive = resolved.len >= 3 and std.ascii.isAlphabetic(resolved[0]) and resolved[1] == ':' and resolved[2] == '\\';
+    if (!is_unc and !is_drive) {
+        return std.unicode.utf8ToUtf16LeAllocZ(allocator, resolved);
+    }
+    const prefix: []const u8 = if (is_unc) "\\\\?\\UNC\\" else "\\\\?\\";
+    const rest = if (is_unc) resolved[2..] else resolved;
+    const prefixed = try allocator.alloc(u8, prefix.len + rest.len);
+    defer allocator.free(prefixed);
+    @memcpy(prefixed[0..prefix.len], prefix);
+    @memcpy(prefixed[prefix.len..], rest);
+    return std.unicode.utf8ToUtf16LeAllocZ(allocator, prefixed);
+}
