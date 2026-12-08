@@ -10,9 +10,9 @@ const StatusTip = @import("status_tip.zig").StatusTip;
 const transport = @import("worker_host.zig");
 const storage = @import("storage");
 const view = @import("palette.zig");
-const management = @import("management.zig");
-const support = @import("support.zig");
-const interaction = @import("desktop_core").interaction_state;
+const palette_library = @import("palette_library.zig");
+const desktop_core = @import("desktop_core");
+const interaction = desktop_core.interaction_state;
 const host_bridge = @import("host_bridge.zig");
 const messages = @import("messages.zig");
 const window_shell = @import("window_shell.zig");
@@ -274,7 +274,6 @@ pub const DetectJob = struct {
 pub const ResolveChannelPurpose = union(enum) {
     open_dialog: struct {
         origin_scope: []u8,
-        return_to_palette: bool,
     },
     verify_for_save: struct {
         editor_window: win.HWND,
@@ -286,7 +285,7 @@ pub const ResolveChannelPurpose = union(enum) {
 pub const ResolveChannelJob = struct {
     purpose: ResolveChannelPurpose,
     lookup_origin: QueueTarget,
-    manager_window: win.HWND,
+    palette_window: win.HWND,
     editor_generation: u64,
 
     pub fn deinit(self: *ResolveChannelJob) void {
@@ -575,17 +574,52 @@ pub const ReactionState = struct {
 
 pub const WindowsState = struct {
     palette: view.Palette = .{},
-    manager: management.Management = .{},
-    shortcuts: support.ShortcutDialog = .{},
     reaction_progress: feedback.Overlay = .{},
     status_tip: StatusTip = .{},
+    defer_palette_refresh: bool = false,
+    palette_refresh_dirty: bool = false,
+
+    pub fn isPaletteVisible(self: *const WindowsState) bool {
+        return self.palette.window != null and win.IsWindowVisible(self.palette.window) != 0;
+    }
+
+    pub fn dialogParent(self: *const WindowsState, fallback: win.HWND) win.HWND {
+        if (self.isPaletteVisible() and
+            win.IsWindowEnabled(self.palette.window) != 0 and
+            win.IsIconic(self.palette.window) == 0)
+            return self.palette.window;
+        return fallback;
+    }
+
+    pub fn beginRefreshBatch(self: *WindowsState) bool {
+        const prev = self.defer_palette_refresh;
+        self.defer_palette_refresh = true;
+        return prev;
+    }
+
+    pub fn endRefreshBatch(self: *WindowsState, prev: bool) bool {
+        self.defer_palette_refresh = prev;
+        if (!prev and self.palette_refresh_dirty) {
+            self.palette_refresh_dirty = false;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn refreshPalette(self: *WindowsState, snapshot: *storage.Snapshot, effective_profile_id: []const u8) bool {
+        if (self.defer_palette_refresh) {
+            self.palette_refresh_dirty = true;
+            return false;
+        }
+        self.palette_refresh_dirty = false;
+        self.palette.refreshSnapshot(snapshot, effective_profile_id);
+        return true;
+    }
 
     pub fn closeAll(self: *WindowsState) void {
-        self.shortcuts.close();
         self.reaction_progress.close();
         self.status_tip.close();
         self.palette.close();
-        self.manager.close();
     }
 };
 
@@ -596,8 +630,7 @@ pub const WindowsState = struct {
 pub const App = struct {
     startup_ready: bool = false,
     coordinator: interaction.InteractionCoordinator = .{},
-    shortcut_modal_guard: ?ModalGuard = null,
-    manager_editor_guard: ?ModalGuard = null,
+    library_editor_guard: ?ModalGuard = null,
     resume_reaction_fn: ?*const fn (*App) void = null,
     db: *storage.Store,
     snapshot: storage.Snapshot,
@@ -618,12 +651,9 @@ pub const App = struct {
     target: win.HWND = null,
     detected_profile_active: bool = false,
     detected_profile_id: std.ArrayListUnmanaged(u8) = .empty,
-    shortcut_parent_restore: win.HWND = null,
     library_revision: u64 = 0,
     input_settings_revision: u64 = 0,
     synced_reg_revision: ?u64 = null,
-    defer_palette_refresh: bool = false,
-    palette_refresh_dirty: bool = false,
     taskbar_created: win.UINT = 0,
 
     pub fn create(db: *storage.Store, snapshot: storage.Snapshot) !*App {
@@ -666,8 +696,7 @@ pub const App = struct {
 
     pub fn deinit(self: *App) void {
         self.teardownRuntime(true);
-        self.releaseShortcutModal();
-        self.releaseManagerEditorModal();
+        self.releaseLibraryEditorModal();
         self.events.deinit();
         if (self.window != null) {
             _ = win.SetWindowLongPtrW(self.window, win.GWLP_USERDATA, 0);
@@ -701,16 +730,6 @@ pub const App = struct {
         };
         self.detected_profile_active = true;
         return true;
-    }
-
-    pub fn retryShortcutParentRestore(self: *App) void {
-        const parent = self.shortcut_parent_restore orelse return;
-        if (win.IsWindow(parent) == 0) {
-            self.shortcut_parent_restore = null;
-            return;
-        }
-        if (self.isModal()) return;
-        if (window_shell.ModalDialogShell.tryEnableParent(parent)) self.shortcut_parent_restore = null;
     }
 
     pub fn isWorkerActive(self: *const App) bool {
@@ -783,11 +802,11 @@ pub const App = struct {
         return self.coordinator.isModal();
     }
 
-    pub fn interactionState(self: *const App, shortcut_editor_away: bool) interaction.Snapshot {
-        return self.interactionStateWithForeground(shortcut_editor_away, null);
+    pub fn interactionState(self: *const App) interaction.Snapshot {
+        return self.interactionStateWithForeground(null);
     }
 
-    pub fn interactionStateWithForeground(self: *const App, shortcut_editor_away: bool, known_foreground: ?win.HWND) interaction.Snapshot {
+    pub fn interactionStateWithForeground(self: *const App, known_foreground: ?win.HWND) interaction.Snapshot {
         // Short-circuit on cheap in-memory job tag BEFORE any Win32 syscall (`IsWindowVisible` / `GetForegroundWindow`).
         const detecting_on_palette = self.active_job != null and
             self.active_job.?.state == .detect_profile and
@@ -797,7 +816,7 @@ pub const App = struct {
         return .{
             .lifecycle = self.coordinator.lifecycle,
             .app_scope = self.coordinator.app_scope,
-            .manager_scope = self.coordinator.manager_scope,
+            .editor_scope = self.coordinator.editor_scope,
             .worker_active = self.isWorkerActive(),
             .worker_stopping = self.async_worker.isStopping(),
             .queue_busy = self.queue.busy(),
@@ -806,8 +825,6 @@ pub const App = struct {
             .reaction_pending_start = self.reactions.initializing_activity,
             .updating_buttons = self.updating_buttons,
             .updating_views = self.updatingViews(),
-            .manager_refreshing = self.ui.manager.isRefreshing(),
-            .shortcut_editor_away = shortcut_editor_away,
             .detecting_profile_on_visible_palette = detecting_on_palette,
             .handoff_active = self.coordinator.handoff_active,
         };
@@ -820,33 +837,20 @@ pub const App = struct {
         return self.coordinator.enter(kind, owner_addr);
     }
 
-    pub fn enterManagerModal(self: *App, kind: interaction.NestedLoop, parent: win.HWND) ModalGuard {
+    pub fn enterEditorModal(self: *App, kind: interaction.NestedLoop, parent: win.HWND) ModalGuard {
         const owner_addr: ?usize = if (parent != null) @intFromPtr(parent) else null;
-        return self.coordinator.enterManager(kind, owner_addr);
+        return self.coordinator.enterEditor(kind, owner_addr);
     }
 
-    pub fn acquireShortcutModal(self: *App, parent: win.HWND) void {
-        if (self.shortcut_modal_guard == null) {
-            self.shortcut_modal_guard = self.enterModal(.modal_dialog, parent);
+    pub fn acquireLibraryEditorModal(self: *App, parent: win.HWND) void {
+        if (self.library_editor_guard == null) {
+            self.library_editor_guard = self.enterEditorModal(.modal_dialog, parent);
         }
     }
 
-    pub fn releaseShortcutModal(self: *App) void {
-        if (self.shortcut_modal_guard) |guard| {
-            self.shortcut_modal_guard = null;
-            guard.end();
-        }
-    }
-
-    pub fn acquireManagerEditorModal(self: *App, parent: win.HWND) void {
-        if (self.manager_editor_guard == null) {
-            self.manager_editor_guard = self.enterManagerModal(.modal_dialog, parent);
-        }
-    }
-
-    pub fn releaseManagerEditorModal(self: *App) void {
-        if (self.manager_editor_guard) |guard| {
-            self.manager_editor_guard = null;
+    pub fn releaseLibraryEditorModal(self: *App) void {
+        if (self.library_editor_guard) |guard| {
+            self.library_editor_guard = null;
             guard.end();
         }
     }
@@ -864,12 +868,12 @@ pub const App = struct {
         if (app_menu_cleared and !self.coordinator.hasPopupMenu()) self.onBlockerReleased(.queued);
     }
 
-    pub fn notifyManagerPopup(self: *App, entering: bool) void {
-        if (self.coordinator.notifyManagerPopup(entering)) self.onBlockerReleased(.queued);
+    pub fn notifyLibraryPopup(self: *App, entering: bool) void {
+        if (self.coordinator.notifyEditorPopup(entering)) self.onBlockerReleased(.queued);
     }
 
     pub fn recallActiveModal(self: *App) void {
-        if (self.ui.shortcuts.windowAwayFrom(self.foregroundWindow())) |editor| {
+        if (self.ui.palette.activeEditorWindow()) |editor| {
             windows.recallOwnedWindow(editor);
         } else {
             const fallback = self.dialogParent();
@@ -882,9 +886,9 @@ pub const App = struct {
     }
 
     pub fn registrationLabel(self: *const App, browser: ?[]const u8, buffer: []u8) []const u8 {
+        _ = buffer;
         const kind = browser orelse return "対象ブラウザー：未選択";
-        if (!self.db.isUsable())
-            return std.fmt.bufPrint(buffer, "設定状態：未確認（{s}）", .{@errorName(error.StoreClosed)}) catch "設定状態：未確認";
+        if (!self.db.isUsable()) return "設定状態：未確認（設定ファイルを利用できません）";
         return if (self.snapshot.data.hasRegistration(kind)) "設定済み（メニューの認識は未確認）" else "未設定（「ボタン設定…」から設定）";
     }
 
@@ -894,23 +898,23 @@ pub const App = struct {
     }
 
     pub fn canEdit(self: *const App) bool {
-        return interaction.Policy.canEdit(self.interactionState(false));
+        return interaction.Policy.canEdit(self.interactionState());
     }
 
     pub fn canStartEdit(self: *const App) bool {
-        return interaction.Policy.canStartEdit(self.interactionState(false));
+        return interaction.Policy.canStartEdit(self.interactionState());
     }
 
     pub fn paletteOperationsAllowed(self: *const App) bool {
-        return interaction.Policy.paletteOperationsAllowed(self.interactionState(false));
+        return interaction.Policy.paletteOperationsAllowed(self.interactionState());
     }
 
     pub fn updatingViews(self: *const App) bool {
-        return self.ui.manager.isRefreshing() or self.ui.palette.isBusy();
+        return self.ui.palette.isBusy();
     }
 
     pub fn shortcutAllowed(self: *const App, action: shortcuts.Action) bool {
-        return interaction.Policy.shortcutAllowed(self.interactionState(false), action);
+        return interaction.Policy.shortcutAllowed(self.interactionState(), action);
     }
 
     pub fn channelLookupCurrent(self: *const App, origin: QueueTarget) bool {
@@ -926,37 +930,27 @@ pub const App = struct {
     }
 
     pub fn beginPaletteRefreshBatch(self: *App) bool {
-        const prev = self.defer_palette_refresh;
-        self.defer_palette_refresh = true;
-        return prev;
+        return self.ui.beginRefreshBatch();
     }
 
     pub fn endPaletteRefreshBatch(self: *App, prev: bool) void {
-        self.defer_palette_refresh = prev;
-        if (!prev and self.palette_refresh_dirty) {
-            self.palette_refresh_dirty = false;
-            self.refreshPalette();
-        }
+        if (self.ui.endRefreshBatch(prev)) self.refreshPalette();
     }
 
     pub fn refreshPalette(self: *App) void {
-        if (self.defer_palette_refresh) {
-            self.palette_refresh_dirty = true;
-            return;
+        if (self.ui.refreshPalette(&self.snapshot, self.effectiveProfileId())) {
+            self.refreshTray();
         }
-        self.palette_refresh_dirty = false;
-        self.ui.palette.refreshSnapshot(&self.snapshot, self.effectiveProfileId());
-        self.refreshTray();
     }
 
     pub fn refreshSavedPalette(self: *App) void {
-        if (win.IsWindowVisible(self.ui.palette.window) == 0) {
+        if (!self.ui.isPaletteVisible()) {
             self.ui.palette.deferHiddenRefreshSnapshot(&self.snapshot, self.effectiveProfileId());
             self.refreshTray();
             return;
         }
         self.refreshPalette();
-        if (management.savedViewWarning(false, self.ui.palette.hasRefreshFailure())) |notice| self.reportText(notice);
+        if (palette_library.savedViewWarning(self.ui.palette.hasRefreshFailure())) |notice| self.reportText(notice);
     }
 
     pub fn paletteContext(self: *const App) QueueTarget {
@@ -968,13 +962,7 @@ pub const App = struct {
     }
 
     pub fn dialogParent(self: *const App) win.HWND {
-        if (self.ui.manager.window != null and win.IsWindowVisible(self.ui.manager.window) != 0 and
-            win.IsWindowEnabled(self.ui.manager.window) != 0 and win.IsIconic(self.ui.manager.window) == 0)
-            return self.ui.manager.window;
-        if (self.ui.palette.window != null and win.IsWindowVisible(self.ui.palette.window) != 0 and
-            win.IsWindowEnabled(self.ui.palette.window) != 0 and win.IsIconic(self.ui.palette.window) == 0)
-            return self.ui.palette.window;
-        return self.window;
+        return self.ui.dialogParent(self.window);
     }
 
     pub fn showMessageBox(self: *App, parent: win.HWND, value: []const u8, title: [:0]const u16, flags: win.UINT) c_int {
@@ -999,8 +987,8 @@ pub const App = struct {
         return windows.messageBoxW(parent, text, title, flags) == win.IDYES;
     }
 
-    pub fn confirmManagementDialog(self: *App, parent: win.HWND, text: [:0]const u16, title: [:0]const u16, flags: win.UINT) bool {
-        const guard = self.enterManagerModal(.confirm_box, parent);
+    pub fn confirmLibraryDialog(self: *App, parent: win.HWND, text: [:0]const u16, title: [:0]const u16, flags: win.UINT) bool {
+        const guard = self.enterEditorModal(.confirm_box, parent);
         defer {
             guard.end();
             self.onBlockerReleased(.queued);
@@ -1018,15 +1006,21 @@ pub const App = struct {
     }
 
     pub fn reportText(self: *App, message: []const u8) void {
-        self.ui.palette.status(message);
-        if (win.IsWindowVisible(self.ui.palette.window) != 0) return;
-        if (win.IsWindowVisible(self.ui.reaction_progress.window) != 0 and self.reactions.hide_at == null) return;
-        self.showStatusTip(message);
+        self.routeNotification(.status, message);
     }
 
     pub fn notify(self: *App, message: []const u8) void {
-        self.ui.palette.status(message);
-        if (win.IsWindowVisible(self.ui.palette.window) == 0) self.showStatusTip(message);
+        self.routeNotification(.important, message);
+    }
+
+    fn routeNotification(self: *App, kind: desktop_core.ui_state.NotificationKind, message: []const u8) void {
+        const palette_visible = self.ui.palette.window != null and win.IsWindowVisible(self.ui.palette.window) != 0;
+        const overlay_active = self.ui.reaction_progress.window != null and
+            win.IsWindowVisible(self.ui.reaction_progress.window) != 0 and
+            self.reactions.hide_at == null;
+        const target = desktop_core.ui_state.routeNotification(kind, palette_visible, overlay_active);
+        if (target.update_palette_status) self.ui.palette.status(message);
+        if (target.show_status_tip) self.showStatusTip(message);
     }
 
     pub fn closeStatusTip(self: *App) void {
@@ -1205,7 +1199,7 @@ pub fn rejectPage(app: *App, state: frame.State) bool {
 }
 
 pub fn updateReactionButtons(app: *App) void {
-    updateReactionButtonsWith(app, app.interactionState(false));
+    updateReactionButtonsWith(app, app.interactionState());
 }
 
 pub fn updateReactionButtonsWith(app: *App, initial_snap: interaction.Snapshot) void {
@@ -1219,27 +1213,21 @@ pub fn updateReactionButtonsWith(app: *App, initial_snap: interaction.Snapshot) 
     while (true) {
         app.buttons_dirty = false;
         const active = app.reactionButtonsActive();
-        const can_edit = interaction.Policy.canEdit(snap);
         const palette_allowed = interaction.Policy.paletteOperationsAllowed(snap);
         app.ui.palette.operationButtons(palette_allowed, active);
-        if (app.ui.manager.window != null and win.IsWindowVisible(app.ui.manager.window) != 0)
-            app.ui.manager.updateActionsFor(can_edit);
         if (!app.buttons_dirty) return;
-        snap = app.interactionState(false);
+        snap = app.interactionState();
     }
 }
 
 pub fn syncOperationButtons(app: *App) void {
-    syncOperationButtonsWith(app, app.interactionState(false));
+    syncOperationButtonsWith(app, app.interactionState());
 }
 
 pub fn syncOperationButtonsWith(app: *App, snap: interaction.Snapshot) void {
     const allowed = interaction.Policy.paletteOperationsAllowed(snap);
     const active = app.reactionButtonsActive();
-    const can_edit = interaction.Policy.canEdit(snap);
-    const manager_visible = app.ui.manager.window != null and win.IsWindowVisible(app.ui.manager.window) != 0;
-    const manager_out_of_sync = manager_visible and !app.ui.manager.isEditAllowedSynced(can_edit);
-    if (app.ui.palette.operationsAllowed() != allowed or app.ui.palette.stopActive() != active or manager_out_of_sync)
+    if (app.ui.palette.operationsAllowed() != allowed or app.ui.palette.stopActive() != active)
         updateReactionButtonsWith(app, snap);
 }
 
@@ -1247,19 +1235,21 @@ pub fn syncOperationButtonsWith(app: *App, snap: interaction.Snapshot) void {
 /// resumes any paused reaction timer, finishes pending quit/drain, and syncs buttons.
 pub fn reconcileRuntimeState(app: *App, schedule_drain: bool) void {
     if (app.isSessionEnded()) return;
-    app.retryShortcutParentRestore();
-    var state = app.interactionState(false);
+    if (app.ui.palette.window != null and !app.isModal()) {
+        _ = app.ui.palette.retryParentRestore();
+    }
+    var state = app.interactionState();
     if (app.active_job == null and !app.reactions.timer.isArmed() and
         interaction.Policy.canAdvanceReactionTimer(state))
     {
         if (app.resume_reaction_fn) |resume_fn| {
             resume_fn(app);
-            state = app.interactionState(false);
+            state = app.interactionState();
         }
     }
     if (app.active_job == null) {
         if (finishQuitWith(app, state)) {
-            state = app.interactionState(false);
+            state = app.interactionState();
         } else if (schedule_drain and !app.reactions.isSending()) {
             app.scheduleDrain();
         }
@@ -1305,7 +1295,7 @@ pub fn ensureRegistrationsSynced(app: *App) !void {
 }
 
 pub fn finishQuit(app: *App) void {
-    _ = finishQuitWith(app, app.interactionState(false));
+    _ = finishQuitWith(app, app.interactionState());
 }
 
 pub fn finishQuitWith(app: *App, state: interaction.Snapshot) bool {

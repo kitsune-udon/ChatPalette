@@ -248,11 +248,11 @@ test "desktop: detectProfile schedules queued drain, preserves ticket on start f
 
     // 3. Flipping detected_profile on a hidden palette marks saved_refresh_pending without writing disk.
     h.app.setDetectedProfileActive(false);
-    h.app.ui.palette.refresh_state.saved_pending = false;
+    h.app.ui.palette.danmaku.refresh_state.flags.saved_pending = false;
     const matched = app_ui.selectDetectedProfile(&h.app, "/channel/UC-TEST-0001", .immediate);
     try t.expect(matched.profile != null and matched.changed);
     try t.expect(h.app.detected_profile_active);
-    try t.expect(h.app.ui.palette.refresh_state.saved_pending);
+    try t.expect(h.app.ui.palette.danmaku.refresh_state.flags.saved_pending);
 
     // 4. startDetectProfile failing submitTyped (worker stopping) preserves queue.generation and paletteContext.
     h.app.async_worker.setTestState(.stopping);

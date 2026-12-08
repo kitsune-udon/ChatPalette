@@ -42,7 +42,7 @@ const PaletteInsertFailure = union(enum) {
 /// Presents a palette-insert failure by re-showing the palette only when `Policy.canRevealPaletteAfterInsert`
 /// permits it and the target/palette is still foreground. Returns `true` if the failure was shown in the palette.
 fn reportPaletteFailure(app: *App, context: app_state.QueueTarget, failure: PaletteInsertFailure) bool {
-    if (!interaction.Policy.canRevealPaletteAfterInsert(app.interactionState(false))) return false;
+    if (!interaction.Policy.canRevealPaletteAfterInsert(app.interactionState())) return false;
     if (app.paletteContextCurrent(context) and (app.foreground(windows.number(context.target)) or
         app.foreground(windows.number(app.ui.palette.window))))
     {
@@ -55,10 +55,9 @@ fn reportPaletteFailure(app: *App, context: app_state.QueueTarget, failure: Pale
 }
 
 pub fn insertFromPalette(app: *App, index: usize) void {
-    const snap = app.interactionState(false);
+    const snap = app.interactionState();
     if (!interaction.Policy.canStartPaletteInsert(snap) or !app.ui.palette.canInsert()) return;
     const context = app.paletteContext();
-    app.ui.palette.inputFailure("");
     startPaletteInsert(app, index, context);
     if (app.active_job == null) app_state.finishAndSchedule(app);
 }
@@ -123,16 +122,20 @@ pub fn startShortcut(app: *App, ticket: *operations.QueueTicket) void {
 }
 
 pub fn paletteInsertStillValid(app: *App, owner: app_state.QueueTarget, hwnd: usize, plan: *const operations.InputPlan) bool {
-    return interaction.Policy.canStartPaletteInsert(app.interactionState(false)) and
+    return interaction.Policy.canStartPaletteInsert(app.interactionState()) and
         app.paletteContextCurrent(owner) and
         app.foreground(hwnd) and
         plan.currentSnapshot(&app.snapshot, app.input_settings_revision);
 }
 
 pub fn startPaletteInsert(app: *App, index: usize, owner: app_state.QueueTarget) void {
-    const row = app.ui.palette.rowAt(index) orelse return;
+    const row = app.ui.palette.rowAt(index) orelse {
+        app.ui.palette.inputFailure("");
+        return;
+    };
     const target = owner.target;
     if (input.browser(target) == null) return app.ui.palette.inputFailure(messages.stateNotice(.unavailable));
+    app.ui.palette.inputFailure("");
     var owned_plan: ?operations.InputPlan = operations.InputPlan.captureSnapshot(&app.snapshot, app.input_settings_revision, row.profile_id, row.item) catch |failure| {
         _ = reportPaletteFailure(app, owner, .{ .local = failure });
         return;
@@ -340,7 +343,7 @@ pub fn handleShortcutDone(app: *App, job: *ShortcutJob, outcome: app_state.Valid
                 if (bindShortcutReplyContext(job, reply) != null) return rejectShortcut(app, job, .changed);
                 const detected = app_ui.selectDetectedProfile(app, resolved.channel, .immediate);
                 const entry = detected.profile orelse {
-                    app.reportText("配信者が未連携です。管理からチャンネルを連携できます。");
+                    app.reportText("配信者が未連携です。「配信者…」からチャンネルを連携できます。");
                     return finishShortcut(app, job, false);
                 };
                 if (!app.commandCurrent(command) or !source.scope.current(app.snapshot.data.preferences))
@@ -459,7 +462,7 @@ pub fn handlePaletteInsertDone(app: *App, job: *PaletteInsertJob, outcome: app_s
         .changed, .cancelled, .wrong_input, .invalid_text, .unavailable, .chat_missing, .chat_ambiguous, .focus_failed, .wrong_window => |s| s,
         else => .unknown,
     };
-    if (interaction.Policy.canRevealPaletteAfterInsert(app.interactionState(false)) and
+    if (interaction.Policy.canRevealPaletteAfterInsert(app.interactionState()) and
         job.owner.matchesTarget(app) and app.foreground(hwnd) and job.plan.currentSnapshot(&app.snapshot, app.input_settings_revision))
     {
         app.ui.palette.inputFailure(messages.stateNotice(reply_outcome));

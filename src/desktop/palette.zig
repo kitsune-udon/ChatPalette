@@ -1,423 +1,343 @@
+//! Unified single-window Palette shell hosting three symmetric tabs (`DanmakuTab`,
+//! `ReactionTab`, `ShortcutTab`), integrated `PaletteLibrary` CRUD, priority-ordered
+//! `FeedbackState`, and diff-only `PaletteUiProjection` reconciliation.
 const std = @import("std");
 const domain = @import("domain");
 const storage = @import("storage");
 const windows = @import("desktop_win");
-const reaction_progress = @import("reaction_progress.zig");
+const desktop_core = @import("desktop_core");
+const layout_ui = desktop_core.layout;
+const ui_tokens = desktop_core.ui_tokens;
+const ui_state = desktop_core.ui_state;
 const viewport = @import("viewport.zig");
-const layout_ui = @import("desktop_core").layout;
 const model = @import("palette_model.zig");
+const danmaku_tab_mod = @import("palette_danmaku_tab.zig");
+const reaction_tab_mod = @import("palette_reaction_tab.zig");
+const shortcuts_tab_mod = @import("palette_shortcuts.zig");
+const library_mod = @import("palette_library.zig");
 const host_bridge = @import("host_bridge.zig");
 const window_shell = @import("window_shell.zig");
 const WindowShell = window_shell.WindowShell;
 const NoticeBanner = window_shell.NoticeBanner;
 const ui_contract = @import("ui_contract");
 const win = windows.api;
-const allocator = windows.heap;
 
 pub const class = ui_contract.palette_class;
-
+pub const editor_class = library_mod.editor_class;
+pub const ChannelRequest = library_mod.ChannelRequest;
 pub const Id = ui_contract.PaletteId;
 pub const SortOrder = model.SortOrder;
-const ShortcutLabels = model.ShortcutLabels;
-const SortContext = model.SortContext;
-const ItemsSignature = model.ItemsSignature;
-const PaletteRows = model.PaletteRows;
-
-const mode_labels_w = [_][:0]const u16{
-    windows.wide("配信者を自動判別"),
-    windows.wide("配信者を手動選択"),
-};
-const reaction_kind_labels_w = blk: {
-    var out: [reaction_progress.kind_labels.len][:0]const u16 = undefined;
-    for (reaction_progress.kind_labels, 0..) |label, i| out[i] = windows.wide(label);
-    break :blk out;
-};
-const reaction_count_labels_w = blk: {
-    var out: [reaction_counts.len][:0]const u16 = undefined;
-    for (reaction_counts, 0..) |value, i| out[i] = windows.wide(std.fmt.comptimePrint("{d} 回", .{value}));
-    break :blk out;
-};
-const reaction_interval_labels_w = blk: {
-    var out: [reaction_intervals.len][:0]const u16 = undefined;
-    for (reaction_intervals, 0..) |value, i|
-        out[i] = windows.wide(if (value == 0) "待機なし" else std.fmt.comptimePrint("{d} ms", .{value}));
-    break :blk out;
-};
-pub const minimum_width: i32 = 344;
-pub const compact_width: i32 = 535;
-
+pub const ScopeFilter = model.ScopeFilter;
+pub const ActiveTab = ui_state.ActiveTab;
 pub const ReactionOptions = host_bridge.ReactionChoice;
-const reaction_counts = storage.Preferences.reaction_counts;
-const reaction_intervals = storage.Preferences.reaction_intervals;
+
+const Tokens = ui_tokens.PaletteTokens;
+pub const minimum_width: i32 = Tokens.minimum_width;
+pub const compact_width: i32 = Tokens.compact_width;
+
+const default_status_text = "行の右端「入力」またはダブルクリック・Enter でチャット欄へ挿入します。";
 
 pub const Palette = struct {
     pub const Row = model.Row;
-    const ListPosition = model.ListPosition;
-    const RefreshState = struct {
-        saved_pending: bool = false,
-        refreshing: bool = false,
-        resetting_search: bool = false,
-        failed: bool = false,
-        scope_failed: bool = false,
-        buttons_sync_pending: bool = false,
-        items_coalescer: window_shell.RefreshCoalescer = .{},
-    };
-    const search_debounce_timer_id: win.UINT_PTR = 1;
-    const search_debounce_ms: win.UINT = 40;
+    const DanmakuTab = danmaku_tab_mod.DanmakuTab;
+    const ReactionTab = reaction_tab_mod.ReactionTab;
+    const ShortcutTab = shortcuts_tab_mod.ShortcutTab;
+    const PaletteLibrary = library_mod.PaletteLibrary;
 
     window: win.HWND = null,
     shell: WindowShell = .{},
-    search: win.HWND = null,
-    search_label: win.HWND = null,
-    input_notice: win.HWND = null,
-    input_banner: NoticeBanner = .{},
-    sort_label: win.HWND = null,
-    sort_selector: win.HWND = null,
-    list: win.HWND = null,
-    preview: win.HWND = null,
-    preview_label: win.HWND = null,
-    insert_button: win.HWND = null,
-    stop_button: win.HWND = null,
-    manage_button: win.HWND = null,
+
+    // Shared header & feedback chrome
+    tab_danmaku: win.HWND = null,
+    tab_reaction: win.HWND = null,
+    tab_shortcuts: win.HWND = null,
     support_button: win.HWND = null,
-    link_button: win.HWND = null,
-    mode: win.HWND = null,
-    profile: win.HWND = null,
-    input_context: win.HWND = null,
-    profile_choices: model.ProfileChoices = .{},
-    reaction_heading: win.HWND = null,
-    reaction_menu_button: win.HWND = null,
-    reaction_registration: win.HWND = null,
-    reaction_kind: win.HWND = null,
-    reaction_count: win.HWND = null,
-    reaction_interval: win.HWND = null,
-    interval_hint: win.HWND = null,
-    start_button: win.HWND = null,
-    save_defaults: win.HWND = null,
-    load_defaults: win.HWND = null,
+    alert_notice: win.HWND = null,
+    alert_banner: NoticeBanner = .{},
     message: win.HWND = null,
-    reaction_notice: win.HWND = null,
-    reaction_banner: NoticeBanner = .{},
-    settings_notice: win.HWND = null,
-    settings_banner: NoticeBanner = .{},
-    search_hint: win.HWND = null,
-    search_guidance: []const u8 = "",
-    source_snapshot: ?*storage.Snapshot = null,
-    rows_storage: ?*PaletteRows = null,
-    rows: []const Row = &.{},
-    published_profile_name: []const u8 = "",
-    last_preview: windows.CachedText = .{},
-    last_input_context: windows.CachedText = .{},
-    last_registration: windows.CachedText = .{},
     last_message: windows.CachedText = .{},
-    last_search_hint: windows.CachedText = .{},
-    last_list_width: i32 = 0,
-    items_revision: u64 = 0,
-    rendered_items_sig: ?ItemsSignature = null,
-    selected_id: std.ArrayListUnmanaged(u8) = .empty,
-    selection_intent: enum { automatic, explicit, reselect } = .automatic,
-    was_presented: bool = false,
-    sort_order: SortOrder = .saved,
+    feedback: ui_state.FeedbackState = .{},
+
+    // Symmetric child tab controllers & library manager
+    danmaku: DanmakuTab = .{},
+    reaction: ReactionTab = .{},
+    shortcuts_tab: ShortcutTab = .{},
+    library: PaletteLibrary = .{},
+
+    // Shell state & declarative UI projection cache
+    active_tab: ActiveTab = .danmaku,
+    last_projection: ?ui_state.PaletteUiProjection = null,
+    tx: window_shell.UiTx = .{},
+    pending_focus_sync: bool = false,
+    projection_sync_pending: bool = false,
     operations_allowed: bool = true,
     stop_active: bool = false,
-    refresh_state: RefreshState = .{},
-    /// Value-owned active profile ID (never borrows from `source_snapshot` so snapshot replacement
-    /// while hidden cannot leave a dangling slice).
-    active_profile_buf: [domain.text.max_id_bytes]u8 = undefined,
-    active_profile_len: usize = 0,
-    last_interval_is_zero: ?bool = null,
-    search_debounce_pending: bool = false,
+    was_presented: bool = false,
+    key_capture_suspended: bool = false,
 
-    fn setActiveProfileId(self: *Palette, id: []const u8) void {
-        if (id.len == 0 or id.len > self.active_profile_buf.len) {
-            self.active_profile_len = 0;
-            return;
-        }
-        @memmove(self.active_profile_buf[0..id.len], id);
-        self.active_profile_len = id.len;
+    pub fn attachStorage(self: *Palette, db: *storage.Store, snapshot: *storage.Snapshot) void {
+        self.library.attachStorage(db, snapshot);
+        if (self.window != null) self.reconcileUi();
     }
 
-    fn activeProfileId(self: *const Palette) []const u8 {
-        return self.active_profile_buf[0..self.active_profile_len];
-    }
+    pub const HydrateOptions = struct {
+        host_port: ?host_bridge.HostPort,
+        db: *storage.Store,
+        snapshot: *storage.Snapshot,
+        effective_profile_id: []const u8,
+        registration_label: []const u8,
+        operations_allowed: bool,
+        stop_active: bool,
+    };
 
-    fn ensureRowsStorage(self: *Palette) !*PaletteRows {
-        if (self.rows_storage) |store| return store;
-        const store = try PaletteRows.create();
-        self.rows_storage = store;
-        return store;
+    pub fn openAndHydrate(self: *Palette, opts: HydrateOptions) !void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.shell.host_port = opts.host_port;
+        try self.open();
+        self.attachStorage(opts.db, opts.snapshot);
+        self.refreshSnapshot(opts.snapshot, opts.effective_profile_id);
+        self.resetReaction(opts.snapshot.data.preferences);
+        self.resetShortcutsFromPreferences(opts.snapshot.data.preferences);
+        self.registrationStatus(opts.registration_label);
+        self.operationButtons(opts.operations_allowed, opts.stop_active);
     }
 
     pub fn open(self: *Palette) !void {
         if (!windows.ensureListViewControls()) return error.CreatePaletteControl;
         if (!windows.registerClass(class, handle)) return error.RegisterPalette;
-        _ = try self.ensureRowsStorage();
+        try PaletteLibrary.registerEditorClass();
+        _ = try self.danmaku.ensureRowsStorage();
         errdefer self.close();
-        self.window = self.shell.createTopLevel(class, windows.wide("ChatPalette"), 580, 665, self) catch |err|
-            return if (err == error.CreateWindowFailed) error.CreatePalette else err;
-        self.mode = try viewport.createControl(self.window, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.auto_mode);
-        self.profile = try viewport.createControl(self.window, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP | win.WS_VSCROLL, Id.profile);
-        self.support_button = try viewport.createControl(self.window, "BUTTON", "設定・ヘルプ…", win.WS_TABSTOP, Id.support);
-        self.input_context = try viewport.createControl(self.window, "STATIC", "", win.SS_NOPREFIX, null);
-        self.link_button = try viewport.createControl(self.window, "BUTTON", "チャンネル連携…", win.WS_TABSTOP, Id.link);
-        for (mode_labels_w) |label|
-            if (!addWideText(self.mode, win.CB_ADDSTRING, label)) return error.CreatePaletteControl;
-        self.input_notice = try viewport.createControlHidden(self.window, "STATIC", "", win.SS_NOPREFIX, null);
-        self.search_label = try viewport.createControl(self.window, "STATIC", "弾幕を検索（名前・本文）", 0, null);
-        self.search = try viewport.createControl(self.window, "EDIT", "", win.ES_AUTOHSCROLL | win.WS_TABSTOP | win.WS_BORDER, Id.search);
-        self.sort_label = try viewport.createControl(self.window, "STATIC", "並べ替え", 0, null);
-        self.sort_selector = try viewport.createControl(self.window, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.sort);
-        for (std.meta.tags(SortOrder)) |order|
-            if (!addWideText(self.sort_selector, win.CB_ADDSTRING, order.wideLabel())) return error.CreatePaletteSortChoices;
-        _ = win.SendMessageW(self.sort_selector, win.CB_SETCURSEL, @intFromEnum(self.sort_order), 0);
-        self.list = windows.createVirtualListView(self.window, win.LVS_NOCOLUMNHEADER, Id.list, &.{
-            .{ .width_px = self.shell.dpi.pixels(480) },
-        }) catch return error.CreatePaletteControl;
-        self.preview_label = try viewport.createControl(self.window, "STATIC", "選択中の本文プレビュー", 0, null);
-        self.preview = try viewport.createControl(self.window, "EDIT", "", win.ES_READONLY | win.ES_MULTILINE | win.WS_VSCROLL | win.WS_BORDER | win.WS_TABSTOP, null);
-        self.insert_button = try viewport.createControl(self.window, "BUTTON", "チャット欄へ入力（Enter）", win.BS_DEFPUSHBUTTON | win.WS_TABSTOP, Id.insert);
-        self.manage_button = try viewport.createControl(self.window, "BUTTON", ui_contract.ui_labels.manage_button, win.WS_TABSTOP, Id.manage);
-        self.reaction_heading = try viewport.createControl(self.window, "STATIC", "リアクション連打（今回の設定）", 0, null);
-        self.reaction_menu_button = try viewport.createControl(self.window, "BUTTON", ui_contract.ui_labels.reaction_menu_button, win.WS_TABSTOP, Id.reaction_menu);
-        self.reaction_registration = try viewport.createControl(self.window, "STATIC", "対象ブラウザー：未選択", win.SS_NOPREFIX, null);
-        self.reaction_kind = try viewport.createControl(self.window, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.reaction_kind);
-        self.reaction_count = try viewport.createControl(self.window, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.reaction_count);
-        self.reaction_interval = try viewport.createControl(self.window, "COMBOBOX", "", win.CBS_DROPDOWNLIST | win.WS_TABSTOP, Id.reaction_interval);
-        self.interval_hint = try viewport.createControl(self.window, "STATIC", "", win.SS_NOPREFIX, null);
-        self.start_button = try viewport.createControl(self.window, "BUTTON", ui_contract.ui_labels.reaction_start_button, win.WS_TABSTOP, Id.start);
-        self.stop_button = try viewport.createControl(self.window, "BUTTON", "停止", win.WS_TABSTOP | win.WS_DISABLED, Id.stop);
-        self.save_defaults = try viewport.createControl(self.window, "BUTTON", ui_contract.ui_labels.reaction_save_defaults, win.WS_TABSTOP, Id.save_defaults);
-        self.load_defaults = try viewport.createControl(self.window, "BUTTON", ui_contract.ui_labels.reaction_load_defaults, win.WS_TABSTOP, Id.load_defaults);
-        for (reaction_kind_labels_w) |kind|
-            if (!addWideText(self.reaction_kind, win.CB_ADDSTRING, kind)) return error.CreatePaletteControl;
-        for (reaction_count_labels_w) |label|
-            if (!addWideText(self.reaction_count, win.CB_ADDSTRING, label)) return error.CreatePaletteControl;
-        for (reaction_interval_labels_w) |label|
-            if (!addWideText(self.reaction_interval, win.CB_ADDSTRING, label)) return error.CreatePaletteControl;
-        self.message = try viewport.createControl(self.window, "STATIC", "YouTubeのチャット欄を選んだ状態で、弾幕を選んで Enter を押します。", win.SS_NOPREFIX, null);
-        self.reaction_notice = try viewport.createControlHidden(self.window, "STATIC", "", win.SS_NOPREFIX, null);
-        self.reaction_banner = .{};
-        self.settings_notice = try viewport.createControlHidden(self.window, "STATIC", "", win.SS_NOPREFIX, null);
-        self.settings_banner = .{};
-        self.search_hint = try viewport.createControl(self.window, "STATIC", "", 0, null);
-        window_shell.applyRoleFonts(self.shell.font, self.window, &self.roleEntries(), true);
-        self.resize();
-    }
 
-    fn roleEntries(self: *const Palette) [10]window_shell.RoleEntry {
-        return .{
-            .{ .hwnd = self.reaction_heading, .role = .heading },
-            .{ .hwnd = self.input_context, .role = .caption_muted },
-            .{ .hwnd = self.reaction_registration, .role = .caption_muted },
-            .{ .hwnd = self.search_hint, .role = .caption_muted },
-            .{ .hwnd = self.interval_hint, .role = .caption_muted },
-            .{ .hwnd = self.message, .role = .caption_muted },
-            .{ .hwnd = self.reaction_notice, .role = .caption_muted },
-            .{ .hwnd = self.settings_notice, .role = .caption_dynamic_alert, .alert = self.settings_banner.isAlert() },
-            .{ .hwnd = self.input_notice, .role = .alert },
-            .{ .hwnd = self.preview, .role = .field },
-        };
+        self.window = self.shell.createTopLevel(
+            class,
+            windows.wide("ChatPalette"),
+            Tokens.initial_width,
+            Tokens.initial_height,
+            self,
+        ) catch |err| return if (err == error.CreateWindowFailed) error.CreatePalette else err;
+        self.library.bindHost(self.libraryHost());
+
+        // Shared top tab bar & menu
+        self.tab_danmaku = try viewport.createControl(self.window, "BUTTON", "弾幕", win.BS_CHECKBOX | win.BS_PUSHLIKE | win.WS_TABSTOP, Id.tab_danmaku);
+        self.tab_reaction = try viewport.createControl(self.window, "BUTTON", "リアクション", win.BS_CHECKBOX | win.BS_PUSHLIKE | win.WS_TABSTOP, Id.tab_reaction);
+        self.tab_shortcuts = try viewport.createControl(self.window, "BUTTON", "キー設定", win.BS_CHECKBOX | win.BS_PUSHLIKE | win.WS_TABSTOP, Id.tab_shortcuts);
+        self.support_button = try viewport.createControl(self.window, "BUTTON", ui_contract.ui_labels.support_menu_button, win.WS_TABSTOP, Id.support);
+
+        // Shared top alert banner (priority-resolved via FeedbackState)
+        self.alert_notice = try viewport.createControlHidden(self.window, "STATIC", "", win.SS_NOPREFIX, null);
+
+        // Child tabs (all direct children of self.window so Tab order & WM_COMMAND stay unified)
+        try self.danmaku.create(self.window, self.shell.dpi, self.danmakuHost());
+        try self.reaction.create(self.window);
+        try self.shortcuts_tab.create(self.window, self.currentPrefs().shortcut_keys);
+
+        // Shared bottom status line
+        self.feedback.setStatus(default_status_text);
+        self.message = try viewport.createControl(self.window, "STATIC", default_status_text, win.SS_NOPREFIX, null);
+
+        window_shell.applyRoleFonts(self.shell.font, self.window, &self.roleEntries(), true);
+        self.last_projection = null;
+        self.danmaku.syncCardMetrics(self.shell.dpi, self.shell.font.line_height);
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.tx.markFeedback();
+        self.tx.markProjection();
+        self.tx.markLayout();
     }
 
     pub fn close(self: *Palette) void {
-        self.cancelSearchDebounce();
+        self.danmaku.cancelSearchDebounce();
+        self.setKeyCaptureSuspended(false);
         const saved_port = self.shell.host_port;
-        self.profile_choices.clear();
+        const saved_storage = self.library.storage;
+        self.library.close();
+        self.shortcuts_tab.deinit();
         self.shell.closeWindow(&self.window);
-        self.selected_id.deinit(allocator);
-        if (self.rows_storage) |store| store.destroy();
+        self.danmaku.deinitResources();
         self.* = .{
             .shell = .{ .host_port = saved_port },
+            .library = .{ .storage = saved_storage },
         };
     }
 
+    fn roleEntries(self: *const Palette) [2 + DanmakuTab.role_entry_count + ReactionTab.role_entry_count + 1 + storage.action_count]window_shell.RoleEntry {
+        var entries: [2 + DanmakuTab.role_entry_count + ReactionTab.role_entry_count + 1 + storage.action_count]window_shell.RoleEntry = undefined;
+        var pos: usize = 0;
+        entries[pos] = .{ .hwnd = self.message, .role = .caption_muted };
+        pos += 1;
+        entries[pos] = .{ .hwnd = self.alert_notice, .role = .alert };
+        pos += 1;
+        pos += self.danmaku.fillRoleEntries(entries[pos..]);
+        pos += self.reaction.fillRoleEntries(entries[pos..]);
+        _ = self.shortcuts_tab.fillRoleEntries(entries[pos..]);
+        return entries;
+    }
+
+    // =========================================================================
+    // Unified Projection & Feedback Reconciliation
+    // =========================================================================
+
+    fn computeUiInput(self: *const Palette) ui_state.PaletteUiInput {
+        const visible = self.window != null and win.IsWindowVisible(self.window) != 0;
+        const foreground = visible and win.GetForegroundWindow() == self.window;
+        return .{
+            .active_tab = self.active_tab,
+            .window_visible = visible,
+            .window_foreground = foreground,
+            .auto_mode = self.currentPrefs().auto_mode,
+            .scope_failed = self.danmaku.refresh_state.flags.scope_failed,
+            .refresh_failed = self.danmaku.refresh_state.flags.failed,
+            .operations_allowed = self.operations_allowed,
+            .stop_active = self.stop_active,
+            .is_refreshing = self.danmaku.refresh_state.flags.refreshing,
+            .is_resetting_search = self.danmaku.refresh_state.flags.resetting_search,
+            .items_pending = self.danmaku.refresh_state.items_coalescer.pending,
+            .has_storage = self.library.storage != null,
+            .is_editing_library = self.library.isEditing(),
+            .has_selection = self.danmaku.selectedIndex() != null,
+            .has_search_text = self.danmaku.hasSearchText(),
+            .search_hint_active = self.danmaku.search_hint_visible,
+            .shortcut_edit_focused = self.shortcuts_tab.isKeyEdit(win.GetFocus()),
+            .shortcuts_dirty = self.shortcuts_tab.isDirty(),
+            .shortcuts_valid = self.shortcuts_tab.isValid(),
+            .shortcuts_busy = self.shortcuts_tab.busy,
+        };
+    }
+
+    fn applyTabHeaderChecks(self: *const Palette, tab: ActiveTab) void {
+        if (self.tab_danmaku != null) _ = win.SendMessageW(self.tab_danmaku, win.BM_SETCHECK, if (tab == .danmaku) win.BST_CHECKED else win.BST_UNCHECKED, 0);
+        if (self.tab_reaction != null) _ = win.SendMessageW(self.tab_reaction, win.BM_SETCHECK, if (tab == .reaction) win.BST_CHECKED else win.BST_UNCHECKED, 0);
+        if (self.tab_shortcuts != null) _ = win.SendMessageW(self.tab_shortcuts, win.BM_SETCHECK, if (tab == .shortcuts) win.BST_CHECKED else win.BST_UNCHECKED, 0);
+    }
+
+    fn commitUi(self: *Palette, dirty: window_shell.UiTx.Dirty) void {
+        var need_layout = dirty.layout;
+        if (dirty.feedback) {
+            if (self.applyFeedback()) need_layout = true;
+        }
+        if (dirty.projection) {
+            self.applyProjection();
+        }
+        if (need_layout and self.window != null) {
+            self.resize();
+        }
+        if (self.pending_focus_sync) {
+            self.pending_focus_sync = false;
+            self.syncTabFocus();
+        }
+    }
+
+    fn applyProjection(self: *Palette) void {
+        const next = ui_state.derivePaletteProjection(self.computeUiInput());
+        const prev = self.last_projection;
+        if (prev == null or !std.meta.eql(prev.?, next)) {
+            if (prev == null or prev.?.active_tab != next.active_tab) {
+                self.applyTabHeaderChecks(next.active_tab);
+            }
+            self.danmaku.applyProjection(prev, next);
+            self.reaction.applyProjection(prev, next);
+            self.shortcuts_tab.applyProjection(prev, next);
+            self.setKeyCaptureSuspended(next.key_capture_suspended);
+            self.last_projection = next;
+        }
+    }
+
+    fn applyFeedback(self: *Palette) bool {
+        var need_layout = false;
+        if (self.alert_notice != null) {
+            const alert_text = self.feedback.resolveAlert(self.active_tab);
+            if (self.alert_banner.set(self.alert_notice, alert_text, true)) {
+                need_layout = true;
+            }
+            if (self.window != null and self.alert_banner.isVisible() and self.shell.viewport.scroll(self.window, win.SB_VERT, win.SB_TOP, self.shell.dpi)) {
+                need_layout = true;
+            }
+        }
+        if (self.message != null) {
+            _ = self.last_message.set(self.message, self.feedback.resolveStatus());
+        }
+        return need_layout;
+    }
+
+    fn syncTabFocus(self: *Palette) void {
+        if (self.window == null) return;
+        const focused = win.GetFocus();
+        const focus_hidden = focused == null or (win.IsChild(self.window, focused) != 0 and win.IsWindowVisible(focused) == 0);
+        if (focus_hidden) {
+            const target = switch (self.active_tab) {
+                .danmaku => self.danmaku.firstControl(),
+                .reaction => self.reaction.firstControl(),
+                .shortcuts => self.shortcuts_tab.firstEdit(),
+            };
+            if (target != null and win.IsWindowVisible(target) != 0) _ = win.SetFocus(target);
+        }
+        self.tx.markProjection();
+    }
+
+    fn reconcileUi(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.tx.markProjection();
+    }
+
+    fn syncFeedback(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.tx.markFeedback();
+    }
+
+    // =========================================================================
+    // Public State Queries & Facade
+    // =========================================================================
+
     fn currentData(self: *const Palette) storage.Data {
-        return if (self.source_snapshot) |snap| snap.data else .{};
+        return self.danmaku.currentData();
     }
 
     fn currentPrefs(self: *const Palette) storage.Preferences {
         return self.currentData().preferences;
     }
 
-    pub fn show(self: *Palette) void {
-        if (self.window == null) return;
-        self.prepareVisible();
-        self.was_presented = true;
-        self.shell.presentWindow(self.window, self.search, self, window_shell.thunk0(Palette, Palette.resize));
+    pub fn activeTab(self: *const Palette) ActiveTab {
+        return self.active_tab;
     }
 
-    /// Applies a deferred hidden refresh and the pending button sync just before the palette becomes visible.
-    fn prepareVisible(self: *Palette) void {
-        if (self.refresh_state.saved_pending) {
-            if (self.source_snapshot) |snap| {
-                var id_copy: [domain.text.max_id_bytes]u8 = undefined;
-                const active_id = self.activeProfileId();
-                @memcpy(id_copy[0..active_id.len], active_id);
-                self.refreshSnapshot(snap, id_copy[0..active_id.len]);
-            }
-        }
-        self.syncPendingButtons();
+    pub fn isEditingLibrary(self: *const Palette) bool {
+        return self.library.isEditing();
     }
 
-    pub fn filterMessageForRoot(self: *Palette, root: win.HWND, message: *win.MSG) bool {
-        return self.shell.filterMessageForRoot(self.window, root, message, true, self, true, window_shell.thunk0(Palette, Palette.resize));
+    pub fn isConfirmingLibrary(self: *const Palette) bool {
+        return self.library.isConfirming();
     }
 
-    pub fn status(self: *Palette, value: []const u8) void {
-        if (self.message == null) return;
-        _ = self.last_message.set(self.message, value);
+    pub fn activeEditorWindow(self: *const Palette) win.HWND {
+        return self.library.activeDialogWindow();
     }
 
-    pub fn inputFailure(self: *Palette, message: []const u8) void {
-        var needs_resize = self.input_banner.set(self.input_notice, message, true);
-        if (self.input_banner.isVisible() and self.shell.viewport.scroll(self.window, win.SB_VERT, win.SB_TOP, self.shell.dpi)) {
-            needs_resize = true;
-        }
-        if (needs_resize) self.resize();
+    pub fn hasUnsavedShortcuts(self: *const Palette) bool {
+        return self.shortcuts_tab.isDirty();
     }
 
-    pub fn reactionStatus(self: *Palette, value: []const u8) bool {
-        if (self.reaction_notice == null) return true;
-        const toggled = self.reaction_banner.setChecked(self.reaction_notice, value, false) orelse return false;
-        if (self.window != null and toggled) self.resize();
-        return true;
-    }
-
-    pub fn settingsStatus(self: *Palette, value: []const u8) void {
-        if (self.settings_banner.set(self.settings_notice, value, false) and self.window != null) self.resize();
-    }
-
-    pub fn settingsError(self: *Palette, value: []const u8) void {
-        if (self.settings_banner.set(self.settings_notice, value, true) and self.window != null) self.resize();
-    }
-
-    pub fn registrationStatus(self: *Palette, value: []const u8) void {
-        if (self.reaction_registration == null) return;
-        _ = self.last_registration.set(self.reaction_registration, value);
-    }
-
-    pub fn clearSnapshot(self: *Palette) void {
-        self.source_snapshot = null;
-        self.setActiveProfileId("");
-        self.refresh_state.saved_pending = false;
-        if (self.rows_storage) |store| store.clearPublished();
-        self.rows = &.{};
-        self.published_profile_name = "";
-        self.items_revision +%= 1;
-        self.rendered_items_sig = null;
-        self.refresh_state.failed = false;
-    }
-
-    pub fn deferHiddenRefreshSnapshot(self: *Palette, snapshot: *storage.Snapshot, effective_profile_id: []const u8) void {
-        self.cancelSearchDebounce();
-        self.source_snapshot = snapshot;
-        self.setActiveProfileId(if (effective_profile_id.len != 0)
-            if (snapshot.data.findProfile(effective_profile_id)) |p| p.id else ""
-        else
-            "");
-        self.refresh_state.saved_pending = true;
-        // Capture the visible scroll anchor by value before releasing the old library lease so
-        // hidden palettes neither retain superseded blocks nor lose scroll restoration on show().
-        if (self.rows_storage) |store| {
-            if (store.deferred_list_position == null and self.list != null and store.publishedRowCount() > 0) {
-                store.deferred_list_position = self.captureListPosition();
-            }
-            store.clearPublished();
-        }
-        self.rows = &.{};
-        self.published_profile_name = "";
-        self.items_revision +%= 1;
-        self.rendered_items_sig = null;
-        if (self.refresh_state.items_coalescer.active) self.refresh_state.items_coalescer.pending = true;
-        self.refresh_state.failed = false;
-    }
-
-    fn commandsSuspended(self: *const Palette) bool {
-        return self.refresh_state.saved_pending or (self.was_presented and win.IsWindowVisible(self.window) == 0);
-    }
-
-    pub fn refreshSnapshot(self: *Palette, snapshot: *storage.Snapshot, effective_profile_id: []const u8) void {
-        self.source_snapshot = snapshot;
-        const data = snapshot.data;
-        var selected: usize = 0;
-        var selected_profile: ?*const storage.Profile = null;
-        if (effective_profile_id.len != 0) {
-            for (data.profiles, 1..) |*profile, index| {
-                if (std.mem.eql(u8, profile.id, effective_profile_id)) {
-                    selected = index;
-                    selected_profile = profile;
-                    break;
-                }
-            }
-        }
-        self.setActiveProfileId(if (selected_profile) |p| p.id else "");
-        if (self.window == null) {
-            self.refresh_state.saved_pending = true;
-            return;
-        }
-        const had_debounced_search = self.search_debounce_pending;
-        self.cancelSearchDebounce();
-        if (had_debounced_search) self.rendered_items_sig = null;
-        const refreshing = self.refresh_state.refreshing;
-        const was_saved_refresh_pending = self.refresh_state.saved_pending;
-        var skip_button_restore = false;
-        self.refresh_state.refreshing = true;
-        defer if (skip_button_restore) {
-            self.refresh_state.refreshing = refreshing;
-        } else {
-            self.restoreInteraction(refreshing);
-        };
-        self.refresh_state.saved_pending = false;
-        const scope_was_failed = self.refresh_state.scope_failed;
-        self.refresh_state.scope_failed = false;
-        const mode_index: win.LRESULT = if (data.preferences.auto_mode) 0 else 1;
-        if (win.SendMessageW(self.mode, win.CB_GETCURSEL, 0, 0) != mode_index)
-            _ = win.SendMessageW(self.mode, win.CB_SETCURSEL, @intCast(mode_index), 0);
-        if (self.window != null) {
-            self.profile_choices.syncComboSnapshot(self.profile, "配信者未選択", snapshot, scope_was_failed) catch {
-                self.refresh_state.scope_failed = true;
-            };
-        }
-        const profile_enabled = !data.preferences.auto_mode and !self.refresh_state.scope_failed;
-        if ((win.IsWindowEnabled(self.profile) != 0) != profile_enabled)
-            _ = win.EnableWindow(self.profile, @intFromBool(profile_enabled));
-        if (win.SendMessageW(self.profile, win.CB_GETCURSEL, 0, 0) != @as(win.LRESULT, @intCast(selected)))
-            _ = win.SendMessageW(self.profile, win.CB_SETCURSEL, selected, 0);
-        const mode = if (data.preferences.auto_mode) "自動判別" else "手動選択";
-        const scope = if (selected_profile) |profile| profile.name else "共通の弾幕のみ";
-        var label_buf: [256]u8 = undefined;
-        const label = windows.fmtTruncate(&label_buf, "{s}：{s}", .{ mode, scope });
-        _ = self.last_input_context.set(self.input_context, label);
-        var pre_synced_shortcut_hash: ?u64 = null;
-        const shortcut_hash = if (self.rows_storage) |store| blk: {
-            const h = store.shortcut_labels.sync(&data.preferences);
-            pre_synced_shortcut_hash = h;
-            break :blk h;
-        } else ShortcutLabels.computeHash(&data.preferences);
-        const next_sig = ItemsSignature.compute(snapshot.items_rev, selected_profile, shortcut_hash, self.sort_order);
-        if (!self.refresh_state.failed and !self.refresh_state.scope_failed and !self.refresh_state.items_coalescer.pending and
-            self.rendered_items_sig != null and std.meta.eql(self.rendered_items_sig.?, next_sig))
-        {
-            if (!was_saved_refresh_pending and !scope_was_failed) skip_button_restore = true;
-            return;
-        }
-        self.refreshItemsWithProfile(selected_profile, pre_synced_shortcut_hash);
+    pub fn isKeyCaptureActive(self: *const Palette) bool {
+        return self.key_capture_suspended;
     }
 
     pub fn isRefreshing(self: *const Palette) bool {
-        return self.refresh_state.refreshing;
+        return self.danmaku.refresh_state.flags.refreshing;
     }
 
     pub fn needsSavedRefresh(self: *const Palette) bool {
-        return self.refresh_state.saved_pending or self.rendered_items_sig == null;
+        return self.danmaku.refresh_state.flags.saved_pending or self.danmaku.rendered_items_sig == null;
     }
 
     pub fn isBusy(self: *const Palette) bool {
-        return self.refresh_state.refreshing or self.refresh_state.resetting_search;
+        return self.danmaku.refresh_state.flags.isBusy();
     }
 
     pub fn canInsert(self: *const Palette) bool {
-        return !self.refresh_state.refreshing and !self.refresh_state.resetting_search and !self.refresh_state.failed;
+        return self.danmaku.refresh_state.flags.canInsert();
     }
 
     pub fn operationsAllowed(self: *const Palette) bool {
@@ -429,615 +349,562 @@ pub const Palette = struct {
     }
 
     pub fn resolveProfileChoice(self: *const Palette, data: storage.Data, index: usize) ?[]const u8 {
-        return self.profile_choices.resolve(data, index);
+        return self.danmaku.profile_choices.resolve(data, index);
     }
 
     pub fn rowAt(self: *const Palette, index: usize) ?Row {
-        return if (index < self.rows.len) self.rows[index] else null;
+        return if (index < self.danmaku.rows.len) self.danmaku.rows[index] else null;
     }
 
     pub fn hasRefreshFailure(self: *const Palette) bool {
-        return self.refresh_state.failed;
+        return self.danmaku.refresh_state.flags.failed;
     }
 
     pub fn visibleProfileId(self: *const Palette) []const u8 {
-        return self.activeProfileId();
+        return self.danmaku.activeProfileId();
     }
 
-    pub fn inputProfile(self: *const Palette) ?*const storage.Profile {
-        return self.currentData().findProfile(self.activeProfileId());
+    pub fn selectedRow(self: *const Palette) ?Row {
+        return self.danmaku.selectedRow();
+    }
+
+    pub fn setSelectedIndex(self: *Palette, index: ?usize) void {
+        self.danmaku.setSelectedIndex(index);
+    }
+
+    pub fn scrollToTopIndex(self: *Palette, top: usize) void {
+        self.danmaku.scrollToTopIndex(top, self.shell.font.line_height);
+    }
+
+    fn commandsSuspended(self: *const Palette) bool {
+        return self.danmaku.refresh_state.flags.saved_pending or (self.was_presented and win.IsWindowVisible(self.window) == 0);
+    }
+
+    fn commandsAvailable(self: *const Palette) bool {
+        return self.danmaku.refresh_state.flags.commandsAvailable(
+            self.operations_allowed,
+            self.danmaku.refresh_state.items_coalescer.pending,
+        );
+    }
+
+    fn setKeyCaptureSuspended(self: *Palette, next: bool) void {
+        if (self.key_capture_suspended == next) return;
+        self.key_capture_suspended = next;
+        if (self.last_projection) |*proj| proj.key_capture_suspended = next;
+        if (self.shell.host_port) |port| port.send(.{ .palette_key_capture = next });
+    }
+
+    // =========================================================================
+    // Tabs, Presentation & Message Filtering
+    // =========================================================================
+
+    pub fn requestTab(self: *Palette, tab: ActiveTab) void {
+        if (self.active_tab == tab) return;
+        if (self.active_tab == .shortcuts and self.shortcuts_tab.isDirty()) {
+            self.setKeyCaptureSuspended(false);
+            if (!self.shortcuts_tab.confirmDiscardIfDirty(
+                self.window,
+                self.shell.host_port,
+                windows.wide("未保存のキー変更を破棄してタブを切り替えますか？"),
+            )) {
+                self.applyTabHeaderChecks(self.active_tab);
+                return;
+            }
+            self.feedback.setValidationAlert("");
+        }
+        self.setActiveTab(tab);
+    }
+
+    pub fn setActiveTab(self: *Palette, tab: ActiveTab) void {
+        if (self.window == null) {
+            self.active_tab = tab;
+            return;
+        }
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        const changed = self.active_tab != tab;
+        self.active_tab = tab;
+        self.danmaku.clearHoverState();
+        if (changed) {
+            if (tab == .shortcuts) {
+                self.shortcuts_tab.syncFromPreferences(self.currentPrefs().shortcut_keys, false);
+                self.feedback.setValidationAlert(self.shortcuts_tab.last_feedback.alert);
+                if (self.shortcuts_tab.last_feedback.status.len != 0) {
+                    self.feedback.setStatus(self.shortcuts_tab.last_feedback.status);
+                }
+            }
+            self.tx.markLayout();
+            self.pending_focus_sync = true;
+        }
+        self.tx.markFeedback();
+        self.tx.markProjection();
+    }
+
+    pub fn show(self: *Palette) void {
+        if (self.window == null) return;
+        if (self.library.raiseEditor(self.window)) return;
+        _ = self.library.retryParentRestore();
+        self.prepareVisible();
+        self.was_presented = true;
+        const focus_target = switch (self.active_tab) {
+            .danmaku => self.danmaku.firstControl(),
+            .reaction => self.reaction.firstControl(),
+            .shortcuts => self.shortcuts_tab.firstEdit(),
+        };
+        self.shell.presentWindow(self.window, focus_target, self, window_shell.thunk0(Palette, Palette.resize));
+        if (self.active_tab == .danmaku and self.danmaku.search != null and win.GetFocus() == self.danmaku.search) {
+            _ = win.SendMessageW(self.danmaku.search, win.EM_SETSEL, 0, -1);
+        }
+        self.reconcileUi();
+    }
+
+    fn prepareVisible(self: *Palette) void {
+        if (self.danmaku.refresh_state.flags.saved_pending) {
+            if (self.danmaku.source_snapshot) |snap| {
+                var id_copy: [domain.text.max_id_bytes]u8 = undefined;
+                const active_id = self.danmaku.activeProfileId();
+                @memcpy(id_copy[0..active_id.len], active_id);
+                self.refreshSnapshot(snap, id_copy[0..active_id.len]);
+            }
+        }
+        if (self.projection_sync_pending) {
+            self.projection_sync_pending = false;
+            self.reconcileUi();
+        }
+    }
+
+    pub fn filterMessageForRoot(self: *Palette, root: win.HWND, message: *win.MSG) bool {
+        if (self.library.filterMessageForRoot(root, message)) return true;
+        if (self.window == null or self.window != root or win.IsWindowVisible(self.window) == 0 or win.IsWindowEnabled(self.window) == 0) return false;
+        if (self.active_tab == .shortcuts) {
+            if (self.shortcuts_tab.capture(message.*)) return true;
+        }
+        if (self.active_tab == .danmaku and message.message == win.WM_KEYDOWN) {
+            if (message.wParam == win.VK_ESCAPE and !self.danmaku.isSearchComposing() and
+                self.danmaku.search != null and win.GetFocus() == self.danmaku.search and
+                self.danmaku.hasSearchText())
+            {
+                self.clearSearchInteractive();
+                return true;
+            }
+            if (message.wParam == win.VK_F2 and !self.danmaku.isSearchComposing()) {
+                self.editSelected();
+                return true;
+            }
+            if (message.wParam == win.VK_DELETE and self.danmaku.list != null and win.GetFocus() == self.danmaku.list) {
+                self.deleteSelected();
+                return true;
+            }
+        }
+        return self.shell.filterMessageForRoot(self.window, root, message, true, self, true, window_shell.thunk0(Palette, Palette.resize));
+    }
+
+    // =========================================================================
+    // Public Feedback & Data Entrypoints
+    // =========================================================================
+
+    pub fn status(self: *Palette, value: []const u8) void {
+        self.feedback.setStatus(value);
+        self.syncFeedback();
+    }
+
+    pub fn alert(self: *Palette, value: []const u8) void {
+        self.feedback.setOperationError(value);
+        self.syncFeedback();
+    }
+
+    pub fn setRefreshWarning(self: *Palette, value: []const u8) void {
+        self.feedback.setRefreshWarning(value);
+        self.syncFeedback();
+    }
+
+    pub fn inputFailure(self: *Palette, message: []const u8) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        if (message.len != 0 and self.active_tab != .danmaku) {
+            self.setActiveTab(.danmaku);
+        }
+        self.alert(message);
+    }
+
+    pub fn settingsStatus(self: *Palette, value: []const u8) void {
+        if (value.len != 0) {
+            self.feedback.recordSuccess(value);
+            self.syncFeedback();
+        }
+    }
+
+    pub fn registrationStatus(self: *Palette, value: []const u8) void {
+        self.reaction.setRegistrationStatus(value);
+    }
+
+    fn applyShortcutFeedback(self: *Palette, fb: shortcuts_tab_mod.StatusFeedback) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.feedback.setValidationAlert(fb.alert);
+        if (fb.status.len != 0) self.feedback.setStatus(fb.status);
+        self.tx.markFeedback();
+        self.tx.markProjection();
+    }
+
+    pub fn clearSnapshot(self: *Palette) void {
+        self.danmaku.clearSnapshot();
+    }
+
+    pub fn deferHiddenRefreshSnapshot(self: *Palette, snapshot: *storage.Snapshot, effective_profile_id: []const u8) void {
+        self.danmaku.deferHiddenRefreshSnapshot(snapshot, effective_profile_id);
+    }
+
+    pub fn refreshSnapshot(self: *Palette, snapshot: *storage.Snapshot, effective_profile_id: []const u8) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        if (self.window != null) {
+            self.shortcuts_tab.syncFromPreferences(snapshot.data.preferences.shortcut_keys, false);
+        }
+        _ = self.danmaku.refreshSnapshot(snapshot, effective_profile_id);
+    }
+
+    fn refreshItems(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.danmaku.refreshItems();
+    }
+
+    pub fn markSearchDirty(self: *Palette) void {
+        self.danmaku.markSearchDirty();
+    }
+
+    pub fn resetSearch(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.danmaku.resetSearch();
+    }
+
+    fn clearSearchInteractive(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.danmaku.clearSearchInteractive();
+    }
+
+    pub fn changeSort(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.danmaku.changeSort();
+    }
+
+    fn changeScopeFilter(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.danmaku.changeScopeFilter();
+    }
+
+    pub fn selectionChanged(self: *Palette) void {
+        self.tx.begin();
+        defer self.tx.end(self, commitUi);
+        self.danmaku.selectionChanged();
     }
 
     pub fn resetReaction(self: *Palette, defaults: storage.Preferences) void {
-        if (self.window == null) return;
-        const kind_index: usize = if (defaults.reaction_kind > 0) defaults.reaction_kind - 1 else 0;
-        _ = win.SendMessageW(self.reaction_kind, win.CB_SETCURSEL, kind_index, 0);
-        _ = win.SendMessageW(self.reaction_count, win.CB_SETCURSEL, std.mem.indexOfScalar(u32, &reaction_counts, defaults.reaction_count) orelse 0, 0);
-        _ = win.SendMessageW(self.reaction_interval, win.CB_SETCURSEL, std.mem.indexOfScalar(u32, &reaction_intervals, defaults.reaction_interval_ms) orelse 0, 0);
-        self.updateIntervalHint();
+        self.reaction.reset(defaults);
+    }
+
+    pub fn resetShortcutsFromPreferences(self: *Palette, defaults: storage.Preferences) void {
+        self.shortcuts_tab.syncFromPreferences(defaults.shortcut_keys, true);
     }
 
     pub fn loadReactionDefaults(self: *Palette, defaults: storage.Preferences) void {
-        self.resetReaction(defaults);
+        self.reaction.reset(defaults);
         self.settingsStatus("標準設定を読み込みました。変更は今回の実行だけに適用します。");
-    }
-
-    fn updateIntervalHint(self: *Palette) void {
-        const is_zero = win.SendMessageW(self.reaction_interval, win.CB_GETCURSEL, 0, 0) == 0;
-        if (self.last_interval_is_zero == is_zero) return;
-        self.last_interval_is_zero = is_zero;
-        windows.setText(self.interval_hint, if (is_zero)
-            "前の操作が終わり次第、待機なしで次を実行します。"
-        else
-            "指定間隔には1回あたりの処理時間を含みます。");
-    }
-
-    fn syncPendingButtons(self: *Palette) void {
-        if (!self.refresh_state.buttons_sync_pending or self.window == null) return;
-        self.refresh_state.buttons_sync_pending = false;
-        self.applyCommandButtonsNow();
-        window_shell.setEnabledIfChanged(self.stop_button, self.stop_active);
     }
 
     pub fn operationButtons(self: *Palette, allowed: bool, active: bool) void {
         self.operations_allowed = allowed;
         self.stop_active = active;
         if (self.window != null and win.IsWindowVisible(self.window) == 0) {
-            self.refresh_state.buttons_sync_pending = true;
+            self.projection_sync_pending = true;
             return;
         }
-        self.refresh_state.buttons_sync_pending = false;
-        self.applyCommandButtonsNow();
-        window_shell.setEnabledIfChanged(self.stop_button, active);
+        self.projection_sync_pending = false;
+        self.reconcileUi();
     }
 
-    fn commandsAvailable(self: *const Palette) bool {
-        return self.operations_allowed and !self.refresh_state.refreshing and !self.refresh_state.resetting_search and !self.refresh_state.items_coalescer.pending;
+    // =========================================================================
+    // Child Host Bridges (Strict Star Topology)
+    // =========================================================================
+
+    fn danmakuHost(self: *Palette) danmaku_tab_mod.DanmakuHost {
+        const isSuspendedFn = struct {
+            fn call(raw: *anyopaque) bool {
+                const pal: *Palette = @ptrCast(@alignCast(raw));
+                return pal.commandsSuspended();
+            }
+        }.call;
+        const dispatchFn = struct {
+            fn call(raw: *anyopaque, event: danmaku_tab_mod.DanmakuEvent) void {
+                const pal: *Palette = @ptrCast(@alignCast(raw));
+                switch (event) {
+                    .clear_operation_error => {
+                        pal.feedback.setOperationError("");
+                        pal.syncFeedback();
+                    },
+                    .refresh_succeeded => {
+                        pal.feedback.setRefreshWarning("");
+                        pal.syncFeedback();
+                    },
+                    .insert_requested => pal.insert(),
+                    .context_menu_requested => pal.openCardContextMenu(),
+                    .reconcile_ui => pal.reconcileUi(),
+                    .request_layout => pal.tx.markLayout(),
+                }
+            }
+        }.call;
+        return .{
+            .port = .{ .ctx = self, .dispatch = dispatchFn },
+            .is_suspended = isSuspendedFn,
+        };
     }
 
-    fn applyCommandButtonsNow(self: *Palette) void {
-        const available = self.commandsAvailable();
-        const selected = available and !self.refresh_state.failed and self.list != null and self.selectedIndex() != null;
-        self.applyCommandButtonStates(available, selected);
+    fn libraryHost(self: *Palette) library_mod.LibraryHost {
+        const dispatch = struct {
+            fn call(raw: *anyopaque, event: library_mod.LibraryEvent) void {
+                const pal: *Palette = @ptrCast(@alignCast(raw));
+                switch (event) {
+                    .status => |msg| pal.status(msg),
+                    .operation_error => |msg| pal.alert(msg),
+                    .parent_restore_fault => |msg| {
+                        pal.feedback.setParentRestoreFault(msg);
+                        pal.syncFeedback();
+                    },
+                    .refresh_warning => |msg| {
+                        pal.feedback.setRefreshWarning(msg);
+                        pal.syncFeedback();
+                    },
+                    .channel_lookup => |msg| {
+                        pal.feedback.setChannelLookup(msg);
+                        pal.syncFeedback();
+                    },
+                    .save_success => |msg| {
+                        pal.feedback.recordSuccess(msg);
+                        pal.syncFeedback();
+                    },
+                    .select_item => |id| pal.danmaku.selectItemById(id),
+                    .select_profile => |prof_id| {
+                        if (!pal.currentPrefs().auto_mode) {
+                            const profiles = pal.currentData().profiles;
+                            for (profiles, 1..) |p, idx| {
+                                if (std.mem.eql(u8, p.id, prof_id)) {
+                                    if (pal.shell.host_port) |port| port.send(.{ .palette_profile = idx });
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                    .focus_list => {
+                        if (pal.active_tab == .danmaku and pal.danmaku.list != null and win.IsWindowVisible(pal.danmaku.list) != 0) {
+                            _ = win.SetFocus(pal.danmaku.list);
+                        }
+                    },
+                    .open_shortcuts => pal.requestTab(.shortcuts),
+                    .insert_selected => pal.insert(),
+                    .update_actions => pal.reconcileUi(),
+                }
+            }
+        }.call;
+        return .{
+            .port = .{ .ctx = self, .dispatch = dispatch },
+            .parent_ptr = &self.window,
+            .host_port_ptr = &self.shell.host_port,
+        };
     }
 
-    fn updateCommandButtons(self: *Palette) void {
-        if (self.window != null and win.IsWindowVisible(self.window) == 0) {
-            self.refresh_state.buttons_sync_pending = true;
-            return;
-        }
-        self.applyCommandButtonsNow();
+    // =========================================================================
+    // Library & Reaction Commands
+    // =========================================================================
+
+    fn addItem(self: *Palette) void {
+        if (self.commandsSuspended()) return;
+        self.library.addItem(self.danmaku.addTargetScope());
     }
 
-    fn applyCommandButtonStates(self: *Palette, available: bool, can_insert: bool) void {
-        window_shell.setEnabledIfChanged(self.start_button, available);
-        window_shell.setEnabledIfChanged(self.save_defaults, available);
-        window_shell.setEnabledIfChanged(self.insert_button, can_insert);
+    fn editSelected(self: *Palette) void {
+        if (self.commandsSuspended()) return;
+        const row = self.danmaku.selectedRow() orelse return;
+        self.library.editItem(row.profile_id, row.item);
     }
 
-    fn restoreInteraction(self: *Palette, refreshing: bool) void {
-        self.refresh_state.refreshing = refreshing;
-        if (!refreshing) self.updateCommandButtons();
+    fn deleteSelected(self: *Palette) void {
+        if (self.commandsSuspended()) return;
+        const row = self.danmaku.selectedRow() orelse return;
+        self.library.deleteItem(row.profile_id, row.item);
     }
 
-    fn cancelSearchDebounce(self: *Palette) void {
-        if (!self.search_debounce_pending) return;
-        self.search_debounce_pending = false;
-        if (self.window != null) _ = win.KillTimer(self.window, search_debounce_timer_id);
+    fn assignSelected(self: *Palette) void {
+        if (self.commandsSuspended()) return;
+        const row = self.danmaku.selectedRow() orelse return;
+        self.library.runAssignmentMenu(self.danmaku.assign_item_button, row.profile_id, row.item);
     }
 
-    fn flushPendingSearch(self: *Palette) void {
-        if (!self.search_debounce_pending) return;
-        self.cancelSearchDebounce();
-        if (!self.commandsSuspended()) self.refreshItems();
+    fn openItemMenu(self: *Palette) void {
+        if (self.commandsSuspended()) return;
+        const row = self.danmaku.selectedRow() orelse return;
+        self.library.runItemMenu(
+            self.danmaku.item_menu_button,
+            row.profile_id,
+            row.item,
+            self.danmaku.canReorderRow(row, true),
+            self.danmaku.canReorderRow(row, false),
+            self.danmaku.canMoveRowScope(row),
+        );
     }
 
-    fn queueSearch(self: *Palette) void {
-        self.inputFailure("");
-        self.rendered_items_sig = null;
-        if (self.refresh_state.refreshing) {
-            self.cancelSearchDebounce();
-            self.refresh_state.items_coalescer.pending = true;
-            return;
-        }
-        // Debounce interactive user typing while keeping programmatic SetWindowTextW synchronous.
-        if (self.window != null and self.search != null and win.GetFocus() == self.search and
-            win.SetTimer(self.window, search_debounce_timer_id, search_debounce_ms, null) != 0)
-        {
-            self.search_debounce_pending = true;
-            return;
-        }
-        self.cancelSearchDebounce();
-        self.refreshItems();
+    fn openProfileMenu(self: *Palette) void {
+        if (self.commandsSuspended()) return;
+        self.library.runProfileMenu(self.danmaku.profile_menu_button, self.danmaku.activeProfileId());
     }
 
-    pub fn resetSearch(self: *Palette) void {
-        self.cancelSearchDebounce();
-        if (self.window == null) {
-            self.selected_id.clearRetainingCapacity();
-            self.selection_intent = .automatic;
-            self.rendered_items_sig = null;
-            return;
-        }
-        self.inputFailure("");
-        {
-            self.refresh_state.resetting_search = true;
-            defer self.refresh_state.resetting_search = false;
-            self.updateCommandButtons();
-            _ = win.SetWindowTextW(self.search, windows.wide(""));
-            if (self.rows_storage) |store| store.clearSearchText();
-        }
-        self.selected_id.clearRetainingCapacity();
-        self.selection_intent = .automatic;
-        self.rendered_items_sig = null;
-        self.updateCommandButtons();
+    fn openCardContextMenu(self: *Palette) void {
+        if (self.commandsSuspended()) return;
+        const row = self.danmaku.selectedRow() orelse return;
+        self.library.runCardContextMenu(
+            row.profile_id,
+            row.item,
+            self.commandsAvailable() and !self.danmaku.refresh_state.flags.failed,
+            self.danmaku.canReorderRow(row, true),
+            self.danmaku.canReorderRow(row, false),
+            self.danmaku.canMoveRowScope(row),
+        );
     }
 
-    pub fn selectedRow(self: *Palette) ?Row {
-        if (self.refresh_state.refreshing or self.commandsSuspended()) return null;
-        if (self.refresh_state.failed) return null;
-        const index = self.selectedIndex() orelse return null;
-        return self.rows[index];
+    pub fn editorGeneration(self: *const Palette) u64 {
+        return self.library.editorGeneration();
     }
 
-    fn selectedIndex(self: *const Palette) ?usize {
-        if (self.list == null or self.refresh_state.saved_pending) return null;
-        const revision = self.items_revision;
-        const list_count = win.SendMessageW(self.list, win.LVM_GETITEMCOUNT, 0, 0);
-        const index = windows.listSelectedIndex(self.list) orelse return null;
-        if (self.refresh_state.items_coalescer.pending or self.items_revision != revision or list_count < 0 or @as(usize, @intCast(list_count)) != self.rows.len or
-            index >= self.rows.len) return null;
-        return index;
+    pub fn retryParentRestore(self: *Palette) bool {
+        return self.library.retryParentRestore();
     }
 
-    pub fn setSelectedIndex(self: *Palette, index: ?usize) void {
-        windows.listSetSingleSelection(self.list, index, false);
+    pub fn finishAsyncLinkSave(
+        self: *Palette,
+        request_window: win.HWND,
+        request_generation: u64,
+        target: []const u8,
+        display_name: []const u8,
+        result: anyerror!*const ChannelRequest,
+    ) void {
+        self.library.finishAsyncLinkSave(request_window, request_generation, target, display_name, result);
     }
 
-    pub fn scrollToTopIndex(self: *Palette, top: usize) void {
-        if (self.rows.len == 0) return;
-        const target = @min(top, self.rows.len - 1);
-        const current = win.SendMessageW(self.list, win.LVM_GETTOPINDEX, 0, 0);
-        if (current < 0 or @as(usize, @intCast(current)) == target) return;
-        var rect: win.RECT = undefined;
-        rect.left = win.LVIR_BOUNDS;
-        const row_h: i32 = if (win.SendMessageW(self.list, win.LVM_GETITEMRECT, 0, @bitCast(@intFromPtr(&rect))) != 0)
-            rect.bottom - rect.top
-        else
-            @intCast((win.SendMessageW(self.list, win.LVM_GETITEMSPACING, 1, 0) >> 16) & 0xffff);
-        if (row_h <= 0) return;
-        const delta: i32 = (@as(i32, @intCast(target)) - @as(i32, @intCast(current))) * row_h;
-        _ = win.SendMessageW(self.list, win.LVM_SCROLL, 0, delta);
+    pub fn setChannelLookupNotice(self: *Palette) void {
+        self.library.setChannelLookupNotice();
     }
 
-    fn syncListColumnWidth(self: *Palette) void {
-        if (self.list == null) return;
-        var list_rect: win.RECT = undefined;
-        if (win.GetClientRect(self.list, &list_rect) == 0) return;
-        const full_px = list_rect.right - list_rect.left;
-        if (full_px > 0 and full_px != self.last_list_width) {
-            self.last_list_width = full_px;
-            _ = win.SendMessageW(self.list, win.LVM_SETCOLUMNWIDTH, 0, full_px);
-        }
+    pub fn clearChannelLookupNotice(self: *Palette) void {
+        self.library.clearChannelLookupNotice();
     }
 
-    fn reactionCommand(self: Palette, save_defaults: bool) void {
+    pub fn openResolvedLink(self: *Palette, origin: []const u8, req: *const ChannelRequest) void {
+        self.library.openResolvedLink(origin, req);
+    }
+
+    pub fn failChannelLookup(self: *Palette, err: anyerror) void {
+        self.library.failChannelLookup(err);
+    }
+
+    pub fn showLibraryError(self: *Palette, err: anyerror) void {
+        self.library.showError(err);
+    }
+
+    fn reactionCommand(self: *const Palette, save_defaults: bool) void {
         if (!self.commandsAvailable()) return;
-        const kind = win.SendMessageW(self.reaction_kind, win.CB_GETCURSEL, 0, 0);
-        const count = win.SendMessageW(self.reaction_count, win.CB_GETCURSEL, 0, 0);
-        const interval = win.SendMessageW(self.reaction_interval, win.CB_GETCURSEL, 0, 0);
-        if (kind < 0 or kind >= 6 or count < 0 or count >= reaction_counts.len or interval < 0 or interval >= reaction_intervals.len) return;
+        const choice = self.reaction.buildChoice() orelse return;
         if (self.shell.host_port) |port| {
             port.send(.{ .palette_reaction = .{
-                .choice = .{
-                    .kind = @intCast(kind + 1),
-                    .count = reaction_counts[@intCast(count)],
-                    .interval = reaction_intervals[@intCast(interval)],
-                },
+                .choice = choice,
                 .save_defaults = save_defaults,
             } });
         }
     }
 
-    pub fn markSearchDirty(self: *Palette) void {
-        if (self.rows_storage) |store| store.markSearchDirty();
-        self.rendered_items_sig = null;
-    }
-
-    pub fn refreshItems(self: *Palette) void {
-        self.refreshItemsWithProfile(null, null);
-    }
-
-    fn refreshItemsWithProfile(self: *Palette, resolved_profile: ?*const storage.Profile, synced_shortcut_hash: ?u64) void {
-        if (self.list == null or self.refresh_state.saved_pending) return;
-        if (!self.refresh_state.items_coalescer.beginOrDefer()) return;
-        const had_debounced_search = self.search_debounce_pending;
-        self.cancelSearchDebounce();
-        if (had_debounced_search) self.rendered_items_sig = null;
-        const refreshing = self.refresh_state.refreshing;
-        self.refresh_state.refreshing = true;
-        var last_selection: ?usize = null;
-        var computed_selection = false;
-        defer {
-            self.refresh_state.items_coalescer.active = false;
-            self.refresh_state.refreshing = refreshing;
-            if (!refreshing) {
-                const available = self.commandsAvailable();
-                const sel = if (computed_selection and !self.refresh_state.failed and !self.refresh_state.saved_pending)
-                    last_selection
-                else
-                    self.selectedIndex();
-                self.applyCommandButtonStates(available, available and !self.refresh_state.failed and sel != null);
-            }
-        }
-        var position = if (self.rows_storage) |store|
-            store.takeDeferredListPosition() orelse self.captureListPosition()
-        else
-            self.captureListPosition();
-        defer position.deinit();
-        var hint_profile = resolved_profile;
-        var hint_hash = synced_shortcut_hash;
-        while (!self.refresh_state.saved_pending) {
-            if (self.refreshItemsPass(&position, hint_profile, hint_hash)) |sel| {
-                last_selection = sel;
-                computed_selection = true;
-            } else {
-                computed_selection = false;
-            }
-            hint_profile = null;
-            hint_hash = null;
-            if (!self.refresh_state.items_coalescer.nextPass()) break;
-        }
-    }
-
-    pub fn changeSort(self: *Palette) void {
-        self.cancelSearchDebounce();
-        const selected = win.SendMessageW(self.sort_selector, win.CB_GETCURSEL, 0, 0);
-        if (selected < 0 or selected >= std.meta.tags(SortOrder).len) return;
-        const order: SortOrder = @enumFromInt(selected);
-        if (order == self.sort_order) return;
-        self.sort_order = order;
-        if (self.refresh_state.refreshing) {
-            self.refresh_state.items_coalescer.pending = true;
-        } else self.refreshItems();
-    }
-
-    fn captureListPosition(self: *const Palette) ListPosition {
-        const store = self.rows_storage orelse return .{};
-        const current = win.SendMessageW(self.list, win.LVM_GETTOPINDEX, 0, 0);
-        if (current < 0) return .{};
-        const top: usize = @intCast(current);
-        const count = win.SendMessageW(self.list, win.LVM_GETITEMCOUNT, 0, 0);
-        if (count < 0 or @as(usize, @intCast(count)) != store.publishedRowCount()) return .{};
-        var pos: ListPosition = .{ .top = top };
-        if (store.publishedIdAt(top)) |row_id| {
-            if (row_id.len <= pos.id_buf.len) {
-                @memcpy(pos.id_buf[0..row_id.len], row_id);
-                pos.id_len = row_id.len;
-            } else {
-                pos.id_heap = allocator.dupe(u8, row_id) catch null;
-            }
-        }
-        return pos;
-    }
-
-    fn restoreListPosition(self: *Palette, position: *const ListPosition) void {
-        const store = self.rows_storage orelse return;
-        const fallback = @min(position.top, self.rows.len - 1);
-        const top = if (position.slice()) |id| store.findPublishedId(id) orelse fallback else fallback;
-        self.scrollToTopIndex(top);
-    }
-
-    fn refreshItemsPass(self: *Palette, position: *const ListPosition, resolved_profile: ?*const storage.Profile, synced_shortcut_hash: ?u64) ??usize {
-        const store = self.ensureRowsStorage() catch {
-            self.failItemRefresh();
-            return null;
-        };
-        const raw_query = store.readSearchText(self.search) catch {
-            self.failItemRefresh();
-            return null;
-        };
-        if (self.refresh_state.items_coalescer.pending) return null;
-        const query = std.mem.trim(u8, raw_query, " \t");
-        const profile = resolved_profile orelse self.inputProfile();
-        const profile_name = if (profile) |value| value.name else "";
-
-        store.search_needle_w.clearRetainingCapacity();
-        if (query.len != 0 and model.queryNeedsUnicodeCaseFold(query)) {
-            store.search_needle_w.ensureTotalCapacity(allocator, query.len) catch {
-                self.failItemRefresh();
-                return null;
-            };
-            store.search_needle_w.items.len = std.unicode.utf8ToUtf16Le(store.search_needle_w.allocatedSlice(), query) catch {
-                self.failItemRefresh();
-                return null;
-            };
-        }
-        store.search_scratch_w.clearRetainingCapacity();
-        store.search_scratch_u8.clearRetainingCapacity();
-
-        const query_plan = model.QueryPlan.init(query, store.search_needle_w.items);
-        var next_count: usize = 0;
-        const snap = self.source_snapshot orelse return null;
-        const profile_items: []const storage.Item = if (profile) |value| value.items else &.{};
-        const shared_items: []const storage.Item = snap.data.shared_items;
-        const staging = store.stagingRows();
-        const profile_truncated = if (profile) |value|
-            model.collectMatching(staging, &next_count, profile_items, value.id, query_plan, &store.search_scratch_w, &store.search_scratch_u8)
-        else
-            false;
-        const profile_count = next_count;
-        const truncated = profile_truncated or
-            model.collectMatching(staging, &next_count, shared_items, "", query_plan, &store.search_scratch_w, &store.search_scratch_u8);
-        const prefs = snap.data.preferences;
-        const shortcut_hash = synced_shortcut_hash orelse store.shortcut_labels.sync(&prefs);
-        if (self.sort_order == .scope_asc) {
-            if (profile_count > 0 and profile_count < next_count and std.ascii.orderIgnoreCase("共通", profile_name) == .lt) {
-                std.mem.rotate(Row, staging[0..next_count], profile_count);
-            }
-        } else if (self.sort_order != .saved) {
-            const context: SortContext = .{ .order = self.sort_order, .labels = &store.shortcut_labels };
-            std.mem.sort(Row, staging[0..next_count], context, SortContext.lessThan);
-        }
-        const next_lease = snap.acquireLease();
-
-        const redraw = windows.RedrawGuard.begin(self.list);
-        defer redraw.end();
-        if (!windows.setVirtualListCount(self.list, next_count, win.LVSICF_NOINVALIDATEALL | win.LVSICF_NOSCROLL)) {
-            next_lease.release();
-            self.failItemRefresh();
-            return null;
-        }
-
-        if (self.refresh_state.items_coalescer.pending) {
-            next_lease.release();
-            return null;
-        }
-        self.rows = store.publish(next_count, next_lease);
-        self.published_profile_name = profile_name;
-        self.items_revision +%= 1;
-        self.refresh_state.failed = self.refresh_state.scope_failed;
-        self.rendered_items_sig = if (self.refresh_state.failed) null else ItemsSignature.compute(snap.items_rev, profile, shortcut_hash, self.sort_order);
-        self.search_guidance = if (truncated)
-            "先頭500件のみ表示しています。検索で絞り込めます。\r\nダブルクリックまたは Enter でチャット欄へ入力します。"
-        else if (self.rows.len > 0)
-            "ダブルクリックまたは Enter で入力欄へ挿入します（送信は YouTube 側で行います）。"
-        else if (query.len != 0)
-            "条件に一致する弾幕がありません。検索語を変えるか「弾幕を管理…」から追加してください。"
-        else
-            "登録済みの弾幕がありません。「弾幕を管理…」から追加できます。";
-        const retained = if (self.selected_id.items.len != 0) for (self.rows, 0..) |row, n| {
-            if (std.mem.eql(u8, row.item.id, self.selected_id.items)) break n;
-        } else null else null;
-        if (self.selection_intent == .explicit and retained == null) self.selection_intent = .reselect;
-        const selection: ?usize = if (self.rows.len > 0)
-            retained orelse if (self.selection_intent == .reselect) null else 0
-        else
-            null;
-        self.setSelectedIndex(selection);
-        if (!self.refresh_state.items_coalescer.pending) {
-            if (retained != null) {
-                self.restoreListPosition(position);
-            } else if (selection) |idx| {
-                _ = win.SendMessageW(self.list, win.LVM_ENSUREVISIBLE, idx, 0);
-            }
-        }
-        self.syncListColumnWidth();
-        self.showSelectionFor(selection);
-        return selection;
-    }
-
-    fn failItemRefresh(self: *Palette) void {
-        if (self.refresh_state.items_coalescer.pending) return;
-        self.refresh_state.failed = true;
-        self.rendered_items_sig = null;
-        if (self.rows_storage) |store| store.clearPublished();
-        self.rows = &.{};
-        self.published_profile_name = "";
-        self.items_revision +%= 1;
-        _ = windows.setVirtualListCount(self.list, 0, win.LVSICF_NOINVALIDATEALL);
-        self.search_guidance = "弾幕一覧を更新できませんでした。検索し直してください。";
-        self.showSelection();
-    }
-
-    fn formatRowWide(self: *const Palette, idx: usize, buf: []u16) []const u16 {
-        if (idx >= self.rows.len or self.refresh_state.saved_pending) return &.{};
-        const store = self.rows_storage orelse return &.{};
-        const row = self.rows[idx];
-        var pos: usize = 0;
-        if (row.profile_id.len == 0) {
-            windows.appendWide(buf, &pos, windows.wide("共通　"));
-        } else {
-            windows.appendText(buf, &pos, self.published_profile_name);
-            windows.appendWide(buf, &pos, windows.wide("　"));
-        }
-        windows.appendText(buf, &pos, row.item.name);
-        const suffix = store.shortcut_labels.suffixWideForRow(row);
-        if (suffix.len > 0) windows.appendWide(buf, &pos, suffix);
-        return buf[0..pos];
-    }
-
-    fn notify(self: *Palette, header: *const win.NMHDR) win.LRESULT {
-        if (header.hwndFrom != self.list) return 0;
-        switch (@as(i32, @bitCast(header.code))) {
-            windows.lvn_getdispinfow => {
-                const disp: *win.NMLVDISPINFOW = @ptrCast(@alignCast(@constCast(header)));
-                if ((disp.item.mask & win.LVIF_TEXT) != 0 and disp.item.iItem >= 0) {
-                    var buf: [512]u16 = undefined;
-                    windows.writeDispInfoWide(&disp.item, self.formatRowWide(@intCast(disp.item.iItem), &buf));
-                }
-            },
-            windows.lvn_odfinditemw => {
-                const find: *const win.NMLVFINDITEMW = @ptrCast(@alignCast(header));
-                return windows.handleVirtualFindItem(find, self.rows.len, self, formatRowWide);
-            },
-            windows.lvn_itemchanged => {
-                if (self.commandsSuspended() or self.refresh_state.refreshing) return 0;
-                const item_change: *const win.NMLISTVIEW = @ptrCast(@alignCast(header));
-                if ((item_change.uChanged & win.LVIF_STATE) != 0 and
-                    ((item_change.uOldState ^ item_change.uNewState) & win.LVIS_SELECTED) != 0)
-                {
-                    self.selectionChanged();
-                }
-            },
-            windows.nm_click => {
-                if (self.commandsSuspended() or self.refresh_state.refreshing) return 0;
-                if (self.selectedIndex() != null) self.selection_intent = .explicit;
-            },
-            windows.nm_dblclk => {
-                if (self.commandsSuspended()) return 0;
-                self.insert();
-            },
-            else => {},
-        }
-        return 0;
-    }
-
-    fn showSelection(self: *Palette) void {
-        if (self.refresh_state.items_coalescer.pending) return;
-        self.showSelectionFor(self.selectedIndex());
-    }
-
-    fn showSelectionFor(self: *Palette, selected: ?usize) void {
-        if (self.refresh_state.items_coalescer.pending) return;
-        const item = if (selected) |index| self.rows[index].item else null;
-        const preview_text = if (item) |value| value.text else "";
-        _ = self.last_preview.set(self.preview, preview_text);
-        if (self.refresh_state.items_coalescer.pending) return;
-        self.showSearchHint();
-        if (self.refresh_state.items_coalescer.pending) return;
-        if (item) |value| {
-            if (std.mem.eql(u8, self.selected_id.items, value.id)) return;
-            self.selected_id.ensureTotalCapacity(allocator, value.id.len) catch return;
-            self.selected_id.clearRetainingCapacity();
-            self.selected_id.appendSliceAssumeCapacity(value.id);
-        } else {
-            self.selected_id.clearRetainingCapacity();
-        }
-    }
-
-    fn showSearchHint(self: *Palette) void {
-        if (!self.refresh_state.failed and self.rows.len != 0 and self.selection_intent == .reselect) {
-            var message: [512]u8 = undefined;
-            _ = self.last_search_hint.set(self.search_hint, windows.fmtTruncate(&message, "弾幕を選び直してください。\r\n{s}", .{self.search_guidance}));
-            return;
-        }
-        _ = self.last_search_hint.set(self.search_hint, self.search_guidance);
-    }
-
-    pub fn selectionChanged(self: *Palette) void {
-        if (self.refresh_state.refreshing) return;
-        const selected = self.selectedIndex();
-        if (selected != null) self.selection_intent = .explicit;
-        self.refresh_state.refreshing = true;
-        self.showSelectionFor(selected);
-        self.refresh_state.refreshing = false;
-        const available = self.commandsAvailable();
-        self.applyCommandButtonStates(available, available and !self.refresh_state.failed and selected != null);
-        if (self.refresh_state.items_coalescer.pending) self.refreshItems();
-    }
-
     pub fn insert(self: *Palette) void {
-        self.flushPendingSearch();
-        if (!self.commandsAvailable() or self.refresh_state.failed) return;
-        const index = self.selectedIndex() orelse return;
-        if (self.commandsAvailable() and !self.refresh_state.failed) {
+        self.danmaku.flushPendingSearch();
+        if (!self.commandsAvailable() or self.danmaku.refresh_state.flags.failed) return;
+        const index = self.danmaku.selectedIndex() orelse return;
+        if (self.commandsAvailable() and !self.danmaku.refresh_state.flags.failed) {
             if (self.shell.host_port) |port| port.send(.{ .palette_insert = index });
         }
     }
 
+    pub fn requestClose(self: *Palette) void {
+        if (self.window == null) return;
+        if (self.library.isEditing()) return;
+        if (self.shortcuts_tab.isDirty()) {
+            if (self.active_tab != .shortcuts) self.setActiveTab(.shortcuts);
+            self.setKeyCaptureSuspended(false);
+            if (!self.shortcuts_tab.confirmDiscardIfDirty(
+                self.window,
+                self.shell.host_port,
+                windows.wide("未保存のキー変更を破棄して閉じますか？"),
+            )) {
+                return;
+            }
+        }
+        self.danmaku.cancelSearchDebounce();
+        self.danmaku.clearHoverState();
+        self.setKeyCaptureSuspended(false);
+        self.feedback.clearTransientOnClose();
+        self.syncFeedback();
+        window_shell.hideWindow(self.window);
+    }
+
+    // =========================================================================
+    // Layout Shell
+    // =========================================================================
+
     pub fn resize(self: *Palette) void {
-        if (self.search_hint == null) return;
-        const flags: u8 = (@as(u8, @intFromBool(self.input_banner.isVisible()))) |
-            (@as(u8, @intFromBool(self.reaction_banner.isVisible())) << 1) |
-            (@as(u8, @intFromBool(self.settings_banner.isVisible())) << 2);
-        self.shell.arrangeLayout(self.window, 32, minimum_width, compact_width, flags, self, layoutPass);
-        self.syncListColumnWidth();
+        if (self.danmaku.search_hint == null) return;
+        self.danmaku.syncCardMetrics(self.shell.dpi, self.shell.font.line_height);
+        const flags: u8 = (@as(u8, @intFromBool(self.alert_banner.isVisible()))) |
+            (@as(u8, @intFromEnum(self.active_tab)) << 1) |
+            (@as(u8, @intFromBool(self.danmaku.search_hint_visible)) << 3);
+        self.shell.arrangeLayout(self.window, Tokens.viewport_capacity, minimum_width, compact_width, flags, self, layoutPass);
+        self.danmaku.syncListColumnWidth();
     }
 
     pub fn layoutPass(self: *Palette, width: i32, height: i32, apply: bool) i32 {
         const Space = layout_ui.Space;
         const m = layout_ui.Metrics.fromFont(self.shell.dpi, self.shell.font.line_height);
-        const search_hint_h = @max(52, m.caption * 2 + Space.md);
-        const input_notice_h = @max(60, m.caption * 3);
-        const notice_slot_h = @max(32, m.caption + Space.md);
-        const preview_h = @max(48, m.label * 2 + Space.sm);
+        const alert_h = @max(40, m.caption * 2 + Space.xs);
+        const status_h = @max(24, m.caption + Space.xs);
         const area = (layout_ui.Rect{ .x = 0, .y = 0, .width = width, .height = height }).inset(Space.md);
         const compact = width < compact_width;
         const p = layout_ui.Placer(WindowShell).init(if (apply) &self.shell else null);
         var stack = p.stack(area, Space.xs);
 
+        // Shared top tab bar + unified menu
         {
-            var top_row = layout_ui.HStack.init(stack.row(m.button), Space.sm);
-            p.place(self.mode, layout_ui.comboDropdown(top_row.fixed(136).withHeight(m.combo), 160));
-            p.place(self.support_button, top_row.fixedRight(110));
-            p.place(self.profile, layout_ui.comboDropdown(top_row.fill().withHeight(m.combo), 216));
+            var tab_row = layout_ui.HStack.init(stack.row(m.button), Space.xs);
+            p.place(self.tab_danmaku, tab_row.fixed(if (compact) Tokens.tab_danmaku_compact else Tokens.tab_danmaku_regular));
+            p.place(self.tab_reaction, tab_row.fixed(if (compact) Tokens.tab_reaction_compact else Tokens.tab_reaction_regular));
+            p.place(self.tab_shortcuts, tab_row.fixed(if (compact) Tokens.tab_shortcuts_compact else Tokens.tab_shortcuts_regular));
+            p.place(self.support_button, tab_row.fixedRight(if (compact) Tokens.support_menu_compact else Tokens.support_menu_regular));
         }
-        {
-            var context_row = layout_ui.HStack.init(stack.row(m.button), Space.sm);
-            p.place(self.link_button, context_row.fixedRight(124));
-            p.place(self.input_context, context_row.fill().withHeight(m.caption));
+
+        // Shared top alert banner (errors/warnings from any tab)
+        if (stack.optionalRow(self.alert_banner.isVisible(), alert_h)) |rect| {
+            p.place(self.alert_notice, rect);
         }
-        if (stack.optionalRow(self.input_banner.isVisible(), input_notice_h)) |notice_rect| {
-            p.place(self.input_notice, notice_rect);
+
+        // Shared bottom status bar (normal guidance / completion messages from any tab)
+        p.place(self.message, stack.bottomRow(status_h));
+
+        switch (self.active_tab) {
+            .danmaku => self.danmaku.layout(&stack, compact, self.shell.dpi, self.shell.font.line_height, m, p),
+            .reaction => self.reaction.layout(&stack, compact, m, p),
+            .shortcuts => {
+                stack.spacer(Space.xs);
+                self.shortcuts_tab.layout(&stack, width, compact, m, p);
+            },
         }
-        stack.spacer(Space.xs);
-        p.place(self.search_label, stack.row(m.label));
-        p.place(self.search, stack.row(m.input));
-        p.place(self.search_hint, stack.row(search_hint_h));
-        {
-            var sort_bar = layout_ui.HStack.init(stack.row(m.combo), Space.sm);
-            p.place(self.sort_label, sort_bar.fixed(74));
-            p.place(self.sort_selector, layout_ui.comboDropdown(sort_bar.fixed(160), 140));
-        }
-        if (stack.optionalBottomRow(self.settings_banner.isVisible(), notice_slot_h)) |rect| {
-            p.place(self.settings_notice, rect);
-        }
-        if (stack.optionalBottomRow(self.reaction_banner.isVisible(), notice_slot_h)) |rect| {
-            p.place(self.reaction_notice, rect);
-        }
-        p.place(self.message, stack.bottomRow(notice_slot_h));
-        stack.bottomSpacer(Space.xs);
-        if (compact) {
-            var defaults_row = layout_ui.HStack.init(stack.bottomRow(m.button), Space.sm);
-            p.place(self.save_defaults, defaults_row.fixed(116));
-            p.place(self.load_defaults, defaults_row.fixed(104));
-        }
-        {
-            var btn_row = layout_ui.HStack.init(stack.bottomRow(m.button), Space.sm);
-            p.place(self.start_button, btn_row.fixed(184));
-            p.place(self.stop_button, btn_row.fixed(58));
-            if (!compact) {
-                p.place(self.save_defaults, btn_row.fixed(116));
-                p.place(self.load_defaults, btn_row.fixed(104));
-            }
-        }
-        p.place(self.interval_hint, stack.bottomRow(m.caption));
-        {
-            var rx_row = layout_ui.HStack.init(stack.bottomRow(m.combo), Space.sm);
-            const kind_width: i32 = if (compact) 124 else 142;
-            const count_width: i32 = if (compact) 76 else 100;
-            const interval_width: i32 = if (compact) 104 else 112;
-            p.place(self.reaction_kind, layout_ui.comboDropdown(rx_row.fixed(kind_width), 184));
-            p.place(self.reaction_count, layout_ui.comboDropdown(rx_row.fixed(count_width), 164));
-            p.place(self.reaction_interval, layout_ui.comboDropdown(rx_row.fixed(interval_width), 208));
-        }
-        p.place(self.reaction_registration, stack.bottomRow(m.caption));
-        {
-            var rx_head_row = layout_ui.HStack.init(stack.bottomRow(m.button), Space.sm);
-            p.place(self.reaction_menu_button, rx_head_row.fixedRight(132));
-            p.place(self.reaction_heading, rx_head_row.fill().withHeight(m.heading));
-        }
-        stack.bottomSpacer(Space.sm);
-        {
-            var action_row = layout_ui.HStack.init(stack.bottomRow(m.button), Space.sm);
-            p.place(self.insert_button, action_row.fixed(176));
-            p.place(self.manage_button, action_row.fixed(124));
-        }
-        stack.bottomSpacer(Space.xs);
-        p.place(self.preview, stack.bottomRow(preview_h));
-        p.place(self.preview_label, stack.bottomRow(m.label));
-        p.place(self.list, stack.fill(28));
         return stack.requiredHeight(Space.md);
     }
 
@@ -1047,75 +914,135 @@ pub const Palette = struct {
     });
 };
 
-fn addWideText(hwnd: win.HWND, message: win.UINT, value: [:0]const u16) bool {
-    return win.SendMessageW(hwnd, message, 0, @bitCast(@intFromPtr(value.ptr))) >= 0;
-}
-
 const handle = window_shell.makeWndProc(Palette, &Palette.window_hooks, .{ .track_minimum = true, .unbound_ctl_color = true }, onMessage);
 
 fn onMessage(palette: *Palette, hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) win.LRESULT {
     switch (message) {
-        win.DM_GETDEFID => return windows.defaultButtonResult(@intFromEnum(Id.insert)),
-        win.WM_CLOSE => {
-            palette.cancelSearchDebounce();
-            palette.settingsStatus("");
-            _ = win.ShowWindow(hwnd, win.SW_HIDE);
+        win.DM_GETDEFID => {
+            const def = ui_state.derivePaletteProjection(palette.computeUiInput()).default_button;
+            return switch (def) {
+                .insert => windows.defaultButtonResult(@intFromEnum(Id.insert)),
+                .save_keys => windows.defaultButtonResult(@intFromEnum(Id.save_keys)),
+                .none => 0,
+            };
         },
-        win.WM_TIMER => if (wparam == Palette.search_debounce_timer_id) {
-            palette.flushPendingSearch();
+        win.WM_ACTIVATE => palette.reconcileUi(),
+        win.WM_MEASUREITEM => {
+            const mis: *win.MEASUREITEMSTRUCT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            if (mis.CtlType == win.ODT_LISTVIEW and mis.CtlID == @intFromEnum(Id.list)) {
+                mis.itemHeight = @intCast(@max(1, palette.danmaku.cardHeightPx(palette.shell.font.line_height)));
+                return 1;
+            }
         },
-        win.WM_SHOWWINDOW => if (wparam != 0) {
-            palette.was_presented = true;
-            palette.prepareVisible();
+        win.WM_DRAWITEM => {
+            const dis: *const win.DRAWITEMSTRUCT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            if (dis.CtlType == win.ODT_LISTVIEW and dis.CtlID == @intFromEnum(Id.list)) {
+                palette.danmaku.drawCard(palette.shell.font, dis);
+                return 1;
+            }
         },
-        win.WM_NOTIFY => return palette.notify(@ptrFromInt(@as(usize, @bitCast(lparam)))),
+        win.WM_CLOSE => palette.requestClose(),
+        win.WM_TIMER => if (wparam == danmaku_tab_mod.DanmakuTab.search_debounce_timer_id) {
+            palette.tx.begin();
+            defer palette.tx.end(palette, Palette.commitUi);
+            palette.danmaku.flushPendingSearch();
+        },
+        win.WM_SHOWWINDOW => {
+            if (wparam != 0) {
+                palette.tx.begin();
+                defer palette.tx.end(palette, Palette.commitUi);
+                palette.was_presented = true;
+                palette.prepareVisible();
+            } else {
+                palette.danmaku.clearHoverState();
+                palette.setKeyCaptureSuspended(false);
+            }
+        },
+        win.WM_NOTIFY => {
+            palette.tx.begin();
+            defer palette.tx.end(palette, Palette.commitUi);
+            return palette.danmaku.notify(@ptrFromInt(@as(usize, @bitCast(lparam))));
+        },
         win.WM_COMMAND => {
-            const control_id = std.meta.intToEnum(Id, windows.low(wparam)) catch return 0;
+            const raw_id = windows.low(wparam);
             const code = windows.high(wparam);
+
+            // Shortcut tab key edit notifications (outside PaletteId enum range)
+            if (raw_id >= shortcuts_tab_mod.edit_base_id and raw_id < shortcuts_tab_mod.edit_base_id + storage.action_count) {
+                switch (code) {
+                    win.EN_SETFOCUS, win.EN_KILLFOCUS => palette.reconcileUi(),
+                    win.EN_CHANGE => if (!palette.commandsSuspended() and !palette.shortcuts_tab.busy) {
+                        const fb = palette.shortcuts_tab.updateSingleKey(@intCast(raw_id - shortcuts_tab_mod.edit_base_id));
+                        palette.applyShortcutFeedback(fb);
+                    },
+                    else => {},
+                }
+                return 0;
+            }
+
+            const control_id = std.meta.intToEnum(Id, raw_id) catch return 0;
             if (control_id == .search and code == win.EN_CHANGE) {
-                palette.markSearchDirty();
+                palette.danmaku.markSearchDirty();
             }
             if (palette.commandsSuspended()) return 0;
             switch (control_id) {
-                .search => if (code == win.EN_CHANGE and !palette.refresh_state.resetting_search) palette.queueSearch(),
+                .tab_danmaku => if (code == win.BN_CLICKED) palette.requestTab(.danmaku),
+                .tab_reaction => if (code == win.BN_CLICKED) palette.requestTab(.reaction),
+                .tab_shortcuts => if (code == win.BN_CLICKED) palette.requestTab(.shortcuts),
+                .search => if (code == win.EN_CHANGE and !palette.danmaku.refresh_state.flags.resetting_search) palette.danmaku.queueSearch(),
+                .clear_search => if (code == win.BN_CLICKED) palette.clearSearchInteractive(),
+                .scope_filter => if (code == win.CBN_SELCHANGE) palette.changeScopeFilter(),
                 .sort => if (code == win.CBN_SELCHANGE) palette.changeSort(),
+                .profile_menu => if (code == win.BN_CLICKED) palette.openProfileMenu(),
+                .add_item => if (code == win.BN_CLICKED) palette.addItem(),
+                .edit_item => if (code == win.BN_CLICKED) palette.editSelected(),
+                .assign_item => if (code == win.BN_CLICKED) palette.assignSelected(),
+                .item_menu => if (code == win.BN_CLICKED) palette.openItemMenu(),
                 .insert => if (code == win.BN_CLICKED) palette.insert(),
                 .stop => if (code == win.BN_CLICKED) {
                     if (palette.shell.host_port) |port| port.send(.palette_stop);
-                },
-                .manage => if (code == win.BN_CLICKED and !palette.refresh_state.refreshing) {
-                    if (palette.shell.host_port) |port| port.send(.palette_manage);
-                },
-                .link => if (code == win.BN_CLICKED) {
-                    if (palette.shell.host_port) |port| port.send(.palette_link);
                 },
                 .support => if (code == win.BN_CLICKED) {
                     if (palette.shell.host_port) |port| port.send(.{ .palette_support = palette.support_button });
                 },
                 .reaction_menu => if (code == win.BN_CLICKED) {
-                    if (palette.shell.host_port) |port| port.send(.{ .palette_reaction_menu = palette.reaction_menu_button });
-                },
-                .auto_mode => if (code == win.CBN_SELCHANGE) {
-                    const mode_idx = @max(0, win.SendMessageW(palette.mode, win.CB_GETCURSEL, 0, 0));
-                    if (palette.shell.host_port) |port| port.send(.{ .palette_mode = mode_idx == 0 });
-                },
-                .profile => if (code == win.CBN_SELCHANGE and !palette.refresh_state.refreshing) {
-                    const profile_idx = win.SendMessageW(palette.profile, win.CB_GETCURSEL, 0, 0);
-                    if (profile_idx >= 0) {
-                        if (palette.shell.host_port) |port| port.send(.{ .palette_profile = @intCast(profile_idx) });
+                    if (palette.active_tab != .reaction) palette.requestTab(.reaction);
+                    if (palette.active_tab == .reaction) {
+                        if (palette.shell.host_port) |port| port.send(.{ .palette_reaction_menu = palette.reaction.menu_button });
                     }
                 },
-                .reaction_kind, .reaction_count => if (code == win.CBN_SELCHANGE) palette.settingsStatus(""),
+                .auto_mode => if (code == win.CBN_SELCHANGE) {
+                    const mode_idx = windows.getComboChoice(palette.danmaku.mode) orelse 0;
+                    if (palette.shell.host_port) |port| port.send(.{ .palette_mode = mode_idx == 0 });
+                },
+                .profile => if (code == win.CBN_SELCHANGE and !palette.danmaku.refresh_state.flags.refreshing) {
+                    if (windows.getComboChoice(palette.danmaku.profile)) |profile_idx| {
+                        if (palette.shell.host_port) |port| port.send(.{ .palette_profile = profile_idx });
+                    }
+                },
+                .reaction_kind, .reaction_count => if (code == win.CBN_SELCHANGE) palette.alert(""),
                 .reaction_interval => if (code == win.CBN_SELCHANGE) {
-                    palette.settingsStatus("");
-                    palette.updateIntervalHint();
+                    palette.alert("");
+                    palette.reaction.updateIntervalHint();
                 },
                 .start => if (code == win.BN_CLICKED) {
-                    palette.settingsStatus("");
+                    palette.alert("");
                     palette.reactionCommand(false);
                 },
                 .save_defaults => if (code == win.BN_CLICKED) palette.reactionCommand(true),
                 .load_defaults => if (code == win.BN_CLICKED) palette.loadReactionDefaults(palette.currentPrefs()),
+                .save_keys => if (code == win.BN_CLICKED) {
+                    const fb = palette.shortcuts_tab.saveKeys(hwnd, palette.shell.host_port);
+                    palette.applyShortcutFeedback(fb);
+                },
+                .reset_keys => if (code == win.BN_CLICKED) {
+                    const fb = palette.shortcuts_tab.resetToDefaults();
+                    palette.applyShortcutFeedback(fb);
+                },
+                .discard_keys => if (code == win.BN_CLICKED) {
+                    const fb = palette.shortcuts_tab.discardDraft();
+                    palette.applyShortcutFeedback(fb);
+                },
                 .list => {},
             }
         },

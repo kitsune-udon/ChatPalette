@@ -16,19 +16,20 @@ const App = h.App;
 const createDummyWindow = h.createDummyWindow;
 const handleHostMessage = main.handleHostMessage;
 
-test "desktop: reaction progress preserves palette input and settings notices" {
+test "desktop: reaction progress updates unified palette status bar and overlay summary" {
     var app: App = .{ .db = undefined, .snapshot = undefined };
     try app.ui.palette.open();
     defer app.ui.palette.close();
     app.window = app.ui.palette.window;
-    app.ui.palette.status("入力欄を確認してください。");
+    app.ui.palette.alert("警告バナーを維持します。");
     app.ui.palette.loadReactionDefaults(.{});
+    try h.expectWindowText(app.ui.palette.message, "標準設定を読み込みました。変更は今回の実行だけに適用します。");
+    try t.expect(!app.ui.palette.alert_banner.isVisible());
     try app_reactions.openReactionProgress(&app, null);
     defer app.ui.reaction_progress.close();
     _ = app_reactions.updateReactionProgress(&app, "リアクションの操作が完了しました。", .finished);
-    try h.expectWindowText(app.ui.palette.message, "入力欄を確認してください。");
-    try h.expectWindowText(app.ui.palette.reaction_notice, "リアクションの操作が完了しました。");
-    try h.expectWindowText(app.ui.palette.settings_notice, "標準設定を読み込みました。変更は今回の実行だけに適用します。");
+    try h.expectWindowText(app.ui.palette.message, "リアクションの操作が完了しました。");
+    try h.expectWindowText(app.ui.reaction_progress.summary, "リアクションの操作が完了しました。");
 }
 
 test "desktop: a completed reaction does not suppress the next shortcut notice" {
@@ -133,7 +134,7 @@ test "desktop: a stop reentered from progress rendering leaves the terminal cont
     };
     defer app.ui.reaction_progress.close();
     defer app.reactions.timer.deinit(app.window);
-    app.ui.palette.reaction_notice = status;
+    app.ui.palette.message = status;
     app.reactions.activity = .{ .sending = .{
         .job = .{
             .target = 1,
@@ -225,8 +226,8 @@ test "desktop: reaction buttons reconcile a stop while starting and a replacemen
     defer app.ui.reaction_progress.close();
     defer app.reactions.timer.deinit(app.window);
     defer app.queue.deinit(allocator);
-    app.ui.palette.start_button = start;
-    app.ui.palette.stop_button = stop_button;
+    app.ui.palette.reaction.start_button = start;
+    app.ui.palette.reaction.stop_button = stop_button;
     app_state.updateReactionButtons(&app);
     var probe: Reentry = .{ .app = &app };
     const job: operations.Reaction = .{ .target = 1, .video = "Fixture0001".*, .page = @splat(0), .kind = 1, .count = 10, .interval = 200 };
@@ -250,7 +251,7 @@ test "desktop: reaction buttons reconcile a stop while starting and a replacemen
     try t.expect(app.reactions.activity == .idle and app.reactions.timer.armed == null);
     try t.expect(win.IsWindowEnabled(start) != 0 and win.IsWindowEnabled(stop_button) == 0);
 
-    app.ui.palette.reaction_notice = status;
+    app.ui.palette.message = status;
     try app.queue.enqueue(allocator, .{ .action = .reaction, .window = 1 }, 0, null);
     const generation = app.queue.generation;
     try t.expect(win.SetWindowSubclass(status, Reentry.duringTerminalStatus, 2, @intFromPtr(&probe)) != 0);

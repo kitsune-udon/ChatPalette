@@ -1,4 +1,4 @@
-//! Dedicated desktop-session GUI tests for Support (`ShortcutDialog`), StatusTip,
+//! Dedicated desktop-session GUI tests for StatusTip,
 //! ReactionProgress, and ReactionTimer — imported only by `desktop_tests.zig` so
 //! headless `chatpalette-app-tests` never compiles or skips these Win32 screen tests.
 const std = @import("std");
@@ -6,123 +6,15 @@ const t = std.testing;
 const h = @import("desktop_harness.zig");
 const windows = h.windows;
 const win = h.win;
-const storage = h.storage;
 const desktop = h.desktop;
-const host_bridge = h.host_bridge;
 const shortcuts = h.shortcuts;
-const support = desktop.support;
 const status_tip = desktop.status_tip;
 const reaction_progress = desktop.reaction_progress;
-const TestSink = h.TestSink;
 const createDummyWindow = h.createDummyWindow;
 
-const ShortcutDialog = support.ShortcutDialog;
 const StatusTip = status_tip.StatusTip;
 const Overlay = reaction_progress.Overlay;
 const Timer = desktop.app_state.ReactionTimer;
-
-test "desktop: modal shortcut dialog retries a disabled owner without changing its draft or successor" {
-    const Probe = struct {
-        fail: bool = true,
-        successor: win.HWND = null,
-        enable_attempts: usize = 0,
-
-        fn observe(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM, _: win.UINT_PTR, context: win.DWORD_PTR) callconv(.winapi) win.LRESULT {
-            const self: *@This() = @ptrFromInt(context);
-            if (message == win.WM_ENABLE and wparam != 0) {
-                self.enable_attempts += 1;
-                if (self.successor != null) {
-                    _ = win.SetWindowPos(self.successor, win.HWND_TOP, 0, 0, 0, 0, win.SWP_NOMOVE | win.SWP_NOSIZE | win.SWP_NOACTIVATE | win.SWP_SHOWWINDOW);
-                    _ = win.EnableWindow(hwnd, 0);
-                } else if (self.fail) {
-                    _ = win.EnableWindow(hwnd, 0);
-                }
-            }
-            return win.DefSubclassProc(hwnd, message, wparam, lparam);
-        }
-    };
-    const parent = try h.createDummyWindowEx(0, win.WS_OVERLAPPEDWINDOW, 0, 0, 360, 260, null);
-    defer _ = win.DestroyWindow(parent);
-    const successor = try createDummyWindow(win.WS_POPUP, parent);
-    defer _ = win.DestroyWindow(successor);
-    var probe: Probe = .{};
-    try t.expect(win.SetWindowSubclass(parent, Probe.observe, 82, @intFromPtr(&probe)) != 0);
-    defer _ = win.RemoveWindowSubclass(parent, Probe.observe, 82);
-    _ = win.ShowWindow(parent, win.SW_SHOWNOACTIVATE);
-    var snapshot = try storage.Snapshot.clone(t.allocator, .{});
-    defer snapshot.deinit();
-    var sink: TestSink = .{};
-    const host_port = sink.hostPort();
-    {
-        var dialog: ShortcutDialog = .{};
-        defer dialog.close();
-        _ = try dialog.openDialogWithPort(parent, &snapshot, host_port);
-        try t.expect(dialog.isOpen() and win.IsWindowEnabled(parent) == 0);
-        _ = win.SendMessageW(dialog.hwnd(), win.WM_CLOSE, 0, 0);
-        try t.expect(dialog.isOpen() and dialog.modalOwnerParent() == parent);
-        try t.expect(win.IsWindowVisible(dialog.hwnd()) != 0 and win.IsWindowEnabled(parent) == 0);
-        try t.expectEqual(@as(usize, 1), probe.enable_attempts);
-        try h.expectWindowTextContains(dialog.hwnd(), "親画面を有効にできませんでした");
-        probe.fail = false;
-        _ = win.SendMessageW(dialog.hwnd(), win.WM_CLOSE, 0, 0);
-        try t.expect(!dialog.isOpen() and dialog.hwnd() == null and win.IsWindowEnabled(parent) != 0);
-        try t.expectEqual(@as(usize, 2), probe.enable_attempts);
-        try t.expectEqual(@as(usize, 1), sink.shortcut_closed_count);
-    }
-    {
-        var dialog: ShortcutDialog = .{};
-        defer dialog.close();
-        _ = try dialog.openDialogWithPort(parent, &snapshot, host_port);
-        probe.successor = successor;
-        _ = win.SendMessageW(dialog.hwnd(), win.WM_CLOSE, 0, 0);
-        try t.expect(!dialog.isOpen() and dialog.hwnd() == null);
-        try t.expect(win.IsWindowVisible(successor) != 0 and win.IsWindowEnabled(parent) == 0);
-        try t.expectEqual(@as(usize, 3), probe.enable_attempts);
-        try t.expectEqual(@as(usize, 2), sink.shortcut_closed_count);
-    }
-}
-
-test "desktop: non-nested shortcut dialog locks parent, scrolls with wheel, and fires onClosed without a nested loop" {
-    const host = try h.createDummyWindowEx(0, win.WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, null);
-    defer _ = win.DestroyWindow(host);
-    _ = win.ShowWindow(host, win.SW_SHOWNOACTIVATE);
-    var snapshot = try storage.Snapshot.clone(t.allocator, .{});
-    defer snapshot.deinit();
-
-    var sink: TestSink = .{};
-    const host_port = sink.hostPort();
-    var dialog: ShortcutDialog = .{};
-    defer dialog.close();
-    _ = try dialog.openDialogWithPort(host, &snapshot, host_port);
-    try t.expect(dialog.isOpen());
-    try t.expectEqual(@as(win.BOOL, 0), win.IsWindowEnabled(host));
-    try t.expect(dialog.windowAwayFrom(host) == dialog.hwnd());
-    try t.expect(dialog.windowAwayFrom(dialog.hwnd()) == null);
-
-    // Wheel message routed via handleDialogMessageForRoot exercises scrollShortcutsWithWheel.
-    var wheel_msg = std.mem.zeroes(win.MSG);
-    wheel_msg.hwnd = dialog.firstEdit();
-    wheel_msg.message = win.WM_MOUSEWHEEL;
-    wheel_msg.wParam = @as(win.WPARAM, @as(u16, @bitCast(@as(i16, -win.WHEEL_DELTA)))) << 16;
-    try t.expect(dialog.handleDialogMessageForRoot(dialog.hwnd(), &wheel_msg));
-
-    // Closing via WM_CLOSE destroys dialog, re-enables host, and invokes onClosed immediately.
-    _ = win.SendMessageW(dialog.hwnd(), win.WM_CLOSE, 0, 0);
-    try t.expect(!dialog.isOpen());
-    try t.expect(dialog.hwnd() == null);
-    try t.expect(win.IsWindowEnabled(host) != 0);
-    try t.expectEqual(@as(usize, 1), sink.shortcut_closed_count);
-
-    // External DestroyWindow triggers WM_NCDESTROY cleanup without permanent modal lock.
-    _ = try dialog.openDialogWithPort(host, &snapshot, host_port);
-    try t.expect(dialog.isOpen());
-    try t.expectEqual(@as(win.BOOL, 0), win.IsWindowEnabled(host));
-    _ = win.DestroyWindow(dialog.hwnd());
-    try t.expect(!dialog.isOpen());
-    try t.expect(dialog.hwnd() == null);
-    try t.expect(win.IsWindowEnabled(host) != 0);
-    try t.expectEqual(@as(usize, 2), sink.shortcut_closed_count);
-}
 
 test "desktop: status messages expire from their latest replacement, unless persistent or cleared" {
     var tip: StatusTip = .{};
@@ -309,91 +201,4 @@ test "desktop: high-resolution reaction timer wakes waitable handle near target 
     try t.expect(timer.armed == null);
     try t.expect(timer.matches(armed_id) == null);
     try t.expect(elapsed_ms >= 15 and elapsed_ms < 1000);
-}
-
-test "desktop: ShortcutDialog onDestroy transitions to closed atomically before callbacks and tolerates reentrant close" {
-    const Probe = struct {
-        dialog: *ShortcutDialog,
-        saw_open_in_closed: bool = true,
-        closed_calls: usize = 0,
-
-        fn dispatchCommand(ctx: *anyopaque, cmd: host_bridge.HostCommand) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            switch (cmd) {
-                .shortcut_closed => {
-                    self.closed_calls += 1;
-                    self.saw_open_in_closed = self.dialog.isOpen() or self.dialog.hwnd() != null;
-                    // Reentrant close() must be an idempotent no-op without double-freeing baseline.
-                    self.dialog.close();
-                },
-                else => {},
-            }
-        }
-    };
-    const host = try createDummyWindow(0, null);
-    defer _ = win.DestroyWindow(host);
-
-    var snapshot = try storage.Snapshot.clone(t.allocator, .{});
-    defer snapshot.deinit();
-    var dialog: ShortcutDialog = .{};
-    defer dialog.close();
-    var probe: Probe = .{ .dialog = &dialog };
-    _ = try dialog.openDialogWithPort(host, &snapshot, .{ .context = &probe, .command_fn = Probe.dispatchCommand });
-    const hwnd = dialog.hwnd() orelse return error.MissingShortcutDialog;
-    try t.expect(dialog.isOpen());
-    _ = win.DestroyWindow(hwnd);
-    try t.expectEqual(@as(usize, 1), probe.closed_calls);
-    try t.expect(!probe.saw_open_in_closed);
-    try t.expect(!dialog.isOpen() and dialog.hwnd() == null);
-}
-
-test "desktop: V40 24A ShortcutDialog.requestClose survives synchronous DestroyWindow during parent EnableWindow without double onClosed" {
-    const Probe = struct {
-        dialog: *ShortcutDialog,
-        reentered: bool = false,
-
-        fn parentSubclass(hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM, _: usize, ref: usize) callconv(.winapi) win.LRESULT {
-            const self: *@This() = @ptrFromInt(ref);
-            if (msg == win.WM_ENABLE and wparam != 0 and !self.reentered) {
-                self.reentered = true;
-                if (self.dialog.hwnd()) |dlg_hwnd| {
-                    _ = win.DestroyWindow(dlg_hwnd);
-                }
-            }
-            return win.DefSubclassProc(hwnd, msg, wparam, lparam);
-        }
-    };
-    const host = try createDummyWindow(win.WS_POPUP | win.WS_VISIBLE, null);
-    defer _ = win.DestroyWindow(host);
-
-    var snapshot = try storage.Snapshot.clone(t.allocator, .{});
-    defer snapshot.deinit();
-    var dialog: ShortcutDialog = .{};
-    defer dialog.close();
-    var sink: TestSink = .{};
-    var probe: Probe = .{ .dialog = &dialog };
-    _ = try dialog.openDialogWithPort(host, &snapshot, sink.hostPort());
-    const hwnd = dialog.hwnd() orelse return error.MissingShortcutDialog;
-    try t.expect(win.SetWindowSubclass(host, Probe.parentSubclass, 97, @intFromPtr(&probe)) != 0);
-    defer _ = win.RemoveWindowSubclass(host, Probe.parentSubclass, 97);
-
-    // WM_CLOSE drives requestClose() -> releaseParent() -> WM_ENABLE(TRUE) -> synchronous DestroyWindow(hwnd).
-    _ = win.SendMessageW(hwnd, win.WM_CLOSE, 0, 0);
-    try t.expect(probe.reentered);
-    try t.expectEqual(@as(usize, 1), sink.shortcut_closed_count);
-    try t.expect(!dialog.isOpen() and dialog.hwnd() == null);
-    try t.expect(win.IsWindowEnabled(host) != 0);
-}
-
-test "desktop: V45 29A ShortcutDialog open failure performs 0 double-free and rolls back lifecycle cleanly" {
-    var sink: TestSink = .{};
-    var snapshot = try storage.Snapshot.clone(t.allocator, .{});
-    defer snapshot.deinit();
-    var dialog: ShortcutDialog = .{};
-    defer dialog.close();
-    const invalid_parent: win.HWND = @ptrFromInt(0xDEAD);
-    try t.expectError(error.CreateSupportDialog, dialog.openDialogWithPort(invalid_parent, &snapshot, sink.hostPort()));
-    try t.expect(!dialog.isOpen());
-    try t.expect(!dialog.lifecycle.isActive());
-    try t.expect(dialog.hwnd() == null);
 }

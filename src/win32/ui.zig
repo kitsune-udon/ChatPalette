@@ -126,6 +126,8 @@ pub const WS_EX_LAYERED: DWORD = 0x0008_0000;
 pub const WS_EX_NOACTIVATE: DWORD = 0x0800_0000;
 
 pub const BS_DEFPUSHBUTTON: DWORD = 0x0000_0001;
+pub const BS_CHECKBOX: DWORD = 0x0000_0002;
+pub const BS_PUSHLIKE: DWORD = 0x0000_1000;
 pub const CBS_DROPDOWNLIST: DWORD = 0x0000_0003;
 pub const ES_MULTILINE: DWORD = 0x0000_0004;
 pub const ES_AUTOVSCROLL: DWORD = 0x0000_0040;
@@ -152,7 +154,9 @@ pub const SWP_NOSIZE: UINT = 0x0001;
 pub const SWP_NOMOVE: UINT = 0x0002;
 pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
+pub const SWP_FRAMECHANGED: UINT = 0x0020;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
+pub const SWP_NOCOPYBITS: UINT = 0x0100;
 pub const SWP_NOSENDCHANGING: UINT = 0x0400;
 
 pub const RDW_INVALIDATE: UINT = 0x0001;
@@ -192,8 +196,11 @@ pub const WM_CANCELMODE: UINT = 0x001F;
 pub const WM_SETCURSOR: UINT = 0x0020;
 pub const WM_MOUSEACTIVATE: UINT = 0x0021;
 pub const WM_GETMINMAXINFO: UINT = 0x0024;
+pub const WM_DRAWITEM: UINT = 0x002B;
+pub const WM_MEASUREITEM: UINT = 0x002C;
 pub const WM_SETFONT: UINT = 0x0030;
 pub const WM_NOTIFY: UINT = 0x004E;
+pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_NCCREATE: UINT = 0x0081;
 pub const WM_NCDESTROY: UINT = 0x0082;
 pub const WM_NCHITTEST: UINT = 0x0084;
@@ -203,6 +210,8 @@ pub const WM_KEYUP: UINT = 0x0101;
 pub const WM_CHAR: UINT = 0x0102;
 pub const WM_SYSKEYDOWN: UINT = 0x0104;
 pub const WM_SYSKEYUP: UINT = 0x0105;
+pub const WM_IME_STARTCOMPOSITION: UINT = 0x010D;
+pub const WM_IME_ENDCOMPOSITION: UINT = 0x010E;
 pub const WM_COMMAND: UINT = 0x0111;
 pub const WM_TIMER: UINT = 0x0113;
 pub const WM_HSCROLL: UINT = 0x0114;
@@ -215,6 +224,7 @@ pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
 pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
+pub const WM_MOUSELEAVE: UINT = 0x02A3;
 pub const WM_ENTERMENULOOP: UINT = 0x0211;
 pub const WM_EXITMENULOOP: UINT = 0x0212;
 pub const WM_ENTERSIZEMOVE: UINT = 0x0231;
@@ -231,8 +241,14 @@ pub const DC_HASDEFID: u16 = 0x534B;
 pub const DLGC_WANTTAB: LRESULT = 0x0002;
 pub const DLGC_WANTALLKEYS: LRESULT = 0x0004;
 
+pub const BM_GETCHECK: UINT = 0x00F0;
+pub const BM_SETCHECK: UINT = 0x00F1;
 pub const BM_CLICK: UINT = 0x00F5;
+pub const BST_UNCHECKED: WPARAM = 0;
+pub const BST_CHECKED: WPARAM = 1;
 pub const BN_CLICKED: u16 = 0;
+pub const EN_SETFOCUS: u16 = 0x0100;
+pub const EN_KILLFOCUS: u16 = 0x0200;
 pub const EN_CHANGE: u16 = 0x0300;
 pub const CBN_SELCHANGE: u16 = 1;
 
@@ -241,6 +257,7 @@ pub const EM_SETSEL: UINT = 0x00B1;
 pub const EM_GETLINECOUNT: UINT = 0x00BA;
 pub const EM_LIMITTEXT: UINT = 0x00C5;
 pub const EM_GETFIRSTVISIBLELINE: UINT = 0x00CE;
+pub const EM_SETCUEBANNER: UINT = 0x1501;
 
 pub const CB_ADDSTRING: UINT = 0x0143;
 pub const CB_GETCOUNT: UINT = 0x0146;
@@ -324,16 +341,37 @@ pub const MK_LBUTTON: WPARAM = 0x0001;
 pub const VK_LBUTTON = 0x01;
 pub const VK_TAB = 0x09;
 pub const VK_ESCAPE = 0x1B;
+pub const VK_PRIOR = 0x21;
+pub const VK_NEXT = 0x22;
 pub const VK_HOME = 0x24;
+pub const VK_UP = 0x26;
+pub const VK_DOWN = 0x28;
+pub const VK_DELETE = 0x2E;
 pub const VK_F1 = 0x70;
+pub const VK_F2 = 0x71;
 pub const VK_F12 = 0x7B;
+
+pub const TME_LEAVE: DWORD = 0x0000_0002;
+pub const IDC_HAND: ?*const anyopaque = @ptrFromInt(32649);
 
 // ── GDI, SystemMetrics, Monitor, Theme, and Common Controls constants ────────
 pub const COLOR_WINDOW: c_int = 5;
 pub const COLOR_WINDOWTEXT: c_int = 8;
+pub const COLOR_HIGHLIGHT: c_int = 13;
+pub const COLOR_HIGHLIGHTTEXT: c_int = 14;
 pub const COLOR_3DFACE: c_int = 15;
+pub const COLOR_3DSHADOW: c_int = 16;
 pub const COLOR_GRAYTEXT: c_int = 17;
 pub const TRANSPARENT: c_int = 1;
+pub const DC_BRUSH: c_int = 18;
+pub const DC_PEN: c_int = 19;
+
+pub const ODA_DRAWENTIRE: UINT = 0x0001;
+pub const ODA_SELECT: UINT = 0x0002;
+pub const ODA_FOCUS: UINT = 0x0004;
+pub const ODS_SELECTED: UINT = 0x0001;
+pub const ODS_FOCUS: UINT = 0x0010;
+pub const ODT_LISTVIEW: UINT = 102;
 
 pub const FW_NORMAL: c_int = 400;
 pub const FW_SEMIBOLD: c_int = 600;
@@ -344,9 +382,13 @@ pub const CLEARTYPE_QUALITY: DWORD = 5;
 pub const DEFAULT_PITCH: DWORD = 0;
 
 pub const DT_LEFT: UINT = 0x0000_0000;
+pub const DT_CENTER: UINT = 0x0000_0001;
+pub const DT_VCENTER: UINT = 0x0000_0004;
 pub const DT_WORDBREAK: UINT = 0x0000_0010;
+pub const DT_SINGLELINE: UINT = 0x0000_0020;
 pub const DT_CALCRECT: UINT = 0x0000_0400;
 pub const DT_NOPREFIX: UINT = 0x0000_0800;
+pub const DT_END_ELLIPSIS: UINT = 0x0000_8000;
 
 pub const SM_CXVSCROLL: c_int = 2;
 pub const SM_CYHSCROLL: c_int = 3;
@@ -363,8 +405,10 @@ pub const CCM_SETUNICODEFORMAT: UINT = 0x2005;
 pub const LVM_GETITEMCOUNT: UINT = 0x1004;
 pub const LVM_GETNEXTITEM: UINT = 0x100C;
 pub const LVM_GETITEMRECT: UINT = 0x100E;
+pub const LVM_HITTEST: UINT = 0x1012;
 pub const LVM_ENSUREVISIBLE: UINT = 0x1013;
 pub const LVM_SCROLL: UINT = 0x1014;
+pub const LVM_REDRAWITEMS: UINT = 0x1015;
 pub const LVM_SETCOLUMNWIDTH: UINT = 0x101E;
 pub const LVM_GETTOPINDEX: UINT = 0x1027;
 pub const LVM_GETCOUNTPERPAGE: UINT = 0x1028;
@@ -383,6 +427,7 @@ pub const LVSICF_NOSCROLL: LPARAM = 0x0002;
 pub const LVS_REPORT: DWORD = 0x0001;
 pub const LVS_SINGLESEL: DWORD = 0x0004;
 pub const LVS_SHOWSELALWAYS: DWORD = 0x0008;
+pub const LVS_OWNERDRAWFIXED: DWORD = 0x0400;
 pub const LVS_OWNERDATA: DWORD = 0x1000;
 pub const LVS_NOCOLUMNHEADER: DWORD = 0x4000;
 pub const LVS_NOSORTHEADER: DWORD = 0x8000;
@@ -401,6 +446,10 @@ pub const LVFI_SUBSTRING: UINT = 0x0004;
 pub const LVFI_PARTIAL: UINT = 0x0008;
 pub const LVFI_WRAP: UINT = 0x0020;
 pub const LVIR_BOUNDS: LONG = 0;
+pub const LVHT_ONITEMICON: UINT = 0x0002;
+pub const LVHT_ONITEMLABEL: UINT = 0x0004;
+pub const LVHT_ONITEMSTATEICON: UINT = 0x0008;
+pub const LVHT_ONITEM: UINT = LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON;
 
 // ── Win64 ABI Structs & Unions ───────────────────────────────────────────────
 pub const MSG = extern struct {
@@ -597,6 +646,42 @@ pub const NMLVFINDITEMW = extern struct {
     lvfi: LVFINDINFOW = std.mem.zeroes(LVFINDINFOW),
 };
 
+pub const LVHITTESTINFO = extern struct {
+    pt: POINT = .{},
+    flags: UINT = 0,
+    iItem: c_int = -1,
+    iSubItem: c_int = 0,
+    iGroup: c_int = 0,
+};
+
+pub const DRAWITEMSTRUCT = extern struct {
+    CtlType: UINT = 0,
+    CtlID: UINT = 0,
+    itemID: UINT = 0,
+    itemAction: UINT = 0,
+    itemState: UINT = 0,
+    hwndItem: HWND = null,
+    hDC: HDC = null,
+    rcItem: RECT = .{},
+    itemData: ULONG_PTR = 0,
+};
+
+pub const MEASUREITEMSTRUCT = extern struct {
+    CtlType: UINT = 0,
+    CtlID: UINT = 0,
+    itemID: UINT = 0,
+    itemWidth: UINT = 0,
+    itemHeight: UINT = 0,
+    itemData: ULONG_PTR = 0,
+};
+
+pub const TRACKMOUSEEVENT = extern struct {
+    cbSize: DWORD = @sizeOf(TRACKMOUSEEVENT),
+    dwFlags: DWORD = 0,
+    hwndTrack: HWND = null,
+    dwHoverTime: DWORD = 0,
+};
+
 pub const NOTIFYICONDATAW = extern struct {
     cbSize: DWORD = 0,
     hWnd: HWND = null,
@@ -693,6 +778,14 @@ comptime {
         @compileError("NMLVDISPINFOW ABI mismatch");
     if (@offsetOf(NMLVFINDITEMW, "iStart") != 24 or @offsetOf(NMLVFINDITEMW, "lvfi") != 32)
         @compileError("NMLVFINDITEMW ABI mismatch");
+    if (@sizeOf(LVHITTESTINFO) != 24 or @offsetOf(LVHITTESTINFO, "flags") != 8 or @offsetOf(LVHITTESTINFO, "iItem") != 12)
+        @compileError("LVHITTESTINFO ABI mismatch");
+    if (@sizeOf(DRAWITEMSTRUCT) != 64 or @offsetOf(DRAWITEMSTRUCT, "hwndItem") != 24 or @offsetOf(DRAWITEMSTRUCT, "hDC") != 32 or @offsetOf(DRAWITEMSTRUCT, "rcItem") != 40 or @offsetOf(DRAWITEMSTRUCT, "itemData") != 56)
+        @compileError("DRAWITEMSTRUCT ABI mismatch");
+    if (@sizeOf(MEASUREITEMSTRUCT) != 32 or @offsetOf(MEASUREITEMSTRUCT, "itemHeight") != 16 or @offsetOf(MEASUREITEMSTRUCT, "itemData") != 24)
+        @compileError("MEASUREITEMSTRUCT ABI mismatch");
+    if (@sizeOf(TRACKMOUSEEVENT) != 24 or @offsetOf(TRACKMOUSEEVENT, "hwndTrack") != 8 or @offsetOf(TRACKMOUSEEVENT, "dwHoverTime") != 16)
+        @compileError("TRACKMOUSEEVENT ABI mismatch");
 }
 
 // ── UI-only kernel32 externs ─────────────────────────────────────────────────
@@ -727,6 +820,7 @@ pub extern "user32" fn EndMenu() callconv(.winapi) BOOL;
 pub extern "user32" fn EndPaint(HWND, *const PAINTSTRUCT) callconv(.winapi) BOOL;
 pub extern "user32" fn EnumChildWindows(HWND, WNDENUMPROC, LPARAM) callconv(.winapi) BOOL;
 pub extern "user32" fn FillRect(HDC, *const RECT, HBRUSH) callconv(.winapi) c_int;
+pub extern "user32" fn FrameRect(HDC, *const RECT, HBRUSH) callconv(.winapi) c_int;
 pub extern "user32" fn FindWindowExW(HWND, HWND, LPCWSTR, LPCWSTR) callconv(.winapi) HWND;
 pub extern "user32" fn GetAncestor(HWND, UINT) callconv(.winapi) HWND;
 pub extern "user32" fn GetAwarenessFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT) callconv(.winapi) c_int;
@@ -766,7 +860,7 @@ pub extern "user32" fn IsDialogMessageW(HWND, *MSG) callconv(.winapi) BOOL;
 pub extern "user32" fn IsWindowEnabled(HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn IsZoomed(HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn KillTimer(HWND, UINT_PTR) callconv(.winapi) BOOL;
-pub extern "user32" fn LoadCursorW(HINSTANCE, LPCWSTR) callconv(.winapi) HCURSOR;
+pub extern "user32" fn LoadCursorW(HINSTANCE, ?*const anyopaque) callconv(.winapi) HCURSOR;
 pub extern "user32" fn LoadIconW(HINSTANCE, LPCWSTR) callconv(.winapi) HICON;
 pub extern "user32" fn MapWindowPoints(HWND, HWND, [*c]POINT, UINT) callconv(.winapi) c_int;
 pub extern "user32" fn MessageBoxW(HWND, LPCWSTR, LPCWSTR, UINT) callconv(.winapi) c_int;
@@ -785,6 +879,7 @@ pub extern "user32" fn ReleaseDC(HWND, HDC) callconv(.winapi) c_int;
 pub extern "user32" fn RemovePropW(HWND, LPCWSTR) callconv(.winapi) HANDLE;
 pub extern "user32" fn SendMessageTimeoutW(HWND, UINT, WPARAM, LPARAM, UINT, UINT, ?*DWORD_PTR) callconv(.winapi) LRESULT;
 pub extern "user32" fn SendMessageW(HWND, UINT, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+pub extern "user32" fn SetCursor(HCURSOR) callconv(.winapi) HCURSOR;
 pub extern "user32" fn SetFocus(HWND) callconv(.winapi) HWND;
 pub extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn SetLayeredWindowAttributes(HWND, COLORREF, BYTE, DWORD) callconv(.winapi) BOOL;
@@ -801,6 +896,7 @@ pub extern "user32" fn SetWindowTextW(HWND, LPCWSTR) callconv(.winapi) BOOL;
 pub extern "user32" fn ShowWindow(HWND, c_int) callconv(.winapi) BOOL;
 pub extern "user32" fn ShowWindowAsync(HWND, c_int) callconv(.winapi) BOOL;
 pub extern "user32" fn SystemParametersInfoW(UINT, UINT, LPVOID, UINT) callconv(.winapi) BOOL;
+pub extern "user32" fn TrackMouseEvent(*TRACKMOUSEEVENT) callconv(.winapi) BOOL;
 pub extern "user32" fn TrackPopupMenu(HMENU, UINT, c_int, c_int, c_int, HWND, ?*const RECT) callconv(.winapi) BOOL;
 pub extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) BOOL;
 pub extern "user32" fn UnhookWinEvent(HWINEVENTHOOK) callconv(.winapi) BOOL;
@@ -814,11 +910,16 @@ pub extern "gdi32" fn CreateFontW(c_int, c_int, c_int, c_int, c_int, DWORD, DWOR
 pub extern "gdi32" fn DeleteDC(HDC) callconv(.winapi) BOOL;
 pub extern "gdi32" fn DeleteObject(HGDIOBJ) callconv(.winapi) BOOL;
 pub extern "gdi32" fn GetBkColor(HDC) callconv(.winapi) COLORREF;
+pub extern "gdi32" fn GetStockObject(c_int) callconv(.winapi) HGDIOBJ;
 pub extern "gdi32" fn GetTextColor(HDC) callconv(.winapi) COLORREF;
 pub extern "gdi32" fn GetTextMetricsW(HDC, *TEXTMETRICW) callconv(.winapi) BOOL;
+pub extern "gdi32" fn Rectangle(HDC, c_int, c_int, c_int, c_int) callconv(.winapi) BOOL;
+pub extern "gdi32" fn RoundRect(HDC, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.winapi) BOOL;
 pub extern "gdi32" fn SelectObject(HDC, HGDIOBJ) callconv(.winapi) HGDIOBJ;
 pub extern "gdi32" fn SetBkColor(HDC, COLORREF) callconv(.winapi) COLORREF;
 pub extern "gdi32" fn SetBkMode(HDC, c_int) callconv(.winapi) c_int;
+pub extern "gdi32" fn SetDCBrushColor(HDC, COLORREF) callconv(.winapi) COLORREF;
+pub extern "gdi32" fn SetDCPenColor(HDC, COLORREF) callconv(.winapi) COLORREF;
 pub extern "gdi32" fn SetTextColor(HDC, COLORREF) callconv(.winapi) COLORREF;
 
 // ── shell32, comdlg32, comctl32 ──────────────────────────────────────────────

@@ -4,7 +4,10 @@ const win = windows.api;
 const shortcuts = @import("shortcuts.zig");
 const host_bridge = @import("host_bridge.zig");
 const viewport = @import("viewport.zig");
-const layout_ui = @import("desktop_core").layout;
+const desktop_core = @import("desktop_core");
+const layout_ui = desktop_core.layout;
+const ui_state = desktop_core.ui_state;
+const ui_tokens = desktop_core.ui_tokens;
 const window_shell = @import("window_shell.zig");
 const WindowShell = window_shell.WindowShell;
 
@@ -14,7 +17,7 @@ pub const class = ui_contract.reaction_progress_class;
 pub const stop_id = ui_contract.reaction_progress_stop_id;
 pub const summary_id = ui_contract.reaction_progress_summary_id;
 pub const finish_hide_ms: u32 = 4000;
-pub const Phase = enum { running, stopping, finished };
+pub const Phase = ui_state.OverlayPhase;
 pub const kind_labels = [_][]const u8{ "❤️ ハート", "😁 笑顔", "🎉 お祝い", "😲 驚き", "💯 100点", "ランダム（毎回）" };
 
 pub const Reason = ui_contract.ReactionProgressReason;
@@ -117,8 +120,9 @@ pub const Result = struct {
 };
 
 pub const Overlay = struct {
-    const width_dip: i32 = 400;
-    const min_height_dip: i32 = 230;
+    const Tokens = ui_tokens.OverlayTokens;
+    const width_dip: i32 = Tokens.width;
+    const min_height_dip: i32 = Tokens.min_height;
 
     lifecycle: enum { stable, opening, cancelling_open, closing } = .stable,
     window: win.HWND = null,
@@ -129,9 +133,8 @@ pub const Overlay = struct {
     heading: win.HWND = null,
     summary_cache: windows.CachedText = .{},
     hint: win.HWND = null,
-    stop_visible: bool = true,
-    passthrough: bool = false,
-    last_stop_enabled: ?bool = null,
+    projection: ui_state.OverlayProjection = .{},
+    projection_applied: bool = false,
     last_phase: ?Phase = null,
     last_stop_key: ?shortcuts.Chord = null,
     last_palette_key: ?shortcuts.Chord = null,
@@ -151,7 +154,6 @@ pub const Overlay = struct {
         self.lifecycle = .opening;
         defer self.lifecycle = .stable;
         if (!windows.registerClass(class, handle)) return error.RegisterReactionProgress;
-        const border: win.DWORD = win.WS_BORDER | win.WS_CLIPCHILDREN;
         const saved_anchor = if (anchor != null) anchor else self.anchor;
         const effective_anchor = if (saved_anchor != null and win.IsWindow(saved_anchor) != 0)
             saved_anchor
@@ -159,28 +161,25 @@ pub const Overlay = struct {
             win.GetForegroundWindow();
         const monitor = windows.monitorInfo(effective_anchor);
         const initial_dpi = monitor.dpi;
-        const init_x = if (monitor.work_area) |area| area.left else initial_dpi.pixels(20);
-        const init_y = if (monitor.work_area) |area| area.top else initial_dpi.pixels(20);
+        const init_x = if (monitor.work_area) |area| area.left else initial_dpi.pixels(Tokens.anchor_margin);
+        const init_y = if (monitor.work_area) |area| area.top else initial_dpi.pixels(Tokens.anchor_margin);
         var draft: Overlay = .{
             .anchor = saved_anchor,
             .shell = .{ .host_port = host_port },
         };
         errdefer draft.close();
         const initial_size = outerSize(initial_dpi, min_height_dip);
-        draft.window = win.CreateWindowExW(
+        draft.window = draft.shell.createPopupWindow(
             win.WS_EX_NOACTIVATE | win.WS_EX_TOOLWINDOW | win.WS_EX_TOPMOST,
             class,
             windows.wide("リアクションの進捗"),
-            win.WS_POPUP | border,
+            win.WS_BORDER,
             init_x,
             init_y,
             initial_size.w,
             initial_size.h,
             null,
-            null,
-            win.GetModuleHandleW(null),
-            null,
-        ) orelse return error.CreateReactionProgress;
+        ) catch return error.CreateReactionProgress;
         const actual_dpi = windows.Dpi.forWindow(draft.window);
         draft.shell.dpi = actual_dpi;
         try draft.shell.font.initOrReplace(actual_dpi);
@@ -255,12 +254,12 @@ pub const Overlay = struct {
         const p = layout_ui.Placer(WindowShell).init(if (apply) &self.shell else null);
         var stack = p.stack(area, Space.sm);
         p.place(self.heading, stack.row(m.heading));
-        if (stack.optionalBottomRow(self.stop_visible, m.button)) |btn_rect| {
+        if (stack.optionalBottomRow(self.projection.stop_visible, m.button)) |btn_rect| {
             var actions = layout_ui.HStack.init(btn_rect, Space.sm);
-            p.place(self.stop, actions.fixed(120));
+            p.place(self.stop, actions.fixed(Tokens.stop_button_w));
         }
-        p.place(self.hint, stack.bottomRow(@max(38, m.caption * 2)));
-        p.place(self.summary, stack.fill(92));
+        p.place(self.hint, stack.bottomRow(@max(Tokens.hint_min_h, m.caption * 2)));
+        p.place(self.summary, stack.fill(Tokens.summary_min_h));
         return stack.requiredHeight(Space.md);
     }
 
@@ -282,7 +281,8 @@ pub const Overlay = struct {
 
     pub fn update(self: *Overlay, message: []const u8, keys: shortcuts.Bindings, state: Phase) bool {
         if (self.window == null) return false;
-        if (!self.setPointerPassthrough(state == .finished)) return false;
+        const next_proj = ui_state.deriveOverlayProjection(state);
+        if (!self.setPointerPassthrough(next_proj.pointer_passthrough)) return false;
         const summary_updated = self.summary_cache.setChecked(self.summary, message) != null;
         const stop_chord = keys[@intFromEnum(shortcuts.Action.stop)];
         const palette_chord = keys[@intFromEnum(shortcuts.Action.palette)];
@@ -307,30 +307,30 @@ pub const Overlay = struct {
                 self.last_palette_key = palette_chord;
             }
         }
-        const want_enabled = state == .running;
-        if (self.last_stop_enabled != want_enabled) {
-            self.last_stop_enabled = want_enabled;
-            _ = win.EnableWindow(self.stop, @intFromBool(want_enabled));
+        const prev_proj = self.projection;
+        if (!self.projection_applied or prev_proj.stop_enabled != next_proj.stop_enabled) {
+            window_shell.setEnabledIfChanged(self.stop, next_proj.stop_enabled);
         }
-        const want_stop = state != .finished;
-        if (self.stop_visible != want_stop) {
-            self.stop_visible = want_stop;
-            _ = win.ShowWindow(self.stop, if (want_stop) win.SW_SHOWNA else win.SW_HIDE);
-            const resized = if (want_stop) self.ensureMinimumHeight() else false;
+        const visibility_changed = prev_proj.stop_visible != next_proj.stop_visible;
+        self.projection = next_proj;
+        self.projection_applied = true;
+        if (visibility_changed) {
+            window_shell.setVisibleIfChanged(self.stop, next_proj.stop_visible);
+            const resized = if (next_proj.stop_visible) self.ensureMinimumHeight() else false;
             if (!resized) self.resize();
         }
         return summary_updated and hint_updated;
     }
 
     fn setPointerPassthrough(self: *Overlay, enabled: bool) bool {
-        if (self.passthrough == enabled) return true;
+        if (self.projection.pointer_passthrough == enabled) return true;
         // A layered, transparent window passes mouse input to windows beneath it.
         const flags = win.WS_EX_LAYERED | win.WS_EX_TRANSPARENT;
         const before: u32 = @bitCast(win.GetWindowLongW(self.window, win.GWL_EXSTYLE));
         if (before == 0) return false;
         const after = if (enabled) before | flags else before & ~@as(u32, flags);
         if (after == before) {
-            self.passthrough = enabled;
+            self.projection.pointer_passthrough = enabled;
             return true;
         }
         if (win.SetWindowLongW(self.window, win.GWL_EXSTYLE, @bitCast(after)) == 0) return false;
@@ -338,7 +338,7 @@ pub const Overlay = struct {
             _ = win.SetWindowLongW(self.window, win.GWL_EXSTYLE, @bitCast(before));
             return false;
         }
-        self.passthrough = enabled;
+        self.projection.pointer_passthrough = enabled;
         return true;
     }
 
@@ -400,13 +400,13 @@ pub const Overlay = struct {
             next_w = @max(1, @min(next_w, work.right - work.left));
             next_h = @max(1, @min(next_h, work.bottom - work.top));
             const planned: win.RECT = .{ .left = 0, .top = 0, .right = next_w, .bottom = next_h };
-            position = positionInWorkArea(work, planned, self.shell.dpi.pixels(20));
+            position = positionInWorkArea(work, planned, self.shell.dpi.pixels(Tokens.anchor_margin));
         }
         return @intFromBool(windows.placeTopLevelNoActivate(self.window, position.x, position.y, next_w, next_h, area != null, show_topmost));
     }
 
     pub fn hide(self: Overlay) void {
-        if (self.window != null) _ = win.ShowWindow(self.window, win.SW_HIDE);
+        window_shell.hideWindow(self.window);
     }
 };
 
@@ -435,7 +435,7 @@ fn handle(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win.LPA
     return switch (message) {
         win.WM_MOUSEACTIVATE => win.MA_NOACTIVATE,
         win.WM_CLOSE => blk: {
-            _ = win.ShowWindow(hwnd, win.SW_HIDE);
+            window_shell.hideWindow(hwnd);
             break :blk 0;
         },
         else => if (bound != null)

@@ -59,6 +59,7 @@ pub const packaged_files = [_][]const u8{
 };
 pub const extra_source_files = [_][]const u8{
     "docs/developer/architecture.md",
+    "docs/developer/ui_design.md",
     "toolchain.json",
 };
 
@@ -325,11 +326,24 @@ pub const unit_test_specs = [_]UnitTestSpec{
 /// Screen files must never depend upward on app controllers (`app_*.zig`, `main.zig`), and leaf files have zero sibling imports.
 pub const desktop_screen_files = [_][]const u8{
     "palette.zig",
-    "management.zig",
+    "palette_danmaku_tab.zig",
+    "palette_card_renderer.zig",
+    "palette_list_interaction.zig",
+    "palette_reaction_tab.zig",
+    "palette_library.zig",
+    "palette_shortcuts.zig",
     "management_editor.zig",
-    "support.zig",
+    "management_editor_forms.zig",
     "reaction_progress.zig",
     "status_tip.zig",
+};
+/// Palette child tabs and library controller must obey strict star topology:
+/// they never import each other and never import upward on `palette.zig`.
+pub const palette_tab_files = [_][]const u8{
+    "palette_danmaku_tab.zig",
+    "palette_reaction_tab.zig",
+    "palette_shortcuts.zig",
+    "palette_library.zig",
 };
 pub const desktop_leaf_files = [_][]const u8{
     "messages.zig",

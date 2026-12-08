@@ -8,19 +8,13 @@ pub fn wide(comptime text: []const u8) [:0]const u16 {
 
 pub const instance_class = wide("ChatPalette.Host");
 pub const palette_class = wide("ChatPalette.Palette");
-pub const management_class = wide("ChatPalette.Management");
 pub const management_editor_class = wide("ChatPalette.LibraryEditor");
-pub const shortcut_dialog_class = wide("ChatPalette.Shortcuts");
 pub const reaction_progress_class = wide("ChatPalette.ReactionProgress");
 pub const status_tip_class = wide("ChatPalette.StatusTip");
 pub const modal_dialog_property = wide("ChatPalette.ModalDialog");
 
-pub const key_status_id: c_int = 204;
-pub const shortcut_ok_id: u16 = 1;
-pub const shortcut_reset_id: u16 = 5;
-pub const shortcut_edit_base_id = 100;
-pub const shortcut_state_base_id = 300;
-pub const shortcut_cancel_id: u16 = 2;
+pub const shortcut_edit_base_id: u16 = 300;
+pub const shortcut_state_base_id: u16 = 320;
 pub const reaction_progress_stop_id: u16 = 1;
 pub const reaction_progress_summary_id: u16 = 2;
 
@@ -29,7 +23,6 @@ pub const PaletteId = enum(u16) {
     list,
     insert,
     stop,
-    manage,
     support,
     auto_mode,
     profile,
@@ -39,16 +32,26 @@ pub const PaletteId = enum(u16) {
     reaction_interval,
     save_defaults,
     load_defaults,
-    link,
     sort,
     reaction_menu,
+    tab_danmaku,
+    tab_reaction,
+    tab_shortcuts,
+    scope_filter,
+    clear_search,
+    profile_menu,
+    add_item,
+    edit_item,
+    assign_item,
+    item_menu,
+    save_keys,
+    reset_keys,
+    discard_keys,
 };
 
 pub const menu_open: u16 = 1;
 pub const menu_quit: u16 = 2;
 pub const menu_restart: u16 = 3;
-pub const menu_manage: u16 = 4;
-pub const menu_keys: u16 = 5;
 pub const menu_import: u16 = 8;
 pub const menu_export: u16 = 9;
 pub const menu_capture: u16 = 10;
@@ -62,7 +65,6 @@ pub const wm_instance_present: u32 = wm_app_base + 6;
 pub const wm_management_edit_allowed: u32 = wm_app_base + 23;
 /// Explicit read-only synchronous host observation query: returns packed `ReactionProgressSnapshot`.
 pub const wm_reaction_progress_state: u32 = wm_app_base + 24;
-pub const wm_management_selection_sync: u32 = wm_app_base + 28;
 pub const wm_host_event: u32 = wm_app_base + 30;
 pub const wm_viewport_focus_changed: u32 = wm_app_base + 55;
 pub const wm_viewport_reflow: u32 = wm_app_base + 56;
@@ -73,29 +75,6 @@ pub const EditorId = enum(u16) {
     name = 220,
     body,
     choice,
-};
-
-pub const ManagementId = enum(u16) {
-    confirm = @intFromEnum(EditorId.confirm),
-    cancel = @intFromEnum(EditorId.cancel),
-    name = @intFromEnum(EditorId.name),
-    body = @intFromEnum(EditorId.body),
-    choice = @intFromEnum(EditorId.choice),
-    scope = @intFromEnum(EditorId.choice) + 1,
-    list,
-    add_profile,
-    profile_menu,
-    add,
-    edit,
-    duplicate,
-    delete,
-    up,
-    down,
-    move,
-    assignment,
-    support,
-    back,
-    notice,
 };
 
 /// Structured read-only observation snapshot returned via `wm_reaction_progress_state`.
@@ -164,7 +143,6 @@ comptime {
         wm_instance_present,
         wm_management_edit_allowed,
         wm_reaction_progress_state,
-        wm_management_selection_sync,
         wm_host_event,
         wm_viewport_focus_changed,
         wm_viewport_reflow,
@@ -179,7 +157,12 @@ comptime {
 
 /// Single source of truth for primary user-visible UI labels shared by desktop screens, integration tests, and user docs checks.
 pub const ui_labels = struct {
-    pub const manage_button = "弾幕を管理…";
+    pub const add_item_button = "＋ 追加…";
+    pub const edit_item_button = "編集…";
+    pub const assign_item_button = "枠に割当…";
+    pub const item_menu_button = "管理…";
+    pub const profile_menu_button = "配信者…";
+    pub const support_menu_button = "その他…";
     pub const reaction_menu_button = "ボタン設定…";
     pub const reaction_start_button = "3秒後にリアクション開始";
     pub const reaction_save_defaults = "既定として保存";

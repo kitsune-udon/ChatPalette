@@ -1,6 +1,8 @@
 const std = @import("std");
 const windows = @import("desktop_win");
-const layout_ui = @import("desktop_core").layout;
+const desktop_core = @import("desktop_core");
+const layout_ui = desktop_core.layout;
+const StatusTipTokens = desktop_core.ui_tokens.StatusTipTokens;
 const window_shell = @import("window_shell.zig");
 const WindowShell = window_shell.WindowShell;
 const win = windows.api;
@@ -41,23 +43,19 @@ pub const StatusTip = struct {
         errdefer self.close();
         if (self.window == null) {
             if (!windows.registerClass(class_name, handle)) return error.RegisterStatusTip;
-            const style = win.WS_POPUP | @as(win.DWORD, win.WS_BORDER) | @as(win.DWORD, win.WS_CLIPCHILDREN);
             self.shell.dpi = dpi;
             self.shell.font = try windows.GuiFont.init(dpi);
-            self.window = win.CreateWindowExW(
+            self.window = self.shell.createPopupWindow(
                 win.WS_EX_NOACTIVATE | win.WS_EX_TOOLWINDOW | win.WS_EX_LAYERED | win.WS_EX_TRANSPARENT,
                 class_name,
                 windows.wide(""),
-                style,
+                win.WS_BORDER,
                 0,
                 0,
                 0,
                 0,
-                null,
-                null,
-                win.GetModuleHandleW(null),
                 self,
-            ) orelse return error.CreateStatusTip;
+            ) catch return error.CreateStatusTip;
             if (win.SetLayeredWindowAttributes(self.window, 0, 255, win.LWA_ALPHA) == 0)
                 return error.StatusTipTransparency;
         }
@@ -97,7 +95,10 @@ pub const StatusTip = struct {
         const active_dpi = self.shell.dpi;
         const m = layout_ui.Metrics.fromFont(active_dpi, self.shell.font.line_height);
         const margin = active_dpi.pixels(layout_ui.Space.md);
-        const max_width = if (area) |work| @max(1, @min(active_dpi.pixels(430), work.right - work.left - 2 * margin)) else active_dpi.pixels(430);
+        const max_width = if (area) |work|
+            @max(1, @min(active_dpi.pixels(StatusTipTokens.max_width), work.right - work.left - 2 * margin))
+        else
+            active_dpi.pixels(StatusTipTokens.max_width);
         const max_height = if (area) |work| @max(1, work.bottom - work.top - 2 * margin) else std.math.maxInt(i32);
         const min_height = active_dpi.pixels(m.label + layout_ui.Space.sm * 2 + layout_ui.Space.md);
         const measured = measureTipHeight(self.shell.font, active_dpi, encoded, max_width);

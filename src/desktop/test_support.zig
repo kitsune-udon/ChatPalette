@@ -248,12 +248,15 @@ pub const AppTestHarness = struct {
 pub const TestSink = struct {
     insert_count: usize = 0,
     last_insert_index: ?usize = null,
-    manage_count: usize = 0,
     profile_count: usize = 0,
     reaction_count: usize = 0,
     changed_count: usize = 0,
     changed_result: bool = true,
-    shortcut_closed_count: usize = 0,
+    key_capture_active: bool = false,
+    key_capture_changes: usize = 0,
+    shortcut_save_count: usize = 0,
+    shortcut_save_result: bool = true,
+    shortcut_confirm_result: bool = true,
 
     pub fn hostPort(self: *TestSink) HostPort {
         return .{ .context = self, .command_fn = dispatchCommand, .query_fn = dispatchQuery };
@@ -266,10 +269,12 @@ pub const TestSink = struct {
                 self.insert_count += 1;
                 self.last_insert_index = index;
             },
-            .palette_manage => self.manage_count += 1,
             .palette_profile => self.profile_count += 1,
             .palette_reaction => self.reaction_count += 1,
-            .shortcut_closed => self.shortcut_closed_count += 1,
+            .palette_key_capture => |active| {
+                self.key_capture_active = active;
+                self.key_capture_changes += 1;
+            },
             else => {},
         }
     }
@@ -277,12 +282,17 @@ pub const TestSink = struct {
     fn dispatchQuery(ctx: *anyopaque, query: HostQuery) bool {
         const self: *TestSink = @ptrCast(@alignCast(ctx));
         return switch (query) {
-            .management_changed => blk: {
+            .library_changed => blk: {
                 self.changed_count += 1;
                 break :blk self.changed_result;
             },
-            .management_edit_allowed => true,
-            .management_start_channel_verify, .shortcut_save, .management_confirm, .shortcut_confirm => false,
+            .library_edit_allowed => true,
+            .shortcut_save => blk: {
+                self.shortcut_save_count += 1;
+                break :blk self.shortcut_save_result;
+            },
+            .shortcut_confirm => self.shortcut_confirm_result,
+            .library_start_channel_verify, .library_confirm => false,
         };
     }
 };

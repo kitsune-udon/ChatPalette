@@ -20,6 +20,7 @@
 | ソースからビルドする、変更箇所を探す、単体・Sandbox 試験を実行する | [開発・検証・配布ワークフロー](developer/workflow.md) |
 | 配布候補を固定し、ZIPと検証結果を照合する | [リリース手順](developer/workflow.md#3-配布-zip-と-windows-sandbox-検証リリース手順) |
 | 本体とワーカーの役割、入力・設定保存・ロック階層を読む | [設計と状態の所有](developer/architecture.md) |
+| パレットのタブ構成・状態投影・フィードバック優先順位・UI トークンを読む | [UI 設計契約](developer/ui_design.md) |
 
 ## 過去の版と移行記録
 

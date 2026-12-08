@@ -139,72 +139,43 @@ pub fn clearChat(self: *Runner) !void {
     const recovered = try self.waitState(.{ .chat = "" }, "fresh clear succeeds after rejected attempts", 3500);
     try require(equal(recovered.active, "input") and equal(recovered.search, "KEEP") and equal(recovered.comment, "KEEP_COMMENT") and recovered.noEnter());
     try self.waitUntilEditable();
-    try pageKeysDuringModal(self, .shortcut_settings);
-    try pageKeysDuringModal(self, .library_edit);
+    try pageKeysDuringLibraryEditModal(self);
 }
 
-fn pageKeysDuringModal(self: *Runner, kind: enum { shortcut_settings, library_edit }) !void {
-    const keep_text = if (kind == .shortcut_settings) "KEEP_WHILE_EDITING_KEYS" else "KEEP_WHILE_EDITING_LIBRARY";
+fn pageKeysDuringLibraryEditModal(self: *Runner) !void {
+    const keep_text = "KEEP_WHILE_EDITING_LIBRARY";
     try self.pointToButton("Search");
     try self.reset(.search, keep_text);
 
-    var manager: ?win_core.HWND = null;
-    errdefer if (manager) |mgr| self.app.post(mgr, ui_contract.management_class, w.WM_CLOSE, 0, 0) catch {};
+    try self.app.post(self.host, ui_contract.instance_class, w.WM_COMMAND, ui_contract.menu_open, 0);
+    const palette = try self.app.waitWindow(ui_contract.palette_class, true, 3500);
+    errdefer self.app.post(palette, ui_contract.palette_class, w.WM_CLOSE, 0, 0) catch {};
+    const add = w.GetDlgItem(palette, @intFromEnum(ui_contract.PaletteId.add_item));
+    if (w.GetAncestor(add, w.GA_ROOT) != palette or w.IsWindowEnabled(add) == 0) return error.FixtureWindowOwnership;
+    try self.app.post(add, driver.wide("Button"), w.BM_CLICK, 0, 0);
 
-    const dialog_class: []const u16 = if (kind == .shortcut_settings) ui_contract.shortcut_dialog_class else ui_contract.management_editor_class;
-    const dialog = switch (kind) {
-        .shortcut_settings => blk: {
-            try self.app.post(self.host, ui_contract.instance_class, w.WM_COMMAND, ui_contract.menu_keys, 0);
-            break :blk try self.app.waitWindow(dialog_class, true, 3500);
-        },
-        .library_edit => blk: {
-            try self.app.post(self.host, ui_contract.instance_class, w.WM_COMMAND, ui_contract.menu_manage, 0);
-            const mgr = try self.app.waitWindow(ui_contract.management_class, true, 3500);
-            manager = mgr;
-            const add = w.GetDlgItem(mgr, @intFromEnum(ui_contract.ManagementId.add));
-            if (w.GetAncestor(add, w.GA_ROOT) != mgr or w.IsWindowEnabled(add) == 0) return error.FixtureWindowOwnership;
-            try self.app.post(add, driver.wide("Button"), w.BM_CLICK, 0, 0);
-            break :blk try self.app.waitWindow(dialog_class, true, 3500);
-        },
-    };
+    const dialog_class: []const u16 = ui_contract.management_editor_class;
+    const dialog = try self.app.waitWindow(dialog_class, true, 3500);
     errdefer self.app.post(dialog, dialog_class, w.WM_CLOSE, 0, 0) catch {};
     try self.app.waitForDispatch(dialog, dialog_class);
     const title = try driver.text(self.alloc, self.app, dialog);
-    switch (kind) {
-        .shortcut_settings => {
-            try require(equal(title, "ショートカットを管理") and w.IsWindowEnabled(self.host) == 0 and !try self.editAllowed());
-            try self.record("owned shortcut editor has made the app modal", .{ .text = title, .pid = self.app.pid, .hwnd = driver.number(dialog) });
-        },
-        .library_edit => {
-            try require(equal(title, "弾幕を追加") and w.GetWindow(dialog, w.GW_OWNER) == manager.? and w.IsWindowEnabled(manager.?) == 0);
-            try self.record("owned library editor has disabled its parent", .{ .text = title, .hwnd = driver.number(dialog), .pid = self.app.pid });
-        },
-    }
+    try require(equal(title, "弾幕を追加") and w.GetWindow(dialog, w.GW_OWNER) == palette and w.IsWindowEnabled(palette) == 0);
+    try self.record("owned library editor has disabled its parent palette", .{ .text = title, .hwnd = driver.number(dialog), .pid = self.app.pid });
 
     try self.returnFromOwnedUi();
     for ([_]i16{ 'F', 'W', 'R' }) |key| try self.chord(key);
-    const blocked = try self.waitState(.{ .event = "Control" }, if (kind == .shortcut_settings)
-        "page keys while shortcut settings stay open"
-    else
-        "page keys while the library editor stays open", 3000);
+    const blocked = try self.waitState(.{ .event = "Control" }, "page keys while the library editor stays open", 3000);
     try require(self.app.owned(dialog, dialog_class) and win_core.IsWindowVisible(dialog) != 0);
-    if (kind == .shortcut_settings) try require(!try self.editAllowed());
     try self.closeOwnedDialog(dialog, dialog_class, .destroy, 2000, error.FixtureDialogDidNotClose);
-    if (manager) |mgr| try self.closeOwnedDialog(mgr, ui_contract.management_class, .hide, 2000, error.FixtureDialogDidNotClose);
+    try self.closeOwnedDialog(palette, ui_contract.palette_class, .hide, 2000, error.FixtureDialogDidNotClose);
     try self.waitUntilEditable();
-    const closed = try self.observe(if (kind == .shortcut_settings)
-        "page keys did not target the browser after settings closed"
-    else
-        "page keys did not take effect after library editing", false);
+    const closed = try self.observe("page keys did not take effect after library editing", false);
     for ([_]State{ blocked, closed }) |observed| {
         try require(equal(observed.active, "search") and equal(observed.chat, keep_text) and
             equal(observed.search, "KEEP") and observed.noDelivery() and observed.count("launcher_hover") == 0);
     }
     try self.chord('W');
-    _ = try self.waitState(.{ .chat = "" }, if (kind == .shortcut_settings)
-        "new page key works after editor closes"
-    else
-        "fresh clear works after closing the library editor", 3500);
+    _ = try self.waitState(.{ .chat = "" }, "fresh clear works after closing the library editor", 3500);
     try self.waitUntilEditable();
 }
 

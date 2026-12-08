@@ -212,10 +212,10 @@ pub fn hostTitle(scratch: std.mem.Allocator, directory: []const u8) ![:0]u16 {
     return std.unicode.utf8ToUtf16LeAllocZ(scratch, title);
 }
 
-pub fn management(host: win.HWND, pid: u32) !win.HWND {
+pub fn paletteWindow(host: win.HWND, pid: u32) !win.HWND {
     if (windowPid(host) != pid) return error.ProductWindowOwnerChanged;
-    _ = try message(host, win.WM_COMMAND, ui_contract.menu_manage, 0);
-    return waitWindow(ui_contract.management_class, null, pid);
+    _ = try message(host, win.WM_COMMAND, ui_contract.menu_open, 0);
+    return waitWindow(ui_contract.palette_class, null, pid);
 }
 
 pub fn windowPid(window: win.HWND) u32 {

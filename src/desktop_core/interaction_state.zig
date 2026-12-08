@@ -102,13 +102,13 @@ pub const LoopScope = struct {
     }
 };
 
-/// Centralizes lifecycle state, app/manager nested modal/menu loop ownership,
+/// Centralizes lifecycle state, app/editor nested modal/menu loop ownership,
 /// and active modal owner tracking without Win32 dependencies.
 /// Uses a fixed-capacity `ActiveBlockerTable` so non-LIFO releases never corrupt `modal_owner`.
 pub const InteractionCoordinator = struct {
     pub const max_blockers: usize = 16;
 
-    pub const ScopeTarget = enum { app, manager };
+    pub const ScopeTarget = enum { app, editor };
 
     const BlockerEntry = struct {
         id: u32,
@@ -119,7 +119,7 @@ pub const InteractionCoordinator = struct {
 
     lifecycle: Lifecycle = .running,
     app_scope: LoopScope = .{},
-    manager_scope: LoopScope = .{},
+    editor_scope: LoopScope = .{},
     blockers: [max_blockers]?BlockerEntry = @splat(null),
     next_blocker_id: u32 = 1,
     modal_owner: ?usize = null,
@@ -169,14 +169,14 @@ pub const InteractionCoordinator = struct {
 
     fn recomputeScopesAndOwner(self: *InteractionCoordinator) void {
         const app_menu = self.app_scope.menu_loop_depth;
-        const mgr_menu = self.manager_scope.menu_loop_depth;
+        const mgr_menu = self.editor_scope.menu_loop_depth;
         self.app_scope = .{ .menu_loop_depth = app_menu };
-        self.manager_scope = .{ .menu_loop_depth = mgr_menu };
+        self.editor_scope = .{ .menu_loop_depth = mgr_menu };
         var earliest_owner: ?usize = null;
         var earliest_id: u32 = std.math.maxInt(u32);
         for (self.blockers) |slot| {
             const entry = slot orelse continue;
-            const target = if (entry.scope == .app) &self.app_scope else &self.manager_scope;
+            const target = if (entry.scope == .app) &self.app_scope else &self.editor_scope;
             target.counterPtr(entry.kind).* +|= 1;
             if (entry.kind.isModal()) {
                 if (entry.owner) |h| {
@@ -207,7 +207,7 @@ pub const InteractionCoordinator = struct {
             self.recomputeScopesAndOwner();
         } else {
             // Fallback if table saturates (>16 simultaneous nested loops): still track depth safely.
-            const target = if (scope == .app) &self.app_scope else &self.manager_scope;
+            const target = if (scope == .app) &self.app_scope else &self.editor_scope;
             target.counterPtr(kind).* +|= 1;
         }
         return .{
@@ -231,7 +231,7 @@ pub const InteractionCoordinator = struct {
             }
             return;
         }
-        const target = if (scope == .app) &self.app_scope else &self.manager_scope;
+        const target = if (scope == .app) &self.app_scope else &self.editor_scope;
         target.exit(kind);
     }
 
@@ -239,16 +239,16 @@ pub const InteractionCoordinator = struct {
         return self.enterScope(.app, kind, owner);
     }
 
-    pub fn enterManager(self: *InteractionCoordinator, kind: NestedLoop, owner: ?usize) LoopToken {
-        return self.enterScope(.manager, kind, owner);
+    pub fn enterEditor(self: *InteractionCoordinator, kind: NestedLoop, owner: ?usize) LoopToken {
+        return self.enterScope(.editor, kind, owner);
     }
 
-    pub fn notifyManagerPopup(self: *InteractionCoordinator, entering: bool) bool {
+    pub fn notifyEditorPopup(self: *InteractionCoordinator, entering: bool) bool {
         if (entering) {
-            self.manager_scope.enterMenuLoop();
+            self.editor_scope.enterMenuLoop();
             return false;
         }
-        self.manager_scope.leaveMenuLoop();
+        self.editor_scope.leaveMenuLoop();
         return !self.hasPopupMenu();
     }
 
@@ -265,11 +265,11 @@ pub const InteractionCoordinator = struct {
     }
 
     pub fn hasPopupMenu(self: *const InteractionCoordinator) bool {
-        return self.app_scope.isPopupMenu() or self.manager_scope.isPopupMenu();
+        return self.app_scope.isPopupMenu() or self.editor_scope.isPopupMenu();
     }
 
     pub fn isModal(self: *const InteractionCoordinator) bool {
-        return self.app_scope.isModal() or self.manager_scope.isModal();
+        return self.app_scope.isModal() or self.editor_scope.isModal();
     }
 
     pub fn activeModalOwner(self: *const InteractionCoordinator, fallback: ?usize) ?usize {
@@ -282,7 +282,7 @@ pub const InteractionCoordinator = struct {
 pub const Snapshot = struct {
     lifecycle: Lifecycle = .running,
     app_scope: LoopScope = .{},
-    manager_scope: LoopScope = .{},
+    editor_scope: LoopScope = .{},
     worker_active: bool = false,
     worker_stopping: bool = false,
     queue_busy: bool = false,
@@ -291,33 +291,31 @@ pub const Snapshot = struct {
     reaction_pending_start: bool = false,
     updating_buttons: bool = false,
     updating_views: bool = false,
-    manager_refreshing: bool = false,
-    shortcut_editor_away: bool = false,
     detecting_profile_on_visible_palette: bool = false,
     handoff_active: bool = false,
 
     pub fn hasPopupMenu(self: Snapshot) bool {
-        return self.app_scope.isPopupMenu() or self.manager_scope.isPopupMenu();
+        return self.app_scope.isPopupMenu() or self.editor_scope.isPopupMenu();
     }
 
     pub fn hasAppModal(self: Snapshot) bool {
         return self.app_scope.isModal();
     }
 
-    pub fn hasManagerModal(self: Snapshot) bool {
-        return self.manager_scope.isModal();
+    pub fn hasEditorModal(self: Snapshot) bool {
+        return self.editor_scope.isModal();
     }
 
-    pub fn hasManagerConfirmModal(self: Snapshot) bool {
-        return self.manager_scope.isBlockingModal();
+    pub fn hasEditorConfirmModal(self: Snapshot) bool {
+        return self.editor_scope.isBlockingModal();
     }
 
     pub fn hasAnyModal(self: Snapshot) bool {
-        return self.hasAppModal() or self.hasManagerModal();
+        return self.hasAppModal() or self.hasEditorModal();
     }
 
-    pub fn managerBlocking(self: Snapshot) bool {
-        return self.hasManagerModal();
+    pub fn editorBlocking(self: Snapshot) bool {
+        return self.hasEditorModal();
     }
 };
 
@@ -329,7 +327,7 @@ pub const HookDecision = struct {
 
 pub const GateDecision = enum {
     allow,
-    recall_manager,
+    recall_editor,
     recall_modal,
     busy_notice,
     reject,
@@ -337,7 +335,7 @@ pub const GateDecision = enum {
 
 pub const RestartDecision = enum {
     allow,
-    recall_manager,
+    recall_editor,
     recall_modal,
     reject,
     updating_views,
@@ -347,7 +345,7 @@ pub const RestartDecision = enum {
 
 pub const ShowPaletteDecision = enum {
     allow,
-    recall_manager,
+    recall_editor,
     recall_modal,
     present_reaction,
     reject,
@@ -355,9 +353,8 @@ pub const ShowPaletteDecision = enum {
 
 pub const ShortcutDispatchDecision = enum {
     allow,
-    recall_shortcut_editor,
     recall_modal,
-    recall_manager,
+    recall_editor,
     present_reaction,
     reject,
 };
@@ -367,14 +364,14 @@ pub const Policy = struct {
     pub const Blocker = enum {
         quitting,
         popup_menu,
-        manager_blocking,
+        editor_blocking,
         app_modal,
     };
 
     pub fn resolveBlocker(state: Snapshot) ?Blocker {
         if (state.lifecycle.isQuitting()) return .quitting;
         if (state.hasPopupMenu()) return .popup_menu;
-        if (state.managerBlocking()) return .manager_blocking;
+        if (state.editorBlocking()) return .editor_blocking;
         if (state.hasAppModal()) return .app_modal;
         return null;
     }
@@ -382,7 +379,7 @@ pub const Policy = struct {
     pub fn operationIdle(state: Snapshot) bool {
         return !state.lifecycle.isQuitting() and
             !state.hasAppModal() and
-            !state.hasManagerConfirmModal() and
+            !state.hasEditorConfirmModal() and
             !state.hasPopupMenu() and
             !state.handoff_active and
             !state.worker_active and
@@ -395,11 +392,11 @@ pub const Policy = struct {
     }
 
     pub fn canStartEdit(state: Snapshot) bool {
-        return canEdit(state) and !state.managerBlocking();
+        return canEdit(state) and !state.editorBlocking();
     }
 
     pub fn paletteOperationsAllowed(state: Snapshot) bool {
-        return operationIdle(state) and !state.manager_refreshing and !state.managerBlocking();
+        return operationIdle(state) and !state.editorBlocking();
     }
 
     fn canRunWork(state: Snapshot) bool {
@@ -448,7 +445,7 @@ pub const Policy = struct {
         if (resolveBlocker(state)) |blocker| switch (blocker) {
             .quitting => return .reject,
             .popup_menu => return .busy,
-            .manager_blocking => return .recall_manager,
+            .editor_blocking => return .recall_editor,
             .app_modal => return .recall_modal,
         };
         if (state.reactions_running or reaction_queued) return .reactions_busy;
@@ -461,7 +458,7 @@ pub const Policy = struct {
         if (state.reactions_running) return .present_reaction;
         if (resolveBlocker(state)) |blocker| return switch (blocker) {
             .quitting, .popup_menu => .reject,
-            .manager_blocking => .recall_manager,
+            .editor_blocking => .recall_editor,
             .app_modal => .recall_modal,
         };
         if (state.worker_active or (state.queue_active and !from_shortcut)) return .reject;
@@ -474,10 +471,10 @@ pub const Policy = struct {
         const suspended = state.lifecycle.isQuitting() or
             state.hasPopupMenu() or
             state.handoff_active or
-            (app_modal and !state.shortcut_editor_away);
+            app_modal;
         return .{
             .suspended = suspended,
-            .browser_allowed = needs_browser and !suspended and !app_modal and !state.managerBlocking(),
+            .browser_allowed = needs_browser and !suspended and !app_modal and !state.editorBlocking(),
             .stoppable = !suspended and !app_modal and (state.queue_busy or state.reactions_running or state.worker_active),
         };
     }
@@ -486,7 +483,7 @@ pub const Policy = struct {
         return switch (blocker) {
             .quitting => .reject,
             .popup_menu => popup_decision,
-            .manager_blocking => .recall_manager,
+            .editor_blocking => .recall_editor,
             .app_modal => .recall_modal,
         };
     }
@@ -495,22 +492,18 @@ pub const Policy = struct {
         return !state.lifecycle.isQuitting() and
             !state.handoff_active and
             !state.hasAppModal() and
-            !state.hasManagerConfirmModal() and
+            !state.hasEditorConfirmModal() and
             !state.hasPopupMenu() and
             !state.updating_views and
-            (action == .palette or !state.managerBlocking());
+            (action == .palette or !state.editorBlocking());
     }
 
     pub fn shortcutDispatch(state: Snapshot, action: shortcuts.Action) ShortcutDispatchDecision {
         if (state.lifecycle.isQuitting()) return .reject;
         if (state.hasPopupMenu()) return .reject;
-        // Shortcut editor away-from-foreground takes precedence for palette recall.
-        if (state.hasAppModal() and state.shortcut_editor_away) {
-            return if (action == .palette) .recall_shortcut_editor else .reject;
-        }
         if (resolveBlocker(state)) |blocker| return switch (blocker) {
             .quitting, .popup_menu => .reject,
-            .manager_blocking => if (action == .palette) .recall_manager else .reject,
+            .editor_blocking => if (action == .palette) .recall_editor else .reject,
             .app_modal => if (action == .palette) .recall_modal else .reject,
         };
         if (state.updating_views or state.handoff_active) return .reject;
@@ -531,7 +524,7 @@ pub const Policy = struct {
         if (resolveBlocker(state)) |blocker| switch (blocker) {
             // Active popup menus are explicitly dismissed via `EndMenu()` inside `quit()`.
             .popup_menu => {
-                if (state.managerBlocking()) return .recall_manager;
+                if (state.editorBlocking()) return .recall_editor;
                 if (state.hasAppModal()) return .recall_modal;
             },
             else => return blockerToGate(blocker, .allow),
@@ -605,9 +598,9 @@ test "LoopScope and InteractionCoordinator preserve heterogeneous nested loops c
     tok_modal.end();
     try t.expectEqual(@as(?usize, 0x300), coord.activeModalOwner(0x300));
     try t.expectEqual(@as(?usize, null), coord.activeModalOwner(null));
-    // Single ownership of lifecycle and manager_scope on InteractionCoordinator.
+    // Single ownership of lifecycle and editor_scope on InteractionCoordinator.
     {
-        const mgr_guard = coord.enterManager(.popup_menu, null);
+        const mgr_guard = coord.enterEditor(.popup_menu, null);
         defer mgr_guard.end();
         try t.expect(coord.hasPopupMenu());
     }
@@ -636,7 +629,7 @@ test "InteractionPolicy Cartesian matrix enforces shutdown, modal, popup, and ho
                     const state: Snapshot = .{
                         .lifecycle = lifecycle,
                         .app_scope = LoopScope.fromKind(app_loop),
-                        .manager_scope = LoopScope.fromKind(manager_loop),
+                        .editor_scope = LoopScope.fromKind(manager_loop),
                         .worker_active = busy,
                         .queue_busy = busy,
                         .reactions_running = busy,
@@ -675,7 +668,7 @@ test "InteractionPolicy Cartesian matrix enforces shutdown, modal, popup, and ho
 
                     // Invariant 3: Management confirm_box or modal_dialog (Editor) blocks nested menus, suppresses browser shortcut capture,
                     // and ALWAYS takes precedence over popup menus on quit (never bypassing unsaved edits).
-                    if (state.managerBlocking()) {
+                    if (state.editorBlocking()) {
                         try t.expect(!chat_hook.browser_allowed);
                         try t.expect(!Policy.canStartEdit(state));
                         try t.expect(!Policy.shortcutAllowed(state, .chat_focus));
@@ -683,9 +676,9 @@ test "InteractionPolicy Cartesian matrix enforces shutdown, modal, popup, and ho
                         try t.expect(!Policy.canDrain(state));
                         try t.expect(!Policy.canFinishQuit(state));
                         if (!lifecycle.isQuitting()) {
-                            try t.expectEqual(GateDecision.recall_manager, Policy.quit(state));
+                            try t.expectEqual(GateDecision.recall_editor, Policy.quit(state));
                             if (!state.hasPopupMenu()) {
-                                try t.expectEqual(GateDecision.recall_manager, Policy.menuOpen(state, true));
+                                try t.expectEqual(GateDecision.recall_editor, Policy.menuOpen(state, true));
                             }
                         }
                     } else if (state.hasAppModal() and !lifecycle.isQuitting()) {
@@ -719,21 +712,10 @@ test "InteractionPolicy Cartesian matrix enforces shutdown, modal, popup, and ho
     }
     try t.expectEqual(@as(usize, 160), checked);
 
-    // Shortcut editor away-from-foreground recall exception: suspended becomes false for palette recall while browser remains false.
-    const away_modal: Snapshot = .{
-        .app_scope = LoopScope.fromKind(.modal_dialog),
-        .shortcut_editor_away = true,
-    };
-    const away_hook = Policy.shortcutHook(away_modal, .palette);
-    try t.expect(!away_hook.suspended);
-    try t.expect(!away_hook.browser_allowed);
-    try t.expect(!away_hook.stoppable);
-
-    // V29-13C / V50 / V53: Popup menu + ShortcutDialog (.modal_dialog) overlap preserves BOTH modal and popup flags,
+    // Popup menu + app modal overlap preserves BOTH modal and popup flags,
     // recalls modal on quit, and rejects shortcutDispatch consistently with shortcutHook.
     const overlap: Snapshot = .{
         .app_scope = .{ .popup_menu_depth = 1, .modal_dialog_depth = 1 },
-        .shortcut_editor_away = true,
     };
     try t.expect(overlap.hasPopupMenu());
     try t.expect(overlap.hasAppModal());
@@ -745,25 +727,25 @@ test "InteractionPolicy Cartesian matrix enforces shutdown, modal, popup, and ho
 
     // V29-13C / V53: Popup menu alone blocks palette reveal after failed insert, and modal_dialog gates reactions/drain/restart.
     try t.expect(!Policy.canRevealPaletteAfterInsert(.{ .app_scope = LoopScope.fromKind(.popup_menu) }));
-    try t.expect(!Policy.canRevealPaletteAfterInsert(.{ .manager_scope = LoopScope.fromKind(.popup_menu) }));
+    try t.expect(!Policy.canRevealPaletteAfterInsert(.{ .editor_scope = LoopScope.fromKind(.popup_menu) }));
     try t.expect(Policy.canRevealPaletteAfterInsert(.{}));
     try t.expect(!Policy.canStartPaletteReaction(.{ .updating_buttons = true }));
     try t.expect(Policy.canStartPaletteReaction(.{}));
     try t.expect(!Policy.canAdvanceReactionTimer(.{ .reaction_pending_start = true }));
     try t.expect(!Policy.canAdvanceReactionTimer(.{ .app_scope = LoopScope.fromKind(.popup_menu) }));
     try t.expect(!Policy.canAdvanceReactionTimer(.{ .app_scope = LoopScope.fromKind(.modal_dialog) }));
-    try t.expect(!Policy.canAdvanceReactionTimer(.{ .manager_scope = LoopScope.fromKind(.modal_dialog) }));
+    try t.expect(!Policy.canAdvanceReactionTimer(.{ .editor_scope = LoopScope.fromKind(.modal_dialog) }));
     try t.expect(!Policy.canAdvanceReactionTimer(.{ .worker_active = true }));
     try t.expect(!Policy.canAdvanceReactionTimer(.{ .handoff_active = true }));
     try t.expect(!Policy.canAdvanceReactionTimer(.{ .lifecycle = .quitting }));
     try t.expect(Policy.canAdvanceReactionTimer(.{}));
-    try t.expect(!Policy.canDrain(.{ .manager_scope = LoopScope.fromKind(.modal_dialog) }));
-    try t.expect(Policy.shouldCancelQueueOnBlockedDrain(.{ .manager_scope = LoopScope.fromKind(.modal_dialog) }));
+    try t.expect(!Policy.canDrain(.{ .editor_scope = LoopScope.fromKind(.modal_dialog) }));
+    try t.expect(Policy.shouldCancelQueueOnBlockedDrain(.{ .editor_scope = LoopScope.fromKind(.modal_dialog) }));
     // V45 29A: handoff_active suspends shortcutHook consistently with shortcutDispatch.
     const handoff_hook = Policy.shortcutHook(.{ .handoff_active = true, .reactions_running = true }, .chat_focus);
     try t.expect(handoff_hook.suspended and !handoff_hook.browser_allowed and !handoff_hook.stoppable);
     // V39 23A / V53: Policy.requestRestart surfaces manager/modal recall directly via unified modal_dialog scopes.
-    try t.expectEqual(RestartDecision.recall_manager, Policy.requestRestart(.{ .manager_scope = LoopScope.fromKind(.modal_dialog) }, false));
+    try t.expectEqual(RestartDecision.recall_editor, Policy.requestRestart(.{ .editor_scope = LoopScope.fromKind(.modal_dialog) }, false));
     try t.expectEqual(RestartDecision.recall_modal, Policy.requestRestart(.{ .app_scope = LoopScope.fromKind(.modal_dialog) }, false));
 }
 
@@ -775,17 +757,17 @@ test "V54 M3: ActiveBlockerTable preserves modal_owner across non-LIFO releases"
     try t.expectEqual(@as(?usize, 0x100), coord.activeModalOwner(null));
     try t.expectEqual(@as(u8, 1), coord.app_scope.modal_dialog_depth);
 
-    const inner = coord.enterManager(.confirm_box, 0x200);
+    const inner = coord.enterEditor(.confirm_box, 0x200);
     try t.expectEqual(@as(?usize, 0x100), coord.activeModalOwner(null));
-    try t.expectEqual(@as(u8, 1), coord.manager_scope.confirm_box_depth);
+    try t.expectEqual(@as(u8, 1), coord.editor_scope.confirm_box_depth);
 
     // Non-LIFO release: outer closes while inner confirm_box is still active.
     outer.end();
     try t.expectEqual(@as(u8, 0), coord.app_scope.modal_dialog_depth);
-    try t.expectEqual(@as(u8, 1), coord.manager_scope.confirm_box_depth);
+    try t.expectEqual(@as(u8, 1), coord.editor_scope.confirm_box_depth);
     try t.expectEqual(@as(?usize, 0x200), coord.activeModalOwner(null));
 
     inner.end();
-    try t.expectEqual(@as(u8, 0), coord.manager_scope.confirm_box_depth);
+    try t.expectEqual(@as(u8, 0), coord.editor_scope.confirm_box_depth);
     try t.expectEqual(@as(?usize, null), coord.activeModalOwner(null));
 }

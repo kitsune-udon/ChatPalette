@@ -168,11 +168,11 @@ pub fn updateReactionProgress(app: *App, message: []const u8, phase: feedback.Ph
         const terminal = current_update.phase == .finished;
         if (terminal and current_update.revision != app.reactions.revision) continue;
         const text = current_update.text[0..current_update.len];
-        const status_updated = app.ui.palette.reactionStatus(text);
+        if (text.len != 0) app.ui.palette.status(text);
         if (app.reactions.pending_progress != null or (terminal and current_update.revision != app.reactions.revision)) continue;
         const overlay_updated = app.ui.reaction_progress.update(text, app.keyboard.tracker.bindings, current_update.phase);
         app.reactions.render_at = win.GetTickCount64();
-        last_ok = status_updated and overlay_updated;
+        last_ok = overlay_updated;
     }
     return last_ok;
 }
@@ -208,7 +208,7 @@ pub fn showReactionResult(app: *App, target: win.HWND, result: feedback.Result) 
     app.ui.reaction_progress.openWithPort(app.window, app.host_port, target) catch {
         // Fallback to StatusTip when overlay creation fails so the user still sees the outcome.
         if (app.reactions.revision == revision and !app.isQuitting()) {
-            _ = app.ui.palette.reactionStatus(summary_text);
+            if (summary_text.len != 0) app.ui.palette.status(summary_text);
             app.showStatusTip(summary_text);
         }
         return;
@@ -252,7 +252,7 @@ pub fn saveReactionDefaults(app: *App, options: view.ReactionOptions) !void {
 pub fn launchPaletteReaction(app: *App, origin: Origin, video: operations.VideoId, page_proof: operations.PageToken, options: view.ReactionOptions) void {
     const delay: u64 = 3000;
     const handed_off = app.handoffForeground(origin.target, null);
-    if (!origin.isCurrent(app) or !interaction.Policy.canStartPaletteReaction(app.interactionState(false))) return;
+    if (!origin.isCurrent(app) or !interaction.Policy.canStartPaletteReaction(app.interactionState())) return;
     if (!handed_off) {
         publishReactionResult(app, origin.target, .wrong_window, null);
         return;
@@ -269,8 +269,8 @@ pub fn launchPaletteReaction(app: *App, origin: Origin, video: operations.VideoI
 
 pub fn launchPreparation(app: *App, origin: Origin, video: operations.VideoId, page_proof: operations.PageToken, mode: transport.Mode) void {
     const target = windows.number(origin.target);
-    const handed_off = app.handoffForeground(origin.target, app.ui.manager.window);
-    if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState(false))) return;
+    const handed_off = app.handoffForeground(origin.target, null);
+    if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState())) return;
     if (!handed_off) {
         publishReactionResult(app, origin.target, .wrong_window, null);
         return;
@@ -279,7 +279,7 @@ pub fn launchPreparation(app: *App, origin: Origin, video: operations.VideoId, p
         if (origin.isCurrent(app)) publishReactionResult(app, origin.target, .unavailable, null);
         return;
     };
-    if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState(false))) return;
+    if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState())) return;
     const delay: u32 = if (mode == .reaction_capture) 1000 else 5000;
     app.reactions.generation = app.reactions.generation.next();
     app.reactions.revision +%= 1;
@@ -424,9 +424,9 @@ fn finishReactionWorkerError(app: *App, job: *operations.Reaction, reason: feedb
 }
 
 pub fn paletteReaction(app: *App, options: view.ReactionOptions, save: bool) void {
-    if (!interaction.Policy.canStartPaletteReaction(app.interactionState(false))) return;
+    if (!interaction.Policy.canStartPaletteReaction(app.interactionState())) return;
     if (save) {
-        saveReactionDefaults(app, options) catch return app.ui.palette.settingsError("標準設定を保存できませんでした。");
+        saveReactionDefaults(app, options) catch return app.ui.palette.alert("標準設定を保存できませんでした。");
         return app.ui.palette.settingsStatus("リアクションの標準設定を保存しました。ショートカット実行にも使います。");
     }
     const origin = reactionOrigin(app);
@@ -435,11 +435,11 @@ pub fn paletteReaction(app: *App, options: view.ReactionOptions, save: bool) voi
 }
 
 pub fn startPreparation(app: *App, mode: transport.Mode) void {
-    if (!interaction.Policy.canStartEdit(app.interactionState(false))) return;
+    if (!interaction.Policy.canStartEdit(app.interactionState())) return;
     const origin = reactionOrigin(app);
-    if (origin.foreground != null and origin.foreground == app.ui.manager.window and input.browser(origin.target) == null) {
+    if (origin.foreground != null and origin.foreground == app.ui.palette.window and input.browser(origin.target) == null) {
         const notice = "YouTubeを前面にし、パレットを開いて対象を選んでください。";
-        app.ui.manager.setAlertNotice(notice);
+        app.ui.palette.alert(notice);
         if (origin.isCurrent(app)) publishReactionResult(app, origin.target, .wrong_window, null);
         return;
     }
@@ -447,7 +447,7 @@ pub fn startPreparation(app: *App, mode: transport.Mode) void {
 }
 
 pub fn prepareNow(app: *App) void {
-    if (!interaction.Policy.canAdvanceReactionTimer(app.interactionState(false))) return;
+    if (!interaction.Policy.canAdvanceReactionTimer(app.interactionState())) return;
     const pending = app.reactions.copyPreparation() orelse return;
     if (!app.foreground(pending.target)) return finishPreparation(app, .wrong_window);
     const now = win.GetTickCount64();
@@ -466,7 +466,7 @@ pub fn prepareNow(app: *App) void {
 }
 
 pub fn advanceReaction(app: *App) void {
-    if (!interaction.Policy.canAdvanceReactionTimer(app.interactionState(false))) return;
+    if (!interaction.Policy.canAdvanceReactionTimer(app.interactionState())) return;
     const sending = app.reactions.sendingPtr() orelse return;
     const job = &sending.job;
     if (job.awaiting_worker) return;

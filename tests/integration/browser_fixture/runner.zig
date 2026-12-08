@@ -558,6 +558,11 @@ pub const Runner = struct {
             break :retry try self.app.waitWindow(ui_contract.palette_class, true, 3500);
         };
         try self.foregroundPalette(palette);
+        if (button_id == @intFromEnum(ui_contract.PaletteId.reaction_menu)) {
+            const rx_tab = w.GetDlgItem(palette, @intFromEnum(ui_contract.PaletteId.tab_reaction));
+            if (driver.windowPid(rx_tab) != self.app.pid or w.GetAncestor(rx_tab, w.GA_ROOT) != palette) return error.FixtureWindowOwnership;
+            try self.app.post(rx_tab, driver.wide("Button"), w.BM_CLICK, 0, 0);
+        }
         const button = w.GetDlgItem(palette, button_id);
         if (driver.windowPid(button) != self.app.pid or w.GetAncestor(button, w.GA_ROOT) != palette) return error.FixtureWindowOwnership;
         try self.app.post(button, driver.wide("Button"), w.BM_CLICK, 0, 0);

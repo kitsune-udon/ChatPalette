@@ -3,7 +3,7 @@ const std = @import("std");
 const windows = @import("desktop_win");
 const win = windows.api;
 const input = @import("input.zig");
-const management = @import("management.zig");
+const palette_library = @import("palette_library.zig");
 const messages = @import("messages.zig");
 const app_state = @import("app_state.zig");
 const app_ui = @import("app_ui.zig");
@@ -79,7 +79,7 @@ pub fn handleDetectDone(app: *App, job: *DetectJob, outcome: app_state.Validated
             .ok => |resolved| {
                 const selected = app_ui.selectDetectedProfile(app, resolved.channel, .deferred);
                 status_msg = if (selected.profile == null)
-                    "配信者が未連携です。管理からチャンネルを連携できます。"
+                    "配信者が未連携です。「配信者…」からチャンネルを連携できます。"
                 else
                     "";
             },
@@ -129,16 +129,16 @@ pub fn handleDetectDone(app: *App, job: *DetectJob, outcome: app_state.Validated
 }
 
 const ChannelResolveRequest = union(enum) {
-    lookup: struct { origin_scope: []const u8, return_to_palette: bool },
+    lookup: []const u8,
     verify: struct { editor_window: win.HWND, editor_generation: u64, target_id: []const u8, display_name: []const u8 },
 };
 
 fn reportChannelStartFailure(app: *App, is_lookup: bool, err: anyerror) void {
-    if (app.ui.manager.window == null) return;
+    if (app.ui.palette.window == null) return;
     if (is_lookup) {
-        app.ui.manager.failChannelLookup(err);
+        app.ui.palette.failChannelLookup(err);
     } else {
-        app.ui.manager.showError(err);
+        app.ui.palette.showLibraryError(err);
     }
 }
 
@@ -161,12 +161,11 @@ fn startChannelResolve(app: *App, req: ChannelResolveRequest) bool {
     }
     var job: ResolveChannelJob = .{
         .purpose = switch (req) {
-            .lookup => |l| .{ .open_dialog = .{
-                .origin_scope = allocator.dupe(u8, l.origin_scope) catch {
+            .lookup => |origin_scope| .{ .open_dialog = .{
+                .origin_scope = allocator.dupe(u8, origin_scope) catch {
                     reportChannelStartFailure(app, is_lookup, error.OutOfMemory);
                     return false;
                 },
-                .return_to_palette = l.return_to_palette,
             } },
             .verify => |v| blk: {
                 const owned_target = allocator.dupe(u8, v.target_id) catch {
@@ -191,9 +190,9 @@ fn startChannelResolve(app: *App, req: ChannelResolveRequest) bool {
             .foreground = app.foregroundWindow(),
             .generation = app.queue.generation,
         },
-        .manager_window = app.ui.manager.window,
+        .palette_window = app.ui.palette.window,
         .editor_generation = switch (req) {
-            .lookup => app.ui.manager.dialog.lifecycle.generation,
+            .lookup => app.ui.palette.editorGeneration(),
             .verify => |v| v.editor_generation,
         },
     };
@@ -202,15 +201,12 @@ fn startChannelResolve(app: *App, req: ChannelResolveRequest) bool {
         reportChannelStartFailure(app, is_lookup, if (failure == error.WorkerBusy) error.ChannelLookupStale else error.ChannelLookupCommunication);
         return false;
     };
-    if (is_lookup and app.ui.manager.window != null) app.ui.manager.setNotice(management.Management.channel_lookup_notice);
+    if (is_lookup and app.ui.palette.window != null) app.ui.palette.setChannelLookupNotice();
     return true;
 }
 
-pub fn startChannelLookup(app: *App, origin_scope: []const u8, return_to_palette: bool) void {
-    _ = startChannelResolve(app, .{ .lookup = .{
-        .origin_scope = origin_scope,
-        .return_to_palette = return_to_palette,
-    } });
+pub fn startChannelLookup(app: *App, origin_scope: []const u8) void {
+    _ = startChannelResolve(app, .{ .lookup = origin_scope });
 }
 
 pub fn startChannelVerifyForSave(
@@ -228,29 +224,29 @@ pub fn startChannelVerifyForSave(
     } });
 }
 
-fn deliverChannelOutcome(app: *App, job: *const ResolveChannelJob, outcome: anyerror!*const management.ChannelRequest) void {
+fn deliverChannelOutcome(app: *App, job: *const ResolveChannelJob, outcome: anyerror!*const palette_library.ChannelRequest) void {
     switch (job.purpose) {
         .open_dialog => |open| {
             const req = outcome catch |err| {
                 if (err == error.ChannelLookupStale) {
-                    app.ui.manager.clearChannelLookupNotice();
+                    app.ui.palette.clearChannelLookupNotice();
                 } else {
-                    app.ui.manager.failChannelLookup(err);
+                    app.ui.palette.failChannelLookup(err);
                 }
                 return;
             };
-            app.ui.manager.openResolvedLink(open.origin_scope, req, open.return_to_palette);
+            app.ui.palette.openResolvedLink(open.origin_scope, req);
         },
         .verify_for_save => |save| {
-            app.ui.manager.dialog.finishAsyncLinkSave(save.editor_window, job.editor_generation, save.target_id, save.display_name, outcome);
+            app.ui.palette.finishAsyncLinkSave(save.editor_window, job.editor_generation, save.target_id, save.display_name, outcome);
         },
     }
 }
 
 pub fn handleResolveChannelDone(app: *App, job: *ResolveChannelJob, outcome: app_state.ValidatedOutcome) void {
     const current_ok = app.channelLookupCurrent(job.lookup_origin) and
-        app.ui.manager.window == job.manager_window and
-        app.ui.manager.dialog.lifecycle.generation == job.editor_generation;
+        app.ui.palette.window == job.palette_window and
+        app.ui.palette.editorGeneration() == job.editor_generation;
     const classified = outcome.classifyResolve();
     if (!current_ok) {
         deliverChannelOutcome(app, job, error.ChannelLookupStale);
@@ -261,7 +257,7 @@ pub fn handleResolveChannelDone(app: *App, job: *ResolveChannelJob, outcome: app
         .failed => |fail| deliverChannelOutcome(app, job, fail.channel_error),
         .ok => |resolved| {
             // Borrow directly from `reply` until `defer reply.deinit()` runs after synchronous delivery.
-            const req: management.ChannelRequest = .{
+            const req: palette_library.ChannelRequest = .{
                 .author = resolved.author,
                 .channel = resolved.channel,
                 .target = windows.number(job.lookup_origin.target),

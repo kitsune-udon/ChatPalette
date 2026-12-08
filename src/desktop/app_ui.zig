@@ -7,7 +7,8 @@ const storage = @import("storage");
 const interaction = @import("desktop_core").interaction_state;
 const input = @import("input.zig");
 const shortcuts = @import("shortcuts.zig");
-const management = @import("management.zig");
+const palette_library = @import("palette_library.zig");
+const messages = @import("messages.zig");
 const app_state = @import("app_state.zig");
 const App = app_state.App;
 
@@ -15,22 +16,14 @@ const App = app_state.App;
 // Context Menus
 // ============================================================================
 
-pub const MenuSource = enum { tray, palette, management };
+pub const MenuSource = enum { tray, palette };
 
 pub fn buildContextMenu(source: MenuSource) ?win.HMENU {
     const menu = win.CreatePopupMenu() orelse return null;
     if (source == .tray) {
         _ = win.AppendMenuW(menu, win.MF_STRING, ui_contract.menu_open, windows.wide("ChatPaletteを開く"));
-        _ = win.AppendMenuW(menu, win.MF_STRING, ui_contract.menu_manage, windows.wide("弾幕を管理…"));
         _ = win.AppendMenuW(menu, win.MF_SEPARATOR, 0, null);
     }
-    _ = win.AppendMenuW(menu, win.MF_STRING, ui_contract.menu_keys, windows.wide("ショートカットを管理…"));
-    if (source != .palette) {
-        _ = win.AppendMenuW(menu, win.MF_SEPARATOR, 0, null);
-        _ = win.AppendMenuW(menu, win.MF_STRING, ui_contract.menu_capture, windows.wide("リアクション：① ボタンを登録…"));
-        _ = win.AppendMenuW(menu, win.MF_STRING, ui_contract.menu_check, windows.wide("リアクション：② 送らずに確認"));
-    }
-    _ = win.AppendMenuW(menu, win.MF_SEPARATOR, 0, null);
     _ = win.AppendMenuW(menu, win.MF_STRING, ui_contract.menu_import, windows.wide("ユーザーデータをインポート…"));
     _ = win.AppendMenuW(menu, win.MF_STRING, ui_contract.menu_export, windows.wide("ユーザーデータをエクスポート…"));
     _ = win.AppendMenuW(menu, win.MF_SEPARATOR, 0, null);
@@ -59,11 +52,11 @@ pub fn chooseReactionMenu(parent: win.HWND, anchor: win.HWND) u16 {
 
 pub fn presentExisting(app: *App) void {
     if (!app.startup_ready) return;
-    switch (interaction.Policy.presentExisting(app.interactionState(false))) {
+    switch (interaction.Policy.presentExisting(app.interactionState())) {
         .reject => return,
         .busy_notice => return app.announceBusyRecall(),
-        .recall_manager => {
-            if (app.ui.manager.activeDialogWindow()) |editor| windows.recallOwnedWindow(editor) else app.ui.manager.show();
+        .recall_editor => {
+            if (app.ui.palette.activeEditorWindow()) |editor| windows.recallOwnedWindow(editor) else app.ui.palette.show();
             return;
         },
         .recall_modal => {
@@ -82,70 +75,23 @@ pub fn presentExisting(app: *App) void {
 
 pub fn ensurePalette(app: *App) bool {
     if (app.ui.palette.window == null) {
-        app.ui.palette.open() catch {
+        var reg_buf: [192]u8 = undefined;
+        app.ui.palette.openAndHydrate(.{
+            .host_port = app.host_port,
+            .db = app.db,
+            .snapshot = &app.snapshot,
+            .effective_profile_id = app.effectiveProfileId(),
+            .registration_label = app.registrationLabel(input.browser(app.target), &reg_buf),
+            .operations_allowed = app.paletteOperationsAllowed(),
+            .stop_active = app.reactionButtonsActive(),
+        }) catch {
             app.ui.palette.close();
             app.reportText("パレットを開けませんでした。");
             return false;
         };
-        app.ui.palette.shell.host_port = app.host_port;
-        app.ui.palette.refreshSnapshot(&app.snapshot, app.effectiveProfileId());
-        app.ui.palette.resetReaction(app.snapshot.data.preferences);
-        app.refreshRegistrationStatus();
-        app.ui.palette.operationButtons(app.paletteOperationsAllowed(), app.reactionButtonsActive());
         app.refreshTray();
     }
     return true;
-}
-
-pub fn ensureManagement(app: *App) bool {
-    if (app.ui.manager.window == null) {
-        app.ui.manager.create(app.db, &app.snapshot) catch {
-            app.ui.manager.close();
-            app.reportText("管理画面を開けませんでした。");
-            return false;
-        };
-        app.ui.manager.shell.host_port = app.host_port;
-    }
-    return true;
-}
-
-pub fn openManagement(app: *App, from_palette: bool) void {
-    const first_display = app.ui.manager.window == null;
-    if (!app.canEdit() or !ensureManagement(app)) return;
-    if (app.ui.manager.isEditing()) return showManagementAndHidePalette(app);
-    if (from_palette) {
-        const lost_automatic_target = app.snapshot.data.preferences.auto_mode and input.browser(app.target) == null;
-        const row = if (app.ui.palette.selectedRow()) |selected|
-            if (lost_automatic_target and selected.profile_id.len != 0) null else selected
-        else
-            null;
-        app.ui.manager.selectForEditing(
-            if (row) |value| value.profile_id else if (lost_automatic_target) "" else app.effectiveProfileId(),
-            if (row) |value| value.item.id else "",
-        ) catch return app.reportText("編集する弾幕を選択できませんでした。");
-        if (lost_automatic_target) {
-            app.setDetectedProfileActive(false);
-            app.ui.palette.deferHiddenRefreshSnapshot(&app.snapshot, app.effectiveProfileId());
-            app.refreshTray();
-        }
-    } else if (first_display and app.snapshot.data.shared_items.len != 0) {
-        app.ui.manager.selectForEditing("", app.snapshot.data.shared_items[0].id) catch
-            return app.reportText("編集する弾幕を選択できませんでした。");
-    }
-    showManagementAndHidePalette(app);
-}
-
-pub fn linkFromPalette(app: *App) void {
-    if (!app.canEdit() or !ensureManagement(app)) return;
-    const editing = app.ui.manager.isEditing();
-    showManagementAndHidePalette(app);
-    if (!editing) app.ui.manager.linkFromPalette();
-}
-
-/// Presents Management and hides Palette so only one library screen stays visible.
-fn showManagementAndHidePalette(app: *App) void {
-    app.ui.manager.show();
-    if (app.ui.palette.window != null) _ = win.ShowWindow(app.ui.palette.window, win.SW_HIDE);
 }
 
 // ============================================================================
@@ -206,20 +152,20 @@ pub fn selectDetectedProfile(app: *App, channel: []const u8, update: enum { imme
 
 pub fn saveFailure(app: *App, parent: win.HWND, failure: anyerror) void {
     if (app.isQuitting()) return;
-    _ = app.showMessageBox(parent, @errorName(failure), windows.wide("操作に失敗しました"), win.MB_ICONERROR);
+    _ = app.showMessageBox(parent, messages.operationFailureReason(failure), windows.wide("操作に失敗しました"), win.MB_ICONERROR);
 }
 
-pub fn saveShortcutDraft(app: *App, dialog: win.HWND, keys: [storage.action_count][]const u8) bool {
+pub fn saveShortcutDraft(app: *App, _: win.HWND, keys: [storage.action_count][]const u8) bool {
     if (app.isQuitting()) return false;
     var next = app.snapshot.data.preferences;
     next.shortcut_keys = keys;
     writePreferences(app, next) catch |failure| {
-        saveFailure(app, dialog, failure);
+        app.ui.palette.alert(messages.operationFailureReason(failure));
         return false;
     };
-    app.ui.manager.refresh();
-    if (management.savedViewWarning(app.ui.manager.refreshFailed(), app.ui.palette.hasRefreshFailure())) |notice|
-        _ = app.showMessageBox(dialog, notice, windows.wide("ショートカットを管理"), win.MB_ICONWARNING);
+    app.ui.palette.alert("");
+    if (palette_library.savedViewWarning(app.ui.palette.hasRefreshFailure())) |notice|
+        app.ui.palette.setRefreshWarning(notice);
     return true;
 }
 
@@ -240,13 +186,12 @@ fn finishImportedSnapshot(app: *App, incoming: storage.Snapshot, bindings: short
     const prev_batch = app.beginPaletteRefreshBatch();
     app.setDetectedProfileActive(false);
     app.ui.palette.resetSearch();
-    app.ui.manager.resetSelection();
     app.libraryChanged();
     app.ui.palette.resetReaction(app.snapshot.data.preferences);
+    app.ui.palette.resetShortcutsFromPreferences(app.snapshot.data.preferences);
     app.refreshRegistrationStatus();
     app.endPaletteRefreshBatch(prev_batch);
-    app.ui.manager.refresh();
-    const outcome = management.savedViewWarning(app.ui.manager.refreshFailed(), app.ui.palette.hasRefreshFailure()) orelse
+    const outcome = palette_library.savedViewWarning(app.ui.palette.hasRefreshFailure()) orelse
         if (sync_ok) "ユーザーデータを取り込みました。" else "ユーザーデータを取り込みました（登録情報は次回操作時に再同期します）。";
     app.reportText(outcome);
     return outcome;

@@ -15,7 +15,8 @@ const harness = @import("harness.zig");
 const test_abi = @import("test_win_abi.zig");
 const tracing = @import("clean_install_trace.zig");
 const Owned = tracing.Owned;
-const ManagementId = ui_contract.ManagementId;
+const PaletteId = ui_contract.PaletteId;
+const EditorId = ui_contract.EditorId;
 const JobPids = test_abi.JobPids;
 
 const allocator = windows.heap;
@@ -102,7 +103,7 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, expected_sha: []c
     defer trace.deinit();
     const first = try trace.start();
     const host = try harness.waitWindowWatched(ui_contract.instance_class, title, first.pid, first.handle);
-    _ = try harness.waitWindowWatched(ui_contract.palette_class, null, first.pid, first.handle);
+    const palette = try harness.waitWindowWatched(ui_contract.palette_class, null, first.pid, first.handle);
     const first_slot = try observe(scratch, observations, report, "first-desktop", first, desktop_job, exe, windows_root);
     const db_path = try std.fs.path.join(scratch, &.{ installed, "data", "settings.json" });
     const created = try directory.statFile("data/settings.json");
@@ -110,30 +111,29 @@ fn exercise(scratch: std.mem.Allocator, installed: []const u8, expected_sha: []c
     try requireItems(db_path, false);
     report.initial_database_created = true;
 
-    const manager = try harness.management(host, first.pid);
-    try harness.click(manager, @intFromEnum(ManagementId.add));
+    _ = host;
+    try harness.click(palette, @intFromEnum(PaletteId.add_item));
     const editor = try harness.waitWindowWatched(ui_contract.management_editor_class, null, first.pid, first.handle);
-    try harness.setText(try harness.control(editor, @intFromEnum(ManagementId.name)), item_name);
-    try harness.setText(try harness.control(editor, @intFromEnum(ManagementId.body)), item_text);
+    try harness.setText(try harness.control(editor, @intFromEnum(EditorId.name)), item_name);
+    try harness.setText(try harness.control(editor, @intFromEnum(EditorId.body)), item_text);
     try harness.click(editor, win.IDOK);
     try harness.waitClosedWatched(editor, first.pid, first.handle);
-    try countManagementRows(manager, 1);
+    try countPaletteRows(palette, 1);
     try requireItems(db_path, true);
     report.saved_using_management = true;
     report.database_sha256_after_save = files.hex(try files.readDigest(directory, "data/settings.json"));
 
-    try menuExit(manager, first, "アプリを再起動");
+    try menuExit(palette, first, "アプリを再起動");
     observations.items[first_slot].exit_code = try harness.waitExitCode(first.handle, harness.step_timeout_ms, 0);
 
     const replacement = try harness.waitWindow(ui_contract.instance_class, title, null);
     const restarted = try openProcess(replacement);
     defer _ = core.CloseHandle(restarted.handle);
     if (first.pid == restarted.pid) return error.RestartReusedOriginalProcess;
-    _ = try harness.waitWindowWatched(ui_contract.palette_class, null, restarted.pid, restarted.handle);
+    const reopened = try harness.waitWindowWatched(ui_contract.palette_class, null, restarted.pid, restarted.handle);
     const restarted_slot = try observe(scratch, observations, report, "restarted-desktop", restarted, desktop_job, exe, windows_root);
     report.restart_used_same_executable = true;
-    const reopened = try harness.management(replacement, restarted.pid);
-    try countManagementRows(reopened, 1);
+    try countPaletteRows(reopened, 1);
     try requireItems(db_path, true);
     try menuExit(reopened, restarted, "終了");
     observations.items[restarted_slot].exit_code = try harness.waitExitCode(restarted.handle, harness.step_timeout_ms, 0);
@@ -355,12 +355,12 @@ fn probeWorker(scratch: std.mem.Allocator, report: *Report) !void {
     report.worker_reply_state = "unavailable";
 }
 
-fn countManagementRows(manager: win.HWND, expected: win.LRESULT) !void {
-    if ((try harness.message(try harness.control(manager, @intFromEnum(ManagementId.list)), win.LVM_GETITEMCOUNT, 0, 0)) != expected) return error.UnexpectedManagementRowCount;
+fn countPaletteRows(palette: win.HWND, expected: win.LRESULT) !void {
+    if ((try harness.message(try harness.control(palette, @intFromEnum(PaletteId.list)), win.LVM_GETITEMCOUNT, 0, 0)) != expected) return error.UnexpectedManagementRowCount;
 }
 
 const MenuAction = struct {
-    manager: win.HWND,
+    palette: win.HWND,
     pid: u32,
     label: []const u8,
     failed: std.atomic.Value(bool) = .init(false),
@@ -380,9 +380,9 @@ const MenuAction = struct {
         var attempt: usize = 0;
         var last_err: anyerror = error.MenuItemNotInvokable;
         while (attempt < 3) : (attempt += 1) {
-            if (harness.windowPid(self.manager) != self.pid) return error.CannotOpenProductMenu;
-            try harness.activateOwnedWindow(self.manager, self.pid, 2000);
-            const support_btn = try harness.control(self.manager, @intFromEnum(ManagementId.support));
+            if (harness.windowPid(self.palette) != self.pid) return error.CannotOpenProductMenu;
+            try harness.activateOwnedWindow(self.palette, self.pid, 2000);
+            const support_btn = try harness.control(self.palette, @intFromEnum(PaletteId.support));
             if (harness.windowPid(support_btn) != self.pid or win.PostMessageW(support_btn, win.BM_CLICK, 0, 0) == 0)
                 return error.CannotOpenProductMenu;
             const popup = harness.waitWindow(windows.wide("#32768"), null, self.pid) catch |err| {
@@ -418,8 +418,8 @@ const MenuAction = struct {
     }
 };
 
-fn menuExit(manager: win.HWND, instance: Owned, label: []const u8) !void {
-    var action: MenuAction = .{ .manager = manager, .pid = instance.pid, .label = label };
+fn menuExit(palette: win.HWND, instance: Owned, label: []const u8) !void {
+    var action: MenuAction = .{ .palette = palette, .pid = instance.pid, .label = label };
     const thread = try std.Thread.spawn(.{}, MenuAction.run, .{&action});
     const exited = harness.SupervisedProcess.init(instance.pid, instance.handle).waitExitOrAbort(harness.step_timeout_ms, harness.default_poll_ms, &action.failed);
     thread.join();

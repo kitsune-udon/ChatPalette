@@ -7,8 +7,6 @@ const shortcuts = @import("shortcuts.zig");
 const instance = @import("instance.zig");
 const storage = @import("storage");
 const view = @import("palette.zig");
-const management = @import("management.zig");
-const support = @import("support.zig");
 const transport = @import("worker_host.zig");
 const interaction = @import("desktop_core").interaction_state;
 const ui_contract = @import("ui_contract");
@@ -42,8 +40,6 @@ const timer_status_tip = app_state.timer_status_tip;
 pub const menu_open = ui_contract.menu_open;
 pub const menu_quit = ui_contract.menu_quit;
 pub const menu_restart = ui_contract.menu_restart;
-pub const menu_manage = ui_contract.menu_manage;
-pub const menu_keys = ui_contract.menu_keys;
 pub const menu_import = ui_contract.menu_import;
 pub const menu_export = ui_contract.menu_export;
 pub const menu_capture = ui_contract.menu_capture;
@@ -172,7 +168,7 @@ fn runResident(mode: Startup, dir: []const u8, window_name: [:0]const u16) !bool
 /// timer) only when policy allows; otherwise cancels both the waitable handle and the backup `WM_TIMER`
 /// while blocked, and `reconcileRuntimeState` explicitly resumes reaction timers once unblocked.
 fn dispatchReactionTimer(app: *App, matched: ?app_state.ReactionTimer.Kind) void {
-    if (!interaction.Policy.canAdvanceReactionTimer(app.interactionState(false))) {
+    if (!interaction.Policy.canAdvanceReactionTimer(app.interactionState())) {
         app.reactions.timer.cancel(app.window);
         return;
     }
@@ -224,7 +220,7 @@ pub fn readSettings(path: []const u8) !Settings {
 // ============================================================================
 
 pub fn drain(app: *App) void {
-    const state = app.interactionState(false);
+    const state = app.interactionState();
     if (!interaction.Policy.canDrain(state)) {
         if (interaction.Policy.shouldCancelQueueOnBlockedDrain(state)) {
             if (!app.queue.active and app.queue.pending.items.len != 0) app.queue.cancel();
@@ -269,7 +265,6 @@ pub fn drain(app: *App) void {
 pub fn finishShowAfterDetectWithStatus(
     app: *App,
     target_source: *app_state.PaletteTarget,
-    returning_from: win.HWND,
     initial_status: ?[]const u8,
     defer_button_sync: bool,
 ) void {
@@ -278,7 +273,6 @@ pub fn finishShowAfterDetectWithStatus(
         target_source.finishShortcut(false);
         return app_state.reconcileRuntimeState(app, false);
     }
-    if (returning_from != null and (app.ui.manager.window != returning_from or app.ui.manager.isEditing())) return;
     const existed = app.ui.palette.window != null;
     if (!app_ui.ensurePalette(app)) return;
     if (initial_status) |status_text| {
@@ -295,15 +289,12 @@ pub fn finishShowAfterDetectWithStatus(
     target_source.finishShortcut(true);
     if (!defer_button_sync) app_state.syncOperationButtons(app);
     app.ui.palette.show();
-    if (returning_from != null and app.ui.manager.window == returning_from and
-        !app.ui.manager.isEditing() and win.IsWindowVisible(app.ui.palette.window) != 0)
-        _ = win.ShowWindow(returning_from, win.SW_HIDE);
 }
 
 pub fn show(app: *App, target_source_in: app_state.PaletteTarget) void {
     var target_source = target_source_in;
     defer target_source.deinit();
-    const snap = app.interactionState(false);
+    const snap = app.interactionState();
     if (target_source == .shortcut) {
         const command = target_source.shortcut.command;
         if (!app.commandCurrent(command) or command.library != app.library_revision) return;
@@ -314,8 +305,8 @@ pub fn show(app: *App, target_source_in: app_state.PaletteTarget) void {
             if (target_source == .active_window or target_source == .tray) app.recallActiveModal();
             return;
         },
-        .recall_manager => {
-            app.ui.manager.show();
+        .recall_editor => {
+            app.ui.palette.show();
             return;
         },
         .present_reaction => {
@@ -324,8 +315,6 @@ pub fn show(app: *App, target_source_in: app_state.PaletteTarget) void {
         },
         .allow => {},
     }
-    const returning_from = if (target_source == .previous_target) app.ui.manager.window else null;
-    if (returning_from != null and app.updatingViews()) return;
     const active_window = app.foregroundWindow();
     if (target_source == .tray) {
         if (input.browser(active_window) != null) {
@@ -364,7 +353,7 @@ pub fn show(app: *App, target_source_in: app_state.PaletteTarget) void {
     // rebuild its list twice; insert still fail-closes via channel re-verification.
     if (!need_detect) app.setDetectedProfileActive(false);
     // Always present Palette immediately while OS foreground activation permission (WM_HOTKEY / tray) is active.
-    finishShowAfterDetectWithStatus(app, &target_source, returning_from, initial_status, need_detect);
+    finishShowAfterDetectWithStatus(app, &target_source, initial_status, need_detect);
     if (need_detect and !app.isQuitting() and app.ui.palette.window != null) {
         var detect_job: app_state.DetectJob = .{
             .source = .show,
@@ -391,36 +380,47 @@ pub fn show(app: *App, target_source_in: app_state.PaletteTarget) void {
 }
 
 /// Recalls the editor or modal blocking a restart/quit and explains what must close first.
-fn reportBlockedExit(app: *App, blocker: enum { manager, modal }, restarting: bool) void {
+fn reportBlockedExit(app: *App, blocker: enum { manager, modal, shortcuts }, restarting: bool) void {
     switch (blocker) {
-        .manager => app.ui.manager.show(),
+        .manager => app.ui.palette.show(),
         .modal => app.recallActiveModal(),
+        .shortcuts => {
+            if (app.ui.palette.window != null) {
+                app.ui.palette.setActiveTab(.shortcuts);
+                app.ui.palette.show();
+            }
+        },
     }
     app.reportText(switch (blocker) {
         .manager => if (restarting) "編集中の内容を保存または破棄してから再起動してください。" else "編集中の内容を保存または破棄してから終了してください。",
         .modal => if (restarting) "開いている画面を閉じてから再起動してください。" else "開いている画面を閉じてから終了してください。",
+        .shortcuts => if (restarting) "未保存のキー変更を保存または破棄してから再起動してください。" else "未保存のキー変更を保存または破棄してから終了してください。",
     });
 }
 
 pub fn requestRestart(app: *App) void {
-    switch (interaction.Policy.requestRestart(app.interactionState(false), app.queue.hasQueuedReaction())) {
+    switch (interaction.Policy.requestRestart(app.interactionState(), app.queue.hasQueuedReaction())) {
         .reject => return,
         .updating_views => return app.notify("一覧を更新しています。完了後にもう一度操作してください。"),
-        .recall_manager => return reportBlockedExit(app, .manager, true),
+        .recall_editor => return reportBlockedExit(app, .manager, true),
         .recall_modal => return reportBlockedExit(app, .modal, true),
         .reactions_busy => return app.notify("リアクション処理中です。停止してから押してください。"),
         .busy => return app.notify("前の処理を確認中です。完了後にもう一度押してください。"),
-        .allow => quit(app, true),
+        .allow => {
+            if (app.ui.palette.hasUnsavedShortcuts()) return reportBlockedExit(app, .shortcuts, true);
+            quit(app, true);
+        },
     }
 }
 
 pub fn quit(app: *App, restarting: bool) void {
-    switch (interaction.Policy.quit(app.interactionState(false))) {
+    switch (interaction.Policy.quit(app.interactionState())) {
         .reject, .busy_notice => return,
-        .recall_manager => return reportBlockedExit(app, .manager, restarting),
+        .recall_editor => return reportBlockedExit(app, .manager, restarting),
         .recall_modal => return reportBlockedExit(app, .modal, restarting),
         .allow => {},
     }
+    if (app.ui.palette.hasUnsavedShortcuts()) return reportBlockedExit(app, .shortcuts, restarting);
     app.coordinator.setLifecycle(if (restarting) .restarting else .quitting);
     if (app.coordinator.hasPopupMenu()) _ = win.EndMenu();
     app_reaction.stop(app);
@@ -511,39 +511,26 @@ fn dispatchHostCommand(ctx: *anyopaque, command: host_bridge.HostCommand) void {
     switch (command) {
         .palette_insert => |index| app_input.insertFromPalette(app, index),
         .palette_stop => app_reaction.stop(app),
-        .palette_manage => app_ui.openManagement(app, true),
-        .palette_link => app_ui.linkFromPalette(app),
         .palette_support => |anchor| contextMenu(app, .palette, anchor),
         .palette_reaction_menu => |anchor| reactionMenu(app, anchor),
         .palette_mode => |automatic| app_channel.changeMode(app, automatic),
         .palette_profile => |index| app_ui.changeProfile(app, index),
         .palette_reaction => |rx| app_reaction.paletteReaction(app, rx.choice, rx.save_defaults),
-        .management_back => show(app, .previous_target),
-        .management_support => |anchor| contextMenu(app, .management, anchor),
-        .management_shortcuts => dialogCommand(app, menu_keys),
-        .management_start_channel_lookup => |lookup| app_channel.startChannelLookup(app, lookup.origin, lookup.return_to_palette),
-        .management_popup => |entering| app.notifyManagerPopup(entering),
-        .management_editor_state => |st| {
-            if (st.open) {
-                app.acquireManagerEditorModal(st.owner);
+        .palette_key_capture => |active| {
+            if (active) {
+                app.keyboard.suspendHotkeyForEditor();
             } else {
-                app.releaseManagerEditorModal();
-                app.onBlockerReleased(.queued);
+                app.keyboard.resumeHotkeyAfterEditor();
             }
         },
-        .shortcut_opened => |owner| app.acquireShortcutModal(owner),
-        .shortcut_closed => {
-            app.releaseShortcutModal();
-            app.keyboard.resumeHotkeyAfterEditor();
-            app.onBlockerReleased(.immediate);
-        },
-        .shortcut_parent_restore_failed => |parent| {
-            if (parent != null and win.IsWindow(parent) != 0) {
-                if (!app.isModal()) {
-                    _ = win.EnableWindow(parent, 1);
-                    if (win.IsWindowEnabled(parent) != 0) return;
-                }
-                app.shortcut_parent_restore = parent;
+        .library_start_channel_lookup => |origin| app_channel.startChannelLookup(app, origin),
+        .library_popup => |entering| app.notifyLibraryPopup(entering),
+        .library_editor_state => |st| {
+            if (st.open) {
+                app.acquireLibraryEditorModal(st.owner);
+            } else {
+                app.releaseLibraryEditorModal();
+                app.onBlockerReleased(.queued);
             }
         },
         .post_event => |ev| app.postHostEvent(ev),
@@ -554,19 +541,19 @@ fn dispatchHostCommand(ctx: *anyopaque, command: host_bridge.HostCommand) void {
 fn dispatchHostQuery(ctx: *anyopaque, query: host_bridge.HostQuery) bool {
     const app: *App = @ptrCast(@alignCast(ctx));
     return switch (query) {
-        .management_changed => blk: {
+        .library_changed => blk: {
             app.libraryChanged();
             break :blk app.ui.palette.hasRefreshFailure();
         },
-        .management_edit_allowed => interaction.Policy.canEdit(app.interactionState(false)),
-        .management_start_channel_verify => |verify| app_channel.startChannelVerifyForSave(
+        .library_edit_allowed => interaction.Policy.canEdit(app.interactionState()),
+        .library_start_channel_verify => |verify| app_channel.startChannelVerifyForSave(
             app,
             verify.editor_window,
             verify.editor_generation,
             verify.target_id,
             verify.display_name,
         ),
-        .management_confirm => |c| app.confirmManagementDialog(c.parent, c.text, c.title, c.flags),
+        .library_confirm => |c| app.confirmLibraryDialog(c.parent, c.text, c.title, c.flags),
         .shortcut_save => |draft| app_ui.saveShortcutDraft(app, draft.dialog, draft.keys),
         .shortcut_confirm => |c| app.confirmDialog(c.parent, c.text, c.title, c.flags),
     };
@@ -587,7 +574,7 @@ pub fn attachHost(app: *App) !void {
     app.host_port = port;
     app.resume_reaction_fn = app_reaction.resumeReactionTimersAfterPopup;
     app.ui.palette.shell.host_port = port;
-    app.ui.manager.shell.host_port = port;
+    app.ui.palette.attachStorage(app.db, &app.snapshot);
     app.keyboard.user_data = app;
     app.keyboard.context = keyboardContext;
     app.keyboard.enqueue = shortcut;
@@ -637,10 +624,10 @@ fn finishPopupMenu(app: *App, command: u16) void {
 }
 
 pub fn contextMenu(app: *App, source: MenuSource, anchor: win.HWND) void {
-    switch (interaction.Policy.menuOpen(app.interactionState(false), source == .tray)) {
+    switch (interaction.Policy.menuOpen(app.interactionState(), source == .tray)) {
         .allow => {},
-        .recall_manager => {
-            app.ui.manager.show();
+        .recall_editor => {
+            app.ui.palette.show();
             return;
         },
         .recall_modal => {
@@ -660,7 +647,7 @@ pub fn contextMenu(app: *App, source: MenuSource, anchor: win.HWND) void {
 }
 
 pub fn reactionMenu(app: *App, anchor: win.HWND) void {
-    if (interaction.Policy.menuOpen(app.interactionState(false), false) != .allow) return;
+    if (interaction.Policy.menuOpen(app.interactionState(), false) != .allow) return;
     const command = blk: {
         const guard = app.coordinator.enter(.popup_menu, null);
         defer guard.end();
@@ -675,8 +662,7 @@ pub fn menuCommand(app: *App, command: u16) void {
         menu_open => show(app, .tray),
         menu_quit => quit(app, false),
         menu_restart => requestRestart(app),
-        menu_manage => app_ui.openManagement(app, false),
-        menu_keys, menu_import, menu_export => dialogCommand(app, command),
+        menu_import, menu_export => dialogCommand(app, command),
         menu_capture => app_reaction.startPreparation(app, .reaction_capture),
         menu_check => app_reaction.startPreparation(app, .reaction_check),
         else => {},
@@ -686,19 +672,6 @@ pub fn menuCommand(app: *App, command: u16) void {
 pub fn dialogCommand(app: *App, command: u16) void {
     if (!app.canStartEdit()) return;
     const owner = app.dialogParent();
-    if (command == menu_keys) {
-        const port = app.host_port orelse return;
-        app.keyboard.suspendHotkeyForEditor();
-        const presented = app.ui.shortcuts.openDialogWithPort(owner, &app.snapshot, port) catch |failure| {
-            app.keyboard.resumeHotkeyAfterEditor();
-            app_state.syncOperationButtons(app);
-            if (!app.isQuitting()) app_ui.saveFailure(app, owner, failure);
-            return;
-        };
-        if (!presented) app.keyboard.resumeHotkeyAfterEditor();
-        app_state.syncOperationButtons(app);
-        return;
-    }
     const guard = app.enterModal(.file_picker, owner);
     defer {
         guard.end();
@@ -714,8 +687,11 @@ pub fn keyboardContext(user_data: ?*anyopaque, action: shortcuts.Action) input.S
     const ptr = user_data orelse return .{ .window = 0, .browser = false, .stoppable = false };
     const app: *App = @ptrCast(@alignCast(ptr));
     const target = app.foregroundWindow();
+    if (app.ui.palette.isKeyCaptureActive()) {
+        return .{ .window = windows.number(target), .browser = false, .stoppable = false, .suspended = true };
+    }
     const decision = interaction.Policy.shortcutHook(
-        app.interactionStateWithForeground(app.ui.shortcuts.windowAwayFrom(target) != null, target),
+        app.interactionStateWithForeground(target),
         action,
     );
     return .{
@@ -736,19 +712,15 @@ pub fn shortcut(user_data: ?*anyopaque, event: shortcuts.Event) void {
     _ = app.events.pushShortcutLockFree(app.window, event);
 }
 
-fn dispatchShortcutDecision(app: *App, decision: interaction.ShortcutDispatchDecision, editor_away: win.HWND) bool {
+fn dispatchShortcutDecision(app: *App, decision: interaction.ShortcutDispatchDecision) bool {
     switch (decision) {
         .reject => return false,
-        .recall_shortcut_editor => {
-            if (editor_away) |editor| windows.recallOwnedWindow(editor);
-            return false;
-        },
         .recall_modal => {
             app.recallActiveModal();
             return false;
         },
-        .recall_manager => {
-            app.ui.manager.show();
+        .recall_editor => {
+            app.ui.palette.show();
             return false;
         },
         .present_reaction => {
@@ -766,9 +738,9 @@ pub fn processShortcutEvent(app: *App, event: shortcuts.Event) void {
         return;
     }
     if (!app.foreground(event.window)) return;
-    const editor_away = app.ui.shortcuts.windowAwayFrom(@ptrFromInt(event.window));
-    const decision = interaction.Policy.shortcutDispatch(app.interactionState(editor_away != null), event.action);
-    if (!dispatchShortcutDecision(app, decision, editor_away)) return;
+    if (app.ui.palette.isKeyCaptureActive()) return;
+    const decision = interaction.Policy.shortcutDispatch(app.interactionState(), event.action);
+    if (!dispatchShortcutDecision(app, decision)) return;
     const video = switch (app.reactions.activity) {
         .sending => |sending| if (sending.job.target == event.window) sending.job.video else null,
         .preparing => |pending| if (pending.target == event.window) pending.video else null,
@@ -797,13 +769,12 @@ pub fn messageHandler(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lpa
 }
 
 fn handlePaletteHotkey(app: *App) void {
-    if (app.keyboard.palette_hotkey.suspended) return;
+    if (app.keyboard.palette_hotkey.suspended or app.ui.palette.isKeyCaptureActive()) return;
     const target = app.foregroundWindow();
     const target_num = windows.number(target);
-    const editor_away = app.ui.shortcuts.windowAwayFrom(target);
-    const snap = app.interactionState(editor_away != null);
+    const snap = app.interactionState();
     if (interaction.Policy.shortcutHook(snap, .palette).suspended) return;
-    if (!dispatchShortcutDecision(app, interaction.Policy.shortcutDispatch(snap, .palette), editor_away)) return;
+    if (!dispatchShortcutDecision(app, interaction.Policy.shortcutDispatch(snap, .palette))) return;
     if (app.queue.busy() or app.isWorkerActive()) {
         processShortcutEvent(app, .{ .action = .palette, .window = target_num });
         return;
@@ -847,7 +818,7 @@ pub fn handleHostMessage(app: *App, hwnd: win.HWND, message: win.UINT, wparam: w
         instance.present => app_ui.presentExisting(app),
         win.WM_COMMAND => {
             if (lparam != 0 or windows.high(wparam) != 0) return win.DefWindowProcW(hwnd, message, wparam, lparam);
-            if (interaction.Policy.canDispatchHostCommand(app.interactionState(false))) menuCommand(app, windows.low(wparam));
+            if (interaction.Policy.canDispatchHostCommand(app.interactionState())) menuCommand(app, windows.low(wparam));
         },
         tray_message => switch (lparam) {
             win.WM_LBUTTONDBLCLK => show(app, .tray),
@@ -881,11 +852,7 @@ pub fn dispatch(app: *App, message: *win.MSG) void {
     if (!skip_dialog_filter and message.hwnd != null) {
         const root = win.GetAncestor(message.hwnd, win.GA_ROOT);
         if (root != null) {
-            if (app.ui.shortcuts.hwnd() == root) {
-                if (app.ui.shortcuts.handleDialogMessageForRoot(root, message)) return;
-            } else if (app.ui.manager.activeDialogWindow() == root or app.ui.manager.window == root) {
-                if (app.ui.manager.filterMessageForRoot(root, message)) return;
-            } else if (app.ui.palette.window == root) {
+            if (app.ui.palette.activeEditorWindow() == root or app.ui.palette.window == root) {
                 if (app.ui.palette.filterMessageForRoot(root, message)) return;
             }
         }
@@ -910,10 +877,11 @@ pub const test_api = if (@import("builtin").is_test) struct {
     pub const worker_host = @import("worker_host.zig");
     pub const palette = @import("palette.zig");
     pub const palette_model = @import("palette_model.zig");
-    pub const management = @import("management.zig");
+    pub const palette_library = @import("palette_library.zig");
+    pub const palette_shortcuts = @import("palette_shortcuts.zig");
+    pub const management_editor = @import("management_editor.zig");
     pub const host_bridge = @import("host_bridge.zig");
     pub const window_shell = @import("window_shell.zig");
-    pub const support = @import("support.zig");
     pub const status_tip = @import("status_tip.zig");
     pub const test_support = @import("test_support.zig");
 } else struct {};
@@ -944,6 +912,8 @@ test "spec_constants matches all subsystem definitions" {
 
 test {
     _ = @import("worker_host.zig");
+    _ = @import("palette_library.zig");
+    _ = @import("palette_shortcuts.zig");
     _ = @import("app_lifecycle_tests.zig");
     _ = @import("app_input_tests.zig");
     _ = @import("app_reaction_tests.zig");

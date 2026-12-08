@@ -137,6 +137,7 @@ pub fn build(b: *std.Build) void {
     });
     arch_check_module.addImport("spec_constants", test_mods.resolve(.spec_constants));
     arch_check_module.addImport("domain", test_mods.resolve(.domain));
+    arch_check_module.addImport("desktop_core", test_mods.resolve(.desktop_core));
     arch_check_module.addImport("ui_contract", test_mods.resolve(.ui_contract));
     arch_check_module.addAnonymousImport("toolchain_json", .{ .root_source_file = b.path("toolchain.json") });
     const arch_check = addUnitTest(b, "chatpalette-arch-checks", arch_check_module, test_filters);

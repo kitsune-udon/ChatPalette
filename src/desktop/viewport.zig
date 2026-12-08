@@ -265,8 +265,19 @@ pub const Viewport = struct {
         const px_y = top - self.y;
         const px_w = dpi.pixels(x + width) - left;
         const px_h = dpi.pixels(y + height) - top;
+        if (self.owner != null) {
+            var cur: win.RECT = undefined;
+            if (win.GetWindowRect(hwnd, &cur) != 0) {
+                _ = win.MapWindowPoints(null, self.owner, @ptrCast(&cur), 2);
+                if (cur.left == px_x and cur.top == px_y and
+                    (cur.right - cur.left) == px_w and (cur.bottom - cur.top) == px_h)
+                {
+                    return;
+                }
+            }
+        }
         if (self.batch) |hdwp| {
-            const next = win.DeferWindowPos(hdwp, hwnd, null, px_x, px_y, px_w, px_h, win.SWP_NOZORDER | win.SWP_NOACTIVATE);
+            const next = win.DeferWindowPos(hdwp, hwnd, null, px_x, px_y, px_w, px_h, win.SWP_NOZORDER | win.SWP_NOACTIVATE | win.SWP_NOCOPYBITS);
             if (next != null) {
                 self.batch = next;
                 return;

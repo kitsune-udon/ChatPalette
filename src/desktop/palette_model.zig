@@ -28,6 +28,20 @@ pub const SortOrder = enum {
     }
 };
 
+pub const ScopeFilter = enum {
+    all,
+    profile_only,
+    shared_only,
+
+    pub fn wideLabel(self: ScopeFilter) [:0]const u16 {
+        return switch (self) {
+            .all => windows.wide("すべて"),
+            .profile_only => windows.wide("配信者のみ"),
+            .shared_only => windows.wide("共通のみ"),
+        };
+    }
+};
+
 /// Returns `true` only when `query` contains non-ASCII Unicode codepoints that participate
 /// in case folding (or malformed UTF-8). Pure Japanese (Hiragana/Katakana/Kanji), Emoji,
 /// ASCII, and CJK/fullwidth punctuation queries skip UTF-16 conversion and `FindStringOrdinal`.
@@ -233,8 +247,9 @@ pub const ItemsSignature = struct {
     profile_hash: u64,
     shortcut_hash: u64,
     sort_order: SortOrder,
+    scope_filter: ScopeFilter = .all,
 
-    pub fn compute(snapshot_version: u64, profile: ?*const storage.Profile, shortcut_hash: u64, sort_order: SortOrder) ItemsSignature {
+    pub fn compute(snapshot_version: u64, profile: ?*const storage.Profile, shortcut_hash: u64, sort_order: SortOrder, scope_filter: ScopeFilter) ItemsSignature {
         var ph = std.hash.Wyhash.init(0);
         if (profile) |p| {
             ph.update(p.id);
@@ -246,6 +261,7 @@ pub const ItemsSignature = struct {
             .profile_hash = ph.final(),
             .shortcut_hash = shortcut_hash,
             .sort_order = sort_order,
+            .scope_filter = scope_filter,
         };
     }
 };

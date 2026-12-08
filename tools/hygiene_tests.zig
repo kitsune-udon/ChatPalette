@@ -7,6 +7,7 @@ const std = @import("std");
 const manifest = @import("manifest.zig");
 const spec_constants = @import("spec_constants");
 const domain = @import("domain");
+const desktop_core = @import("desktop_core");
 const ui_contract = @import("ui_contract");
 
 const toolchain_json_raw = @embedFile("toolchain_json");
@@ -75,6 +76,11 @@ const ScanRules = struct {
     forbid_container_var: bool = false,
     forbid_c_allocator: bool = false,
     forbid_suspend_thread: bool = false,
+    forbid_raw_rgb: bool = false,
+    forbid_create_window: bool = false,
+    forbid_show_or_enable_window: bool = false,
+    forbid_deep_palette_access: bool = false,
+    forbid_error_name: bool = false,
     out_spec_members: ?*std.StringHashMap(void) = null,
     out_local_imports: ?*std.ArrayList([]u8) = null,
     out_mutexes: ?*std.StringHashMap(void) = null,
@@ -301,6 +307,10 @@ fn scanZigSource(alloc: std.mem.Allocator, source_z: [:0]const u8, rel: []const 
                     std.debug.print("extern outside ABI files in {s}\n", .{rel});
                     return error.ExternOutsideAbi;
                 }
+                if (!in_test and rules.forbid_error_name and std.mem.eql(u8, builtin_name, "@errorName")) {
+                    std.debug.print("raw @errorName in desktop UI code {s} (format via messages.zig)\n", .{rel});
+                    return error.RawErrorNameInDesktopUi;
+                }
                 if (!in_test) {
                     if (importStringLiteral(&ast, node)) |target| {
                         if (std.mem.endsWith(u8, target, ".zig")) {
@@ -342,6 +352,36 @@ fn scanZigSource(alloc: std.mem.Allocator, source_z: [:0]const u8, rel: []const 
                         std.debug.print("forbidden c_allocator in {s}\n", .{rel});
                         return error.ForbiddenCAllocator;
                     }
+                    if (rules.forbid_raw_rgb and std.mem.eql(u8, field_name, "rgb")) {
+                        std.debug.print("raw rgb() color literal outside desktop_core.ui_tokens / win.zig in {s}\n", .{rel});
+                        return error.RawRgbOutsideTokens;
+                    }
+                    if (rules.forbid_create_window and std.mem.eql(u8, field_name, "CreateWindowExW")) {
+                        std.debug.print("CreateWindowExW outside src/desktop/{{win,window_shell,main}}.zig in {s}\n", .{rel});
+                        return error.CreateWindowExWOutsideBoundary;
+                    }
+                    if (rules.forbid_show_or_enable_window and
+                        (std.mem.eql(u8, field_name, "ShowWindow") or std.mem.eql(u8, field_name, "EnableWindow")))
+                    {
+                        std.debug.print("direct {s} in desktop screen file {s} (use window_shell/modal_shell helpers)\n", .{ field_name, rel });
+                        return error.DirectShowOrEnableInScreen;
+                    }
+                    if (rules.forbid_deep_palette_access and
+                        (std.mem.eql(u8, field_name, "danmaku") or
+                            std.mem.eql(u8, field_name, "library") or
+                            std.mem.eql(u8, field_name, "reaction") or
+                            std.mem.eql(u8, field_name, "shortcuts_tab")))
+                    {
+                        const lhs_is_palette = switch (ast.nodeTag(lhs)) {
+                            .identifier => std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(lhs)), "palette"),
+                            .field_access => std.mem.eql(u8, ast.tokenSlice(ast.nodeData(lhs).node_and_token[1]), "palette"),
+                            else => false,
+                        };
+                        if (lhs_is_palette) {
+                            std.debug.print("deep internal palette.{s} access in {s} (use Palette facade)\n", .{ field_name, rel });
+                            return error.DeepPaletteFieldAccess;
+                        }
+                    }
                     if (rules.out_spec_members) |members| {
                         if (isSpecConstantsExpr(&ast, lhs, &spec_aliases)) {
                             if (!members.contains(field_name)) {
@@ -375,6 +415,16 @@ fn scanZigSource(alloc: std.mem.Allocator, source_z: [:0]const u8, rel: []const 
                     if (rules.forbid_c_allocator and std.mem.eql(u8, ident, "c_allocator")) {
                         std.debug.print("forbidden c_allocator in {s}\n", .{rel});
                         return error.ForbiddenCAllocator;
+                    }
+                    if (rules.forbid_create_window and std.mem.eql(u8, ident, "CreateWindowExW")) {
+                        std.debug.print("CreateWindowExW outside src/desktop/{{win,window_shell,main}}.zig in {s}\n", .{rel});
+                        return error.CreateWindowExWOutsideBoundary;
+                    }
+                    if (rules.forbid_show_or_enable_window and
+                        (std.mem.eql(u8, ident, "ShowWindow") or std.mem.eql(u8, ident, "EnableWindow")))
+                    {
+                        std.debug.print("direct {s} in desktop screen file {s} (use window_shell/modal_shell helpers)\n", .{ ident, rel });
+                        return error.DirectShowOrEnableInScreen;
                     }
                 }
             },
@@ -595,6 +645,17 @@ test "single-pass AST hygiene: ABI/API boundaries, static vars, DFS internal DAG
                 .forbid_c_allocator = std.mem.startsWith(u8, rel, "tools/") and !std.mem.eql(u8, rel, "tools/main.zig"),
                 .forbid_suspend_thread = std.mem.eql(u8, rel, "tests/integration/browser_fixture.zig") or
                     std.mem.startsWith(u8, rel, "tests/integration/browser_fixture/"),
+                .forbid_raw_rgb = is_prod_desktop and !std.mem.eql(u8, rel, "src/desktop/win.zig"),
+                .forbid_create_window = is_prod_desktop and
+                    !std.mem.eql(u8, rel, "src/desktop/win.zig") and
+                    !std.mem.eql(u8, rel, "src/desktop/window_shell.zig") and
+                    !std.mem.eql(u8, rel, "src/desktop/main.zig"),
+                .forbid_show_or_enable_window = is_prod_desktop and containsStr(&manifest.desktop_screen_files, entry.basename),
+                .forbid_deep_palette_access = is_prod_desktop and
+                    (std.mem.startsWith(u8, entry.basename, "app_") or std.mem.eql(u8, entry.basename, "main.zig")),
+                .forbid_error_name = is_prod_desktop and
+                    !std.mem.eql(u8, entry.basename, "main.zig") and
+                    !std.mem.eql(u8, entry.basename, "messages.zig"),
                 .out_spec_members = if (is_prod_src and !std.mem.eql(u8, rel, "src/spec_constants.zig")) &referenced_spec else null,
                 .out_local_imports = if (graph_idx != null or is_win32_slice) &local_imports else null,
                 .out_mutexes = if (is_prod_src) &discovered_mutexes else null,
@@ -617,6 +678,14 @@ test "single-pass AST hygiene: ABI/API boundaries, static vars, DFS internal DAG
                             if (std.mem.startsWith(u8, dep, "app_") or std.mem.eql(u8, dep, "main.zig")) {
                                 std.debug.print("forbidden upward screen import: {s} -> {s}\n", .{ entry.basename, dep });
                                 return error.ForbiddenScreenImport;
+                            }
+                        }
+                    }
+                    if (containsStr(&manifest.palette_tab_files, entry.basename)) {
+                        for (local_imports.items) |dep| {
+                            if (containsStr(&manifest.palette_tab_files, dep) or std.mem.eql(u8, dep, "palette.zig")) {
+                                std.debug.print("palette tab star-topology violation: {s} -> {s}\n", .{ entry.basename, dep });
+                                return error.PaletteCrossTabImport;
                             }
                         }
                     }
@@ -733,6 +802,11 @@ test "AST scanner synthetic enforcement catches aliased Mutex, extern struct Mut
     try std.testing.expectError(error.GlobalVarOutsideWhitelist, scanZigSource(alloc, "const Box = struct { var hidden: usize = 0; };", "synthetic.zig", .{ .forbid_container_var = true }));
     try std.testing.expectError(error.GlobalVarOutsideWhitelist, scanZigSource(alloc, "fn f() void { const Local = struct { var hidden: usize = 0; }; _ = Local.hidden; }", "synthetic.zig", .{ .forbid_container_var = true }));
     try std.testing.expectError(error.SetWindowPosOutsideBoundary, scanZigSource(alloc, "fn f() void { _ = win.SetWindowPos(null, null, 0, 0, 0, 0, 0); }", "synthetic.zig", .{ .forbid_set_window_pos = true }));
+    try std.testing.expectError(error.CreateWindowExWOutsideBoundary, scanZigSource(alloc, "fn f() void { _ = win.CreateWindowExW(0, null, null, 0, 0, 0, 0, 0, null, null, null, null); }", "synthetic.zig", .{ .forbid_create_window = true }));
+    try std.testing.expectError(error.DirectShowOrEnableInScreen, scanZigSource(alloc, "fn f() void { _ = win.ShowWindow(null, 0); }", "synthetic.zig", .{ .forbid_show_or_enable_window = true }));
+    try std.testing.expectError(error.DirectShowOrEnableInScreen, scanZigSource(alloc, "fn f() void { _ = win.EnableWindow(null, 1); }", "synthetic.zig", .{ .forbid_show_or_enable_window = true }));
+    try std.testing.expectError(error.DeepPaletteFieldAccess, scanZigSource(alloc, "fn f(app: anytype) void { _ = app.ui.palette.library.dialog; }", "synthetic.zig", .{ .forbid_deep_palette_access = true }));
+    try std.testing.expectError(error.RawErrorNameInDesktopUi, scanZigSource(alloc, "fn f(e: anyerror) []const u8 { return @errorName(e); }", "synthetic.zig", .{ .forbid_error_name = true }));
     try std.testing.expectError(error.ForbiddenStdKernel32, scanZigSource(alloc, "const k = std.os.windows.kernel32;", "synthetic.zig", .{ .forbid_std_kernel32 = true }));
     try std.testing.expectError(error.ForbiddenStdKernel32, scanZigSource(alloc, "const w = std.os.windows; const k = w.kernel32;", "synthetic.zig", .{ .forbid_std_kernel32 = true }));
 
@@ -914,7 +988,50 @@ test "documentation SSOT: toolchain.json, strict module DAG, spec_constants, JSO
         try std.testing.expect(std.mem.indexOf(u8, ci_yml, pat) != null);
     }
 
-    // 7. All relative Markdown links in README.md and docs/**/*.md point to existing files/directories.
+    // 7. UI design contract (docs/developer/ui_design.md) structured tables match manifest.desktop_screen_files
+    //    and desktop_core.ui_state.FeedbackState fields 1-to-1.
+    {
+        const ui_doc = try cwd.readFileAlloc(alloc, "docs/developer/ui_design.md", 256 * 1024);
+        defer alloc.free(ui_doc);
+
+        const screens_table = try extractMarkedTable(ui_doc, "<!-- ui_screens:start -->", "<!-- ui_screens:end -->", error.MissingUiScreensMarkers);
+        var screen_row_count: usize = 0;
+        var screen_lines = std.mem.splitScalar(u8, screens_table, '\n');
+        while (screen_lines.next()) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r");
+            if (std.mem.startsWith(u8, trimmed, "| [")) screen_row_count += 1;
+        }
+        for (manifest.desktop_screen_files) |screen_file| {
+            const needle = try std.fmt.allocPrint(alloc, "[{s}](../../src/desktop/{s})", .{ screen_file, screen_file });
+            defer alloc.free(needle);
+            if (std.mem.indexOf(u8, screens_table, needle) == null) {
+                std.debug.print("ui_design.md ui_screens table missing {s}\n", .{screen_file});
+                return error.UiDesignDocDrift;
+            }
+        }
+        try std.testing.expectEqual(manifest.desktop_screen_files.len, screen_row_count);
+
+        const fb_table = try extractMarkedTable(ui_doc, "<!-- feedback_priority:start -->", "<!-- feedback_priority:end -->", error.MissingFeedbackPriorityMarkers);
+        const fb_fields = @typeInfo(desktop_core.ui_state.FeedbackState).@"struct".fields;
+        var fb_row_count: usize = 0;
+        var fb_lines = std.mem.splitScalar(u8, fb_table, '\n');
+        while (fb_lines.next()) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r");
+            if (!std.mem.startsWith(u8, trimmed, "| ") or std.mem.startsWith(u8, trimmed, "| 表示先") or std.mem.startsWith(u8, trimmed, "|---")) continue;
+            fb_row_count += 1;
+        }
+        inline for (fb_fields) |field| {
+            const needle = try std.fmt.allocPrint(alloc, "`{s}`", .{field.name});
+            defer alloc.free(needle);
+            if (std.mem.indexOf(u8, fb_table, needle) == null) {
+                std.debug.print("ui_design.md feedback_priority table missing FeedbackState.{s}\n", .{field.name});
+                return error.UiDesignDocDrift;
+            }
+        }
+        try std.testing.expectEqual(fb_fields.len, fb_row_count);
+    }
+
+    // 8. All relative Markdown links in README.md and docs/**/*.md point to existing files/directories.
     var md_files: std.ArrayList([]u8) = .empty;
     defer {
         for (md_files.items) |p| alloc.free(p);

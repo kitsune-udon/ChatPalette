@@ -10,7 +10,7 @@ const operations = h.operations;
 const feedback = h.feedback;
 const transport = h.transport;
 const view = h.view;
-const management = h.management;
+const palette_library = h.palette_library;
 const app_state = h.app_state;
 const app_ui = h.app_ui;
 const app_reaction = h.app_reaction;
@@ -24,19 +24,21 @@ const TestSink = h.TestSink;
 const createDummyWindow = h.createDummyWindow;
 const dispatch = main.dispatch;
 
-test "desktop: verify_for_save channel check does not clobber Management.notice" {
+test "desktop: verify_for_save channel check does not clobber Palette status or lookup notice" {
     var harness: AppTestHarness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.app.ui.manager.open(&harness.store.db, &harness.app.snapshot);
-    harness.app.ui.manager.setNotice("保持すべき管理通知");
-    try h.expectWindowText(harness.app.ui.manager.notice, "通知：保持すべき管理通知");
+    try harness.app.ui.palette.open();
+    harness.app.ui.palette.attachStorage(&harness.store.db, &harness.app.snapshot);
+    harness.app.ui.palette.status("保持すべき通知");
+    try h.expectWindowText(harness.app.ui.palette.message, "保持すべき通知");
 
     // Calling startChannelVerifyForSave when worker cannot start (missing browser target)
-    // must never replace Management.notice with channel_lookup_notice.
+    // must never replace Palette.message with channel_lookup_notice.
     const started = app_channel.startChannelVerifyForSave(&harness.app, null, 0, "p1", "Caster");
     try t.expect(!started);
-    try t.expect(!harness.app.ui.manager.lookup_notice_active);
+    try t.expect(!harness.app.ui.palette.library.lookup_notice_active);
+    try h.expectWindowText(harness.app.ui.palette.message, "保持すべき通知");
 }
 
 test "desktop: a page acknowledgement requires the expected video and reports the rejection" {
@@ -78,13 +80,13 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
         const inspect = win.WM_APP + 155;
 
         fn buttons(p: *const view.Palette, insert: bool, options: bool) bool {
-            return (win.IsWindowEnabled(p.insert_button) != 0) == insert and
-                (win.IsWindowEnabled(p.start_button) != 0) == options and
-                (win.IsWindowEnabled(p.save_defaults) != 0) == options;
+            return (win.IsWindowEnabled(p.danmaku.insert_button) != 0) == insert and
+                (win.IsWindowEnabled(p.reaction.start_button) != 0) == options and
+                (win.IsWindowEnabled(p.reaction.save_defaults) != 0) == options;
         }
 
         fn click(p: *const view.Palette) void {
-            for ([_]win.HWND{ p.insert_button, p.start_button, p.save_defaults }) |button| {
+            for ([_]win.HWND{ p.danmaku.insert_button, p.reaction.start_button, p.reaction.save_defaults }) |button| {
                 h.clickControl(p.window, button);
             }
         }
@@ -95,8 +97,8 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
                 const p = &state.app.ui.palette;
                 state.observed_waits += 1;
                 state.blocked = state.blocked and buttons(p, false, false);
-                windows.setText(p.search, "absent");
-                windows.setText(p.search, "");
+                windows.setText(p.danmaku.search, "absent");
+                windows.setText(p.danmaku.search, "");
                 state.blocked = state.blocked and buttons(p, false, false);
                 click(p);
                 return 0;
@@ -156,8 +158,8 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
     _ = win.ShowWindow(app.ui.palette.window, win.SW_SHOWNOACTIVATE);
     try t.expect(win.SetWindowSubclass(app.window, Probe.host, 87, @intFromPtr(&probe_state)) != 0);
     defer _ = win.RemoveWindowSubclass(app.window, Probe.host, 87);
-    try t.expect(win.SetWindowSubclass(app.ui.palette.list, Probe.list, 87, @intFromPtr(&probe_state)) != 0);
-    defer _ = win.RemoveWindowSubclass(app.ui.palette.list, Probe.list, 87);
+    try t.expect(win.SetWindowSubclass(app.ui.palette.danmaku.list, Probe.list, 87, @intFromPtr(&probe_state)) != 0);
+    defer _ = win.RemoveWindowSubclass(app.ui.palette.danmaku.list, Probe.list, 87);
     var fixture_snap = storage.Snapshot.init();
     defer fixture_snap.deinit();
     fixture_snap.data = .{ .shared_items = &.{.{ .id = "fixture", .name = "one", .text = "text", .slot = 0 }} };
@@ -165,9 +167,9 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
     app.ui.palette.refreshSnapshot(&fixture_snap, "");
     defer app.ui.palette.clearSnapshot();
     try t.expect(Probe.buttons(&app.ui.palette, true, true));
-    windows.setText(app.ui.palette.search, "absent");
+    windows.setText(app.ui.palette.danmaku.search, "absent");
     try t.expect(Probe.buttons(&app.ui.palette, false, true));
-    windows.setText(app.ui.palette.search, "");
+    windows.setText(app.ui.palette.danmaku.search, "");
     try Probe.simulateAsyncJob(&app, false);
     try t.expect(Probe.buttons(&app.ui.palette, true, true));
     try t.expectError(error.ReadWorkerReply, Probe.simulateAsyncJob(&app, true));
@@ -183,13 +185,13 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
         .clock = try std.time.Timer.start(),
     } };
     app_state.updateReactionButtons(&app);
-    try t.expect(Probe.buttons(&app.ui.palette, false, false) and win.IsWindowEnabled(app.ui.palette.stop_button) != 0);
+    try t.expect(Probe.buttons(&app.ui.palette, false, false) and win.IsWindowEnabled(app.ui.palette.reaction.stop_button) != 0);
     app_reaction.stop(&app);
-    try t.expect(Probe.buttons(&app.ui.palette, true, true) and win.IsWindowEnabled(app.ui.palette.stop_button) == 0);
+    try t.expect(Probe.buttons(&app.ui.palette, true, true) and win.IsWindowEnabled(app.ui.palette.reaction.stop_button) == 0);
     try t.expect(probe_state.observed_waits == 2 and probe_state.observed_draws >= 4 and probe_state.blocked and sink.insert_count == 0 and sink.reaction_count == 0);
 }
 
-test "desktop: management channel lookup distinguishes current failures and drops obsolete notifications" {
+test "desktop: palette channel lookup distinguishes current failures and drops obsolete notifications" {
     const Case = enum { no_target, no_result, network, metadata, automation, deadline, transport_error, timeout, changed_page, retargeted, stopped };
     var harness: AppTestHarness = undefined;
     try harness.init();
@@ -198,30 +200,31 @@ test "desktop: management channel lookup distinguishes current failures and drop
     _ = try harness.attachDummyHost();
     const alternate = try createDummyWindow(0, null);
     defer _ = win.DestroyWindow(alternate);
-    try app.ui.manager.open(&harness.store.db, &app.snapshot);
+    try app.ui.palette.open();
+    app.ui.palette.attachStorage(&harness.store.db, &app.snapshot);
     const fg = FakeForeground.bindApp(app, app.window);
     defer fg.end();
     const fake_fg = FakeForeground.current;
     var owner_pid: win.DWORD = 0;
     _ = win.GetWindowThreadProcessId(app.window, &owner_pid);
-    const prior = "以前の管理通知";
+    const prior = "以前の警告通知";
     for ([_]struct { scenario: Case, expected: []const u8 }{
-        .{ .scenario = .no_target, .expected = "通知：YouTubeを前面にし、Ctrl+Alt+Q でパレットを開いて連携してください。" },
-        .{ .scenario = .no_result, .expected = "通知：チャンネルを確認できませんでした。YouTubeの動画を開いてやり直してください。" },
-        .{ .scenario = .network, .expected = "通知：配信者情報の取得に失敗しました。ネットワーク接続を確認してやり直してください。" },
-        .{ .scenario = .metadata, .expected = "通知：配信者情報を解釈できませんでした。対応するYouTubeページを開いてやり直してください。" },
-        .{ .scenario = .deadline, .expected = "通知：配信者情報の確認が時間内に終わりませんでした。時間をおいてやり直してください。" },
-        .{ .scenario = .automation, .expected = "通知：ブラウザーからページ情報を取得できませんでした。YouTubeのウィンドウを前面にしてやり直してください。" },
-        .{ .scenario = .transport_error, .expected = "通知：ワーカーと通信できず、チャンネルを確認できませんでした。" },
-        .{ .scenario = .timeout, .expected = "通知：チャンネル確認の応答が時間内に届きませんでした。" },
+        .{ .scenario = .no_target, .expected = "先にYouTubeの動画を開いたブラウザーを前面にしてください。" },
+        .{ .scenario = .no_result, .expected = "チャンネルを確認できませんでした。YouTubeの動画を開いてやり直してください。" },
+        .{ .scenario = .network, .expected = "配信者情報の取得に失敗しました。ネットワーク接続を確認してやり直してください。" },
+        .{ .scenario = .metadata, .expected = "配信者情報を解釈できませんでした。対応するYouTubeページを開いてやり直してください。" },
+        .{ .scenario = .deadline, .expected = "配信者情報の確認が時間内に終わりませんでした。時間をおいてやり直してください。" },
+        .{ .scenario = .automation, .expected = "ブラウザーからページ情報を取得できませんでした。YouTubeのウィンドウを前面にしてやり直してください。" },
+        .{ .scenario = .transport_error, .expected = "ワーカーと通信できず、チャンネルを確認できませんでした。" },
+        .{ .scenario = .timeout, .expected = "チャンネル確認の応答が時間内に届きませんでした。" },
         .{ .scenario = .changed_page, .expected = prior },
         .{ .scenario = .retargeted, .expected = prior },
         .{ .scenario = .stopped, .expected = prior },
     }) |sample| {
         app.target = if (sample.scenario == .no_target) null else app.window;
-        windows.setText(app.ui.manager.notice, prior);
+        app.ui.palette.alert(prior);
         if (sample.scenario == .no_target) {
-            app.ui.manager.linkFromPalette();
+            app.ui.palette.library.startChannelLookup("");
         } else {
             const origin_scope = try allocator.dupe(u8, "");
             app.active_job = .{
@@ -229,15 +232,15 @@ test "desktop: management channel lookup distinguishes current failures and drop
                 .mode = .resolve,
                 .generation = app.queue.generation,
                 .state = .{ .resolve_channel = .{
-                    .purpose = .{ .open_dialog = .{ .origin_scope = origin_scope, .return_to_palette = true } },
+                    .purpose = .{ .open_dialog = .{ .origin_scope = origin_scope } },
                     .lookup_origin = .{
                         .target = app.window,
                         .owner = owner_pid,
                         .foreground = fake_fg,
                         .generation = app.queue.generation,
                     },
-                    .manager_window = app.ui.manager.window,
-                    .editor_generation = app.ui.manager.dialog.lifecycle.generation,
+                    .palette_window = app.ui.palette.window,
+                    .editor_generation = app.ui.palette.library.dialog.lifecycle.generation,
                 } },
             };
             const outcome: transport.AsyncClient.Outcome = switch (sample.scenario) {
@@ -265,8 +268,8 @@ test "desktop: management channel lookup distinguishes current failures and drop
             };
             main.completeJob(app, &done);
         }
-        try h.expectWindowText(app.ui.manager.notice, sample.expected);
-        try t.expect(!app.ui.manager.isEditing() and !app.isWorkerActive());
+        try h.expectWindowText(app.ui.palette.alert_notice, sample.expected);
+        try t.expect(!app.ui.palette.isEditingLibrary() and !app.isWorkerActive());
     }
 }
 
@@ -276,7 +279,6 @@ test "desktop: async worker error and stop failure restore editing and report cl
     defer harness.deinit();
     const app = &harness.app;
     try app.ui.palette.open();
-    try app.ui.manager.open(&harness.store.db, &app.snapshot);
 
     const verify_job: app_state.ActiveJob = .{
         .request_id = 1,
@@ -291,7 +293,7 @@ test "desktop: async worker error and stop failure restore editing and report cl
     const outcome = app_state.validateCompletedReply(app, &verify_job, &verify_done);
     try t.expectEqual(error.InvalidWorkerRequestSize, outcome.failed.cause);
     try t.expect(app.canEdit());
-    try t.expect(win.IsWindowEnabled(app.ui.palette.window) != 0 and win.IsWindowEnabled(app.ui.manager.window) != 0);
+    try t.expect(win.IsWindowEnabled(app.ui.palette.window) != 0);
     try t.expectEqual(feedback.Reason.unavailable, outcome.failed.reason());
     app.async_worker.setTestState(.active);
     try t.expectError(error.WorkerBusy, app.async_worker.submitTypedWithEpoch(.{ .hwnd = 0, .page = .{ .token = "0123456789abcdef0123456789abcdef".* }, .op = .reaction_check }, null));
@@ -335,16 +337,16 @@ test "desktop: automatic profile selection updates volatile match without overwr
     const missing = app_ui.selectDetectedProfile(app, "/channel/missing", .immediate);
     try t.expect(missing.profile == null and !missing.changed);
     try t.expectEqualStrings("profile-a", app.snapshot.data.preferences.input_profile_id);
-    const displayed = app.ui.palette.items_revision;
+    const displayed = app.ui.palette.danmaku.items_revision;
     const found = app_ui.selectDetectedProfile(app, "/channel/b", .deferred);
     try t.expect(found.changed);
     const selection = found.profile.?;
     try t.expectEqualStrings("profile-b", selection.id);
     try t.expectEqualStrings("body B", selection.items[0].text);
-    try t.expectEqual(displayed, app.ui.palette.items_revision);
+    try t.expectEqual(displayed, app.ui.palette.danmaku.items_revision);
     try t.expectEqualStrings("profile-b", app.effectiveProfileId());
     app.refreshPalette();
-    try t.expectEqual(displayed + 1, app.ui.palette.items_revision);
+    try t.expectEqual(displayed + 1, app.ui.palette.danmaku.items_revision);
     try t.expectEqualStrings(selection.id, app.ui.palette.visibleProfileId());
     try t.expectEqual(app.queue.next().?.library, app.library_revision);
     try t.expectEqual(shortcuts.Action.shared1, app.keyboard.tracker.key(vk, true, 0, 42, true, false).event.?.action);
@@ -375,7 +377,7 @@ test "desktop: link_profile save completes asynchronously through single async_w
     const app = &harness.app;
     _ = try harness.attachDummyHost();
     try app.ui.palette.open();
-    try app.ui.manager.open(&harness.store.db, &app.snapshot);
+    app.ui.palette.attachStorage(&harness.store.db, &app.snapshot);
     app.target = app.window;
 
     const fg = FakeForeground.bindApp(app, app.window);
@@ -383,19 +385,19 @@ test "desktop: link_profile save completes asynchronously through single async_w
     const fake_fg = FakeForeground.current;
     var owner_pid: win.DWORD = 0;
     _ = win.GetWindowThreadProcessId(app.window, &owner_pid);
-    var initial: management.ChannelRequest = .{
+    var initial: palette_library.ChannelRequest = .{
         .author = "AsyncCaster",
         .channel = "/@async-caster",
         .target = windows.number(app.window),
         .target_pid = owner_pid,
     };
-    app.ui.manager.openResolvedLink("p1", &initial, false);
-    try t.expect(app.ui.manager.dialog.hwnd() != null);
-    const editor_hwnd = app.ui.manager.dialog.hwnd();
-    const editor_gen = app.ui.manager.dialog.lifecycle.generation;
+    app.ui.palette.openResolvedLink("p1", &initial);
+    try t.expect(app.ui.palette.library.dialog.hwnd() != null);
+    const editor_hwnd = app.ui.palette.library.dialog.hwnd();
+    const editor_gen = app.ui.palette.library.dialog.lifecycle.generation;
 
     // Simulate async verify-for-save completion through app_jobs without spawning any second worker.
-    app.ui.manager.dialog.enterSavingForTest();
+    app.ui.palette.library.dialog.enterSavingForTest();
     app.active_job = .{
         .request_id = 33,
         .mode = .resolve,
@@ -412,7 +414,7 @@ test "desktop: link_profile save completes asynchronously through single async_w
                 .foreground = fake_fg,
                 .generation = app.queue.generation,
             },
-            .manager_window = app.ui.manager.window,
+            .palette_window = app.ui.palette.window,
             .editor_generation = editor_gen,
         } },
     };
@@ -421,8 +423,8 @@ test "desktop: link_profile save completes asynchronously through single async_w
         .outcome = .{ .reply = try transport.Reply.initResolved(t.allocator, 0, "", "AsyncCaster", "/@async-caster", null) },
     };
     main.completeJob(app, &link_done);
-    try t.expect(app.ui.manager.dialog.hwnd() == null);
-    try t.expect(!app.ui.manager.dialog.isSaving());
+    try t.expect(app.ui.palette.library.dialog.hwnd() == null);
+    try t.expect(!app.ui.palette.library.dialog.isSaving());
     try t.expect(!app.async_worker.isWorkerRunning());
     try t.expectEqualStrings("/@async-caster", app.snapshot.data.findProfile("p1").?.channel);
 }
@@ -446,7 +448,7 @@ test "desktop: V35 19A immediate-show Palette opens before async auto-detect and
 
     // 1. Immediate show presents Palette synchronously with "配信者を確認しています…" before async resolve finishes.
     var target_source: app_state.PaletteTarget = .active_window;
-    main.finishShowAfterDetectWithStatus(app, &target_source, null, "配信者を確認しています…", false);
+    main.finishShowAfterDetectWithStatus(app, &target_source, "配信者を確認しています…", false);
     try t.expect(app.ui.palette.window != null and win.IsWindowVisible(app.ui.palette.window) != 0);
     try h.expectWindowTextContains(app.ui.palette.message, "配信者を確認しています");
 

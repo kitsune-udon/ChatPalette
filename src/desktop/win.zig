@@ -31,6 +31,7 @@ pub const lvn_getdispinfow: i32 = -177;
 pub const lvn_odfinditemw: i32 = -179;
 pub const nm_click: i32 = -2;
 pub const nm_dblclk: i32 = -3;
+pub const nm_rclick: i32 = -5;
 
 comptime {
     if (ui_contract.wm_app_base != api.WM_APP) @compileError("ui_contract.wm_app_base mismatch with api.WM_APP");
@@ -418,21 +419,37 @@ pub fn filterDialogMessageForRoot(
     return true;
 }
 
-pub fn createChildControlWide(parent: api.HWND, kind: [:0]const u16, caption: [:0]const u16, styles: api.DWORD, id: usize, visible: bool) api.HWND {
-    const common: api.DWORD = @as(api.DWORD, api.WS_CHILD | api.WS_CLIPSIBLINGS) | (if (visible) @as(api.DWORD, api.WS_VISIBLE) else 0);
+fn createChildWindowRaw(
+    parent: api.HWND,
+    class_name: [:0]const u16,
+    caption: [:0]const u16,
+    style: api.DWORD,
+    id: api.HMENU,
+) api.HWND {
     return api.CreateWindowExW(
         0,
-        kind,
+        class_name,
         caption,
-        common | styles,
+        @as(api.DWORD, api.WS_CHILD | api.WS_CLIPSIBLINGS) | style,
         0,
         0,
         1,
         1,
         parent,
-        if (id == 0) null else @ptrFromInt(id),
+        id,
         api.GetModuleHandleW(null),
         null,
+    );
+}
+
+pub fn createChildControlWide(parent: api.HWND, kind: [:0]const u16, caption: [:0]const u16, styles: api.DWORD, id: usize, visible: bool) api.HWND {
+    const visibility: api.DWORD = if (visible) api.WS_VISIBLE else 0;
+    return createChildWindowRaw(
+        parent,
+        kind,
+        caption,
+        visibility | styles,
+        if (id == 0) null else @ptrFromInt(id),
     );
 }
 
@@ -463,8 +480,18 @@ pub fn addComboChoice(box: api.HWND, value: []const u8) !void {
         return error.UpdateDesktopList;
 }
 
+pub fn addComboWide(box: api.HWND, value: [:0]const u16) bool {
+    return api.SendMessageW(box, api.CB_ADDSTRING, 0, @bitCast(@intFromPtr(value.ptr))) >= 0;
+}
+
 pub fn setComboChoice(box: api.HWND, index: usize) void {
     _ = api.SendMessageW(box, api.CB_SETCURSEL, index, 0);
+}
+
+pub fn setComboChoiceIfChanged(box: api.HWND, index: usize) bool {
+    if (getComboChoice(box) == index) return false;
+    setComboChoice(box, index);
+    return true;
 }
 
 pub fn getComboChoice(box: api.HWND) ?usize {
@@ -529,13 +556,13 @@ pub fn currentExecutable(allocator: std.mem.Allocator) ![:0]u16 {
     return allocator.dupeZ(u16, large[0..full]);
 }
 
-fn rgb(r: u8, g: u8, b: u8) api.COLORREF {
+pub fn rgb(r: u8, g: u8, b: u8) api.COLORREF {
     return @as(api.COLORREF, r) | (@as(api.COLORREF, g) << 8) | (@as(api.COLORREF, b) << 16);
 }
 
 threadlocal var cached_high_contrast: ?bool = null;
 
-fn isHighContrast() bool {
+pub fn isHighContrast() bool {
     if (cached_high_contrast) |cached| return cached;
     var info = std.mem.zeroes(api.HIGHCONTRASTW);
     info.cbSize = @sizeOf(api.HIGHCONTRASTW);
@@ -686,6 +713,7 @@ pub const Dpi = struct {
 
 pub const GuiFont = struct {
     handle: api.HFONT = null,
+    body_bold: api.HFONT = null,
     heading: api.HFONT = null,
     caption: api.HFONT = null,
     line_height: i32 = 16,
@@ -748,12 +776,15 @@ pub const GuiFont = struct {
         if (shared_cache.get(dpi)) |cached| return cached;
         const body = createFont(dpi.fontHeight(), api.FW_NORMAL) orelse return error.CreateDesktopFont;
         errdefer _ = api.DeleteObject(api.gdiObj(body));
+        const body_bold = createFont(dpi.fontHeight(), api.FW_SEMIBOLD) orelse return error.CreateDesktopFont;
+        errdefer _ = api.DeleteObject(api.gdiObj(body_bold));
         const heading = createFont(dpi.headingHeight(), api.FW_SEMIBOLD) orelse return error.CreateDesktopFont;
         errdefer _ = api.DeleteObject(api.gdiObj(heading));
         const caption = createFont(dpi.captionHeight(), api.FW_NORMAL) orelse return error.CreateDesktopFont;
         errdefer _ = api.DeleteObject(api.gdiObj(caption));
         var created: GuiFont = .{
             .handle = body,
+            .body_bold = body_bold,
             .heading = heading,
             .caption = caption,
             .line_height = measureLineHeight(body, dpi.pixels(16)),
@@ -781,6 +812,7 @@ pub const GuiFont = struct {
     pub fn deinit(self: *GuiFont) void {
         if (!self.shared) {
             if (self.handle) |font| _ = api.DeleteObject(api.gdiObj(font));
+            if (self.body_bold) |font| _ = api.DeleteObject(api.gdiObj(font));
             if (self.heading) |font| _ = api.DeleteObject(api.gdiObj(font));
             if (self.caption) |font| _ = api.DeleteObject(api.gdiObj(font));
         }
@@ -1071,25 +1103,18 @@ pub fn ensureListViewControls() bool {
 
 /// Creates a virtual single-selection Report SysListView32 (`LVS_OWNERDATA`) with Unicode + double buffering.
 pub fn createVirtualListView(parent: api.HWND, extra_style: api.DWORD, id: anytype, columns: []const ColumnSpec) !api.HWND {
-    const style: api.DWORD = api.WS_CHILD | api.WS_VISIBLE | api.WS_TABSTOP | api.WS_BORDER |
+    const style: api.DWORD = api.WS_VISIBLE | api.WS_TABSTOP | api.WS_BORDER |
         api.LVS_REPORT | api.LVS_SINGLESEL | api.LVS_SHOWSELALWAYS | api.LVS_OWNERDATA | extra_style;
     const control_id: api.HMENU = switch (@TypeOf(id)) {
         @TypeOf(null) => null,
         else => @ptrFromInt(@intFromEnum(id)),
     };
-    const list = api.CreateWindowExW(
-        0,
+    const list = createChildWindowRaw(
+        parent,
         wide("SysListView32"),
         wide(""),
         style,
-        0,
-        0,
-        0,
-        0,
-        parent,
         control_id,
-        api.GetModuleHandleW(null),
-        null,
     ) orelse return error.CreateDesktopControl;
     errdefer _ = api.DestroyWindow(list);
     _ = api.SendMessageW(list, api.CCM_SETUNICODEFORMAT, 1, 0);
@@ -1136,6 +1161,31 @@ pub fn listSetSingleSelectionFrom(list: api.HWND, current: ?usize, target: ?usiz
 
 pub fn listSetSingleSelection(list: api.HWND, target: ?usize, ensure_visible: bool) void {
     listSetSingleSelectionFrom(list, listSelectedIndex(list), target, ensure_visible);
+}
+
+pub fn listHitTest(list: api.HWND, x: i32, y: i32) ?usize {
+    if (list == null) return null;
+    var info: api.LVHITTESTINFO = .{ .pt = .{ .x = x, .y = y } };
+    const idx = api.SendMessageW(list, api.LVM_HITTEST, 0, @bitCast(@intFromPtr(&info)));
+    return if (idx < 0) null else @intCast(idx);
+}
+
+pub fn listItemRect(list: api.HWND, index: usize) ?api.RECT {
+    if (list == null) return null;
+    var rect = std.mem.zeroes(api.RECT);
+    rect.left = api.LVIR_BOUNDS;
+    return if (api.SendMessageW(list, api.LVM_GETITEMRECT, index, @bitCast(@intFromPtr(&rect))) != 0) rect else null;
+}
+
+pub fn listRedrawItem(list: api.HWND, index: usize) void {
+    if (list == null) return;
+    _ = api.SendMessageW(list, api.LVM_REDRAWITEMS, index, @intCast(index));
+}
+
+/// Triggers `WM_MEASUREITEM` recalculation on an `LVS_OWNERDRAWFIXED` ListView (e.g. after DPI/font changes).
+pub fn refreshOwnerDrawListMetrics(list: api.HWND) void {
+    if (list == null) return;
+    _ = api.SetWindowPos(list, null, 0, 0, 0, 0, api.SWP_NOZORDER | api.SWP_NOMOVE | api.SWP_NOSIZE | api.SWP_NOACTIVATE | api.SWP_FRAMECHANGED);
 }
 
 pub fn writeDispInfoWide(item: *api.LVITEMW, src: []const u16) void {

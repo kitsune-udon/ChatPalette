@@ -12,7 +12,7 @@ const view = @import("palette.zig");
 const messages = @import("messages.zig");
 const host_bridge = @import("host_bridge.zig");
 const interaction = @import("desktop_core").interaction_state;
-const window_shell = @import("window_shell.zig");
+const modal_shell = @import("modal_shell.zig");
 const test_support = @import("test_support.zig");
 const app_state = @import("app_state.zig");
 const app_ui = @import("app_ui.zig");
@@ -51,10 +51,10 @@ test "a launch recall preserves active work and explicit close still drains it" 
         app.active_job = null;
     };
 
-    app.ui.manager.dialog.setOpeningForTest(true);
+    app.ui.palette.library.dialog.setOpeningForTest(true);
     _ = main.handleHostMessage(&app, null, win.WM_COMMAND, main.menu_restart, 0);
     try t.expect(!app.isQuitting() and !app.coordinator.isRestarting());
-    app.ui.manager.dialog.setOpeningForTest(false);
+    app.ui.palette.library.dialog.setOpeningForTest(false);
     _ = main.handleHostMessage(&app, null, win.WM_COMMAND, main.menu_restart, 0);
     try t.expect(!app.isQuitting() and !app.coordinator.isRestarting());
     try t.expectEqual(epoch0, app.keyboard.cancelEpoch());
@@ -302,11 +302,11 @@ test "V33 17C: WH_KEYBOARD_LL HostEvent deferral and superseded worker exit noti
     // 2. WH_KEYBOARD_LL `.palette` defers via lock-free `.shortcut` ring instead of invoking UI synchronously.
     const fg = FakeForeground.bindApp(&app, @ptrFromInt(0x600));
     defer fg.end();
-    app.ui.manager.dialog.setOpeningForTest(true);
+    app.ui.palette.library.dialog.setOpeningForTest(true);
     main.shortcut(&app, .{ .action = .palette, .window = 0x600 });
     const popped = app.events.pop().?;
     try t.expect(popped == .shortcut and popped.shortcut.action == .palette and popped.shortcut.window == 0x600);
-    app.ui.manager.dialog.setOpeningForTest(false);
+    app.ui.palette.library.dialog.setOpeningForTest(false);
 
     // 3. `validateCompletedReply` on superseded shortcut job with worker exit failure records `stop_failure`.
     try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 0x500 }, 0, null);
@@ -369,17 +369,17 @@ test "V40 24A regressions: Palette.markSearchDirty, quit cancels read-only worke
     // 4. Palette.markSearchDirty() clears rendered_items_sig so hidden-edit search updates trigger refresh on next show.
     {
         var palette: view.Palette = .{};
-        palette.rendered_items_sig = .{
+        palette.danmaku.rendered_items_sig = .{
             .snapshot_version = 1,
             .profile_hash = 2,
             .shortcut_hash = 3,
             .sort_order = .saved,
         };
         palette.markSearchDirty();
-        try t.expect(palette.rendered_items_sig == null);
+        try t.expect(palette.danmaku.rendered_items_sig == null);
     }
 
-    // 5. InteractionCoordinator owns lifecycle, app_scope, and manager_scope as single source of truth.
+    // 5. InteractionCoordinator owns lifecycle, app_scope, and editor_scope as single source of truth.
     {
         var coord: interaction.InteractionCoordinator = .{};
         coord.setLifecycle(.quitting);
@@ -387,7 +387,7 @@ test "V40 24A regressions: Palette.markSearchDirty, quit cancels read-only worke
         try t.expect(!coord.isRestarting());
         coord.setLifecycle(.restarting);
         try t.expect(coord.isQuitting() and coord.isRestarting());
-        const guard = coord.enterManager(.popup_menu, null);
+        const guard = coord.enterEditor(.popup_menu, null);
         try t.expect(coord.hasPopupMenu());
         guard.end();
         try t.expect(!coord.hasPopupMenu());
@@ -409,7 +409,7 @@ test "V43 27A: ProgressUpdate slot reuse, ParentLockedLifecycle recovery transit
     try t.expect(rs.pending_progress == null);
 
     // 2. ParentLockedLifecycle generation advances on every beginOpen and markClosed.
-    var dlg: window_shell.ParentLockedLifecycle = .{};
+    var dlg: modal_shell.ParentLockedLifecycle = .{};
     try t.expect(!dlg.isActive());
     const gen = dlg.beginOpen();
     try t.expect(dlg.isActive() and dlg.isOpening());
@@ -421,14 +421,13 @@ test "V43 27A: ProgressUpdate slot reuse, ParentLockedLifecycle recovery transit
     try t.expect(dlg.generation != gen);
     try t.expect(!dlg.markOpen(gen));
 
-    // 3. Palette.close() and Management.close() preserve persistent shell.host_port bindings.
+    // 3. Palette.close() preserves persistent shell.host_port and library.storage bindings.
     var h: AppTestHarness = undefined;
     try h.init();
     defer h.deinit();
     try t.expect(h.app.ui.palette.shell.host_port != null);
-    try t.expect(h.app.ui.manager.shell.host_port != null);
+    try t.expect(h.app.ui.palette.library.storage != null);
     h.app.ui.palette.close();
-    h.app.ui.manager.close();
     try t.expect(h.app.ui.palette.shell.host_port != null);
-    try t.expect(h.app.ui.manager.shell.host_port != null);
+    try t.expect(h.app.ui.palette.library.storage != null);
 }

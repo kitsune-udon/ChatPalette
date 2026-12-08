@@ -69,6 +69,9 @@ fn saveReactionDefaults(self: *Runner, path: []const u8, kind: u8, interval_inde
     try self.chord('Q');
     const palette = try self.app.waitWindow(ui_contract.palette_class, true, 3500);
     try self.foregroundPalette(palette);
+    const rx_tab = w.GetDlgItem(palette, @intFromEnum(ui_contract.PaletteId.tab_reaction));
+    if (w.GetParent(rx_tab) != palette) return error.FixtureWindowOwnership;
+    try self.app.post(rx_tab, driver.wide("Button"), w.BM_CLICK, 0, 0);
     for ([_]c_int{
         @intFromEnum(ui_contract.PaletteId.reaction_kind),
         @intFromEnum(ui_contract.PaletteId.reaction_count),

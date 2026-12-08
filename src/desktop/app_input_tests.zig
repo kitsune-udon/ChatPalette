@@ -9,7 +9,7 @@ const transport = @import("worker_host.zig");
 const storage = @import("storage");
 const input = @import("input.zig");
 const palette_model = @import("palette_model.zig");
-const management = @import("management.zig");
+const view = @import("palette.zig");
 const editor_ui = @import("management_editor.zig");
 const messages = @import("messages.zig");
 const interaction = @import("desktop_core").interaction_state;
@@ -78,10 +78,10 @@ test "V29-13C regressions: ScopeItems findSlot and modal/popup invariants" {
     {
         const popup_guard = app.coordinator.app_scope.enter(.popup_menu);
         defer popup_guard.end();
-        try t.expect(!interaction.Policy.canRevealPaletteAfterInsert(app.interactionState(false)));
-        const mgr_guard = app.coordinator.manager_scope.enter(.confirm_box);
+        try t.expect(!interaction.Policy.canRevealPaletteAfterInsert(app.interactionState()));
+        const mgr_guard = app.coordinator.editor_scope.enter(.confirm_box);
         defer mgr_guard.end();
-        const s = app.interactionState(false);
+        const s = app.interactionState();
         try t.expect(s.hasPopupMenu());
         try t.expect(s.hasAnyModal());
         try t.expectEqual(s.hasAnyModal(), app.isModal());
@@ -131,9 +131,9 @@ test "V34 18A: EventQueue coalesced pending wakeup, InputPlan snapshot-version s
 test "V37 21A: resolveBlocker, Queue.hasQueuedReaction, zero-copy InputPlan, and modifier fast-path" {
 
     // 1. Canonical Policy.resolveBlocker ordering.
-    try t.expectEqual(@as(?interaction.Policy.Blocker, .quitting), interaction.Policy.resolveBlocker(.{ .lifecycle = .quitting, .app_scope = .{ .popup_menu_depth = 1, .modal_dialog_depth = 1 }, .manager_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
-    try t.expectEqual(@as(?interaction.Policy.Blocker, .popup_menu), interaction.Policy.resolveBlocker(.{ .app_scope = .{ .popup_menu_depth = 1, .modal_dialog_depth = 1 }, .manager_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
-    try t.expectEqual(@as(?interaction.Policy.Blocker, .manager_blocking), interaction.Policy.resolveBlocker(.{ .manager_scope = interaction.LoopScope.fromKind(.modal_dialog), .app_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
+    try t.expectEqual(@as(?interaction.Policy.Blocker, .quitting), interaction.Policy.resolveBlocker(.{ .lifecycle = .quitting, .app_scope = .{ .popup_menu_depth = 1, .modal_dialog_depth = 1 }, .editor_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
+    try t.expectEqual(@as(?interaction.Policy.Blocker, .popup_menu), interaction.Policy.resolveBlocker(.{ .app_scope = .{ .popup_menu_depth = 1, .modal_dialog_depth = 1 }, .editor_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
+    try t.expectEqual(@as(?interaction.Policy.Blocker, .editor_blocking), interaction.Policy.resolveBlocker(.{ .editor_scope = interaction.LoopScope.fromKind(.modal_dialog), .app_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
     try t.expectEqual(@as(?interaction.Policy.Blocker, .app_modal), interaction.Policy.resolveBlocker(.{ .app_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
     try t.expectEqual(@as(?interaction.Policy.Blocker, null), interaction.Policy.resolveBlocker(.{}));
 
@@ -295,24 +295,24 @@ test "V39 23A regressions: PaletteRows lease/clearPublished, ShortcutLabels, sta
         try t.expect(!app_input.paletteInsertStillValid(&h.app, owner, windows.number(target_hwnd), &plan));
         h.app.active_job = null;
 
-        // 4. Editor.openLinkWithCandidate failure must reset to .closed cleanly on direct *Management host.
+        // 4. Editor.openLinkWithCandidate failure must reset to .closed cleanly on Palette's library host.
         var sink: TestSink = .{ .changed_result = false };
-        var mgmt: management.Management = .{
-            .storage = .{ .db = &h.store.db, .snapshot = &h.app.snapshot },
+        var pal: view.Palette = .{
             .shell = .{ .host_port = sink.hostPort() },
         };
+        pal.attachStorage(&h.store.db, &h.app.snapshot);
         var editor: editor_ui.Editor = .{};
         const bad_candidate: editor_ui.ChannelRequest = .{};
-        try t.expectError(error.ChannelMissing, editor.openLinkWithCandidate(mgmt.editorHost(), "", &bad_candidate, false));
+        try t.expectError(error.ChannelMissing, editor.openLinkWithCandidate(pal.library.editorHost(), "", &bad_candidate));
         try t.expect(editor.openEditor() == null and !editor.isOpening());
     }
 
-    // 5. Policy.requestRestart returns .recall_manager / .recall_modal directly without redundant gates.
+    // 5. Policy.requestRestart returns .recall_editor / .recall_modal directly without redundant gates.
     {
         var snap: interaction.Snapshot = .{};
-        snap.manager_scope = interaction.LoopScope.fromKind(.modal_dialog);
-        try t.expectEqual(interaction.RestartDecision.recall_manager, interaction.Policy.requestRestart(snap, false));
-        snap.manager_scope = .{};
+        snap.editor_scope = interaction.LoopScope.fromKind(.modal_dialog);
+        try t.expectEqual(interaction.RestartDecision.recall_editor, interaction.Policy.requestRestart(snap, false));
+        snap.editor_scope = .{};
         snap.app_scope = interaction.LoopScope.fromKind(.modal_dialog);
         try t.expectEqual(interaction.RestartDecision.recall_modal, interaction.Policy.requestRestart(snap, false));
         snap.app_scope = .{};
@@ -520,10 +520,10 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
 }
 
 test "V49 M1 P0: auto_mode profile1 shortcut uses App.effectiveProfileId (supporting >64B IDs) and Policy.canFinishQuit blocks during manager_editing" {
-    // 1. Policy.canFinishQuit must block quit while manager_scope.modal_dialog (Editor) is active.
+    // 1. Policy.canFinishQuit must block quit while editor_scope.modal_dialog (Editor) is active.
     try t.expect(!interaction.Policy.canFinishQuit(.{
         .lifecycle = .quitting,
-        .manager_scope = interaction.LoopScope.fromKind(.modal_dialog),
+        .editor_scope = interaction.LoopScope.fromKind(.modal_dialog),
     }));
     try t.expect(interaction.Policy.canFinishQuit(.{
         .lifecycle = .quitting,

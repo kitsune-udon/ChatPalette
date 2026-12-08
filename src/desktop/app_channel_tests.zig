@@ -30,7 +30,7 @@ test "V44 28A: handoff_active policy, null-window timers, resolveFailureKind, an
     {
         const guard = h.app.coordinator.enterHandoff();
         defer guard.end();
-        const snap = h.app.interactionState(false);
+        const snap = h.app.interactionState();
         try t.expect(snap.handoff_active);
         try t.expect(!interaction.Policy.operationIdle(snap));
         try t.expect(!interaction.Policy.canEdit(snap));
@@ -38,10 +38,10 @@ test "V44 28A: handoff_active policy, null-window timers, resolveFailureKind, an
         try t.expectEqual(interaction.ShowPaletteDecision.reject, interaction.Policy.showPalette(snap, false));
         try t.expectEqual(interaction.ShortcutDispatchDecision.reject, interaction.Policy.shortcutDispatch(snap, .palette));
         h.app.coordinator.setLifecycle(.quitting);
-        try t.expect(!interaction.Policy.canFinishQuit(h.app.interactionState(false)));
+        try t.expect(!interaction.Policy.canFinishQuit(h.app.interactionState()));
         h.app.coordinator.setLifecycle(.running);
     }
-    try t.expect(!h.app.interactionState(false).handoff_active);
+    try t.expect(!h.app.interactionState().handoff_active);
 
     // 2. ReactionTimer and showReactionResult guard null HWND without calling SetTimer(null, ...).
     var rt = app_state.ReactionTimer.init(900);
@@ -156,7 +156,7 @@ test "handleDetectDone and finishShowAfterDetectWithStatus release queue.active 
     try t.expect(app.queue.active);
     app.coordinator.setLifecycle(.quitting);
     var target2: app_state.PaletteTarget = .{ .shortcut = ticket2 };
-    main.finishShowAfterDetectWithStatus(&app, &target2, null, "quitting", false);
+    main.finishShowAfterDetectWithStatus(&app, &target2, "quitting", false);
     try t.expect(!app.queue.active);
     try t.expect(testTakeQuitMessage(&app) != null);
 }

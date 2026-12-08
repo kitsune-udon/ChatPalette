@@ -1,4 +1,4 @@
-//! Leaf user-facing message and error formatting helpers (breaks `management.zig` <-> `app_ui.zig` cycle).
+//! Leaf user-facing message and error formatting helpers shared across Palette library and host workflows.
 const std = @import("std");
 const windows = @import("desktop_win");
 const win = windows.api;
@@ -17,6 +17,24 @@ pub fn settingsReadReason(cause: anyerror) []const u8 {
 
 pub fn backupFailureReason(cause: anyerror) []const u8 {
     return if (cause == error.FileInUse) "ファイルが使用中です。" else @errorName(cause);
+}
+
+pub fn operationFailureReason(cause: anyerror) []const u8 {
+    return switch (cause) {
+        error.StoreClosed => "設定ファイルが閉じられているため保存できませんでした。",
+        error.DatabaseChanged => "他の操作で設定が更新されたため保存できませんでした。やり直してください。",
+        error.FileInUse => "設定ファイルが別の処理で使用中です。少し待ってからやり直してください。",
+        error.AccessDenied => "ファイルへのアクセス権がないため操作を完了できませんでした。",
+        error.DuplicateShortcut => "キーの割当が重複しています。",
+        error.InvalidShortcut => "キーの割当が不正です。パレット・リアクション実行・停止にはキーが必要です。",
+        error.UnsupportedJsonVersion => "未対応の設定形式です。対応するChatPaletteで開いてください。",
+        error.InvalidPreferences => "共通設定が見つからないか、保存されている設定値が不正です。",
+        error.InvalidJson, error.InvalidJsonShape, error.InvalidJsonSize, error.DuplicateJsonField, error.InvalidUtf8 => "設定ファイルの形式または内容が不正です。",
+        error.FileTooBig => "ファイルサイズが上限を超えています。",
+        error.JsonFileDialog => "ファイル選択ダイアログを開けませんでした。",
+        error.OutOfMemory => "メモリが不足しているため操作を完了できませんでした。",
+        else => "操作を完了できませんでした。",
+    };
 }
 
 pub fn reportBackupFailure(source: []const u8, cause: anyerror) void {

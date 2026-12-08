@@ -291,8 +291,6 @@ pub const HostCommand = union(enum) {
     // Palette commands
     palette_insert: usize,
     palette_stop,
-    palette_manage,
-    palette_link,
     palette_support: win.HWND,
     palette_reaction_menu: win.HWND,
     palette_mode: bool,
@@ -301,25 +299,15 @@ pub const HostCommand = union(enum) {
         choice: ReactionChoice,
         save_defaults: bool,
     },
+    palette_key_capture: bool,
 
-    // Management commands
-    management_back,
-    management_support: win.HWND,
-    management_shortcuts,
-    management_start_channel_lookup: struct {
-        origin: []const u8,
-        return_to_palette: bool,
-    },
-    management_popup: bool,
-    management_editor_state: struct {
+    // Palette-hosted library editor / popup commands
+    library_start_channel_lookup: []const u8,
+    library_popup: bool,
+    library_editor_state: struct {
         open: bool,
         owner: win.HWND = null,
     },
-
-    // ShortcutDialog commands
-    shortcut_opened: win.HWND,
-    shortcut_closed,
-    shortcut_parent_restore_failed: win.HWND,
 
     // Cross-screen events & nested menu loops
     post_event: HostEvent,
@@ -328,21 +316,45 @@ pub const HostCommand = union(enum) {
 
 /// Synchronous boolean queries / confirmations from screens to `App`.
 pub const HostQuery = union(enum) {
-    management_changed,
-    management_edit_allowed,
-    management_start_channel_verify: struct {
+    library_changed,
+    library_edit_allowed,
+    library_start_channel_verify: struct {
         editor_window: win.HWND,
         editor_generation: u64,
         target_id: []const u8,
         display_name: []const u8,
     },
-    management_confirm: ConfirmDialogRequest,
+    library_confirm: ConfirmDialogRequest,
     shortcut_save: struct {
         dialog: win.HWND,
         keys: [shortcuts.action_count][]const u8,
     },
     shortcut_confirm: ConfirmDialogRequest,
 };
+
+/// Reusable non-generic one-way event bridge for child tabs and controllers.
+pub fn EventPort(comptime Event: type) type {
+    return struct {
+        ctx: *anyopaque,
+        dispatch: *const fn (*anyopaque, Event) void,
+
+        pub fn send(self: @This(), event: Event) void {
+            self.dispatch(self.ctx, event);
+        }
+    };
+}
+
+/// Reusable non-generic typed action/query bridge for modal editors and controllers.
+pub fn ActionPort(comptime Action: type, comptime Ret: type) type {
+    return struct {
+        ctx: *anyopaque,
+        dispatch: *const fn (*anyopaque, Action) Ret,
+
+        pub fn call(self: @This(), action: Action) Ret {
+            return self.dispatch(self.ctx, action);
+        }
+    };
+}
 
 /// Non-generic host port separating void commands (`send`) from typed boolean queries (`query` / `tryQuery`).
 pub const HostPort = struct {
