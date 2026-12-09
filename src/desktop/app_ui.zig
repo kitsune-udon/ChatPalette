@@ -53,7 +53,7 @@ pub fn chooseReactionMenu(parent: win.HWND, anchor: win.HWND) u16 {
 pub fn presentExisting(app: *App) void {
     if (!app.startup_ready) return;
     switch (interaction.Policy.presentExisting(app.interactionState())) {
-        .reject => return,
+        .reject, .recall_shortcuts => return,
         .busy_notice => return app.announceBusyRecall(),
         .recall_editor => {
             if (app.ui.palette.activeEditorWindow()) |editor| windows.recallOwnedWindow(editor) else app.ui.palette.show();
@@ -68,20 +68,19 @@ pub fn presentExisting(app: *App) void {
     if (app.ui.palette.window != null and win.IsWindowVisible(app.ui.palette.window) != 0) {
         windows.recallOwnedWindow(app.ui.palette.window);
     } else if (ensurePalette(app)) {
-        app.ui.palette.operationButtons(app.paletteOperationsAllowed(), app.reactionButtonsActive());
+        app_state.syncOperationButtons(app);
         app.ui.palette.show();
     }
 }
 
 pub fn ensurePalette(app: *App) bool {
     if (app.ui.palette.window == null) {
-        var reg_buf: [192]u8 = undefined;
         app.ui.palette.openAndHydrate(.{
             .host_port = app.host_port,
             .db = app.db,
             .snapshot = &app.snapshot,
             .effective_profile_id = app.effectiveProfileId(),
-            .registration_label = app.registrationLabel(input.browser(app.target), &reg_buf),
+            .registration_label = app.registrationLabel(input.browser(app.target)),
             .operations_allowed = app.paletteOperationsAllowed(),
             .stop_active = app.reactionButtonsActive(),
         }) catch {
@@ -98,17 +97,25 @@ pub fn ensurePalette(app: *App) bool {
 // Settings Persistence, Profile Selection, Shortcut Save & JSON Import
 // ============================================================================
 
-pub fn writePreferences(app: *App, requested: storage.Preferences) !void {
+fn writePreferencesCore(app: *App, requested: storage.Preferences, refresh_library: bool) !void {
     const bindings = try storage.validatePreferences(requested);
     try app.db.savePreferencesForSnapshot(&app.snapshot, requested);
     app.input_settings_revision +%= 1;
     if (!std.meta.eql(app.keyboard.tracker.bindings, bindings))
         app.keyboard.replaceBindings(bindings);
-    app.libraryChanged();
+    if (refresh_library) app.libraryChanged();
+}
+
+pub fn writePreferences(app: *App, requested: storage.Preferences) !void {
+    return writePreferencesCore(app, requested, true);
+}
+
+/// Persists reaction default preferences without triggering a full Danmaku/Library view refresh.
+pub fn writeReactionPreferences(app: *App, requested: storage.Preferences) !void {
+    return writePreferencesCore(app, requested, false);
 }
 
 pub fn changeProfile(app: *App, index: usize) void {
-    if (app.ui.palette.isRefreshing()) return;
     if (!app.canStartEdit()) return app.refreshPalette();
     const id = app.ui.palette.resolveProfileChoice(app.snapshot.data, index) orelse {
         app.refreshPalette();
@@ -155,8 +162,11 @@ pub fn saveFailure(app: *App, parent: win.HWND, failure: anyerror) void {
     _ = app.showMessageBox(parent, messages.operationFailureReason(failure), windows.wide("操作に失敗しました"), win.MB_ICONERROR);
 }
 
-pub fn saveShortcutDraft(app: *App, _: win.HWND, keys: [storage.action_count][]const u8) bool {
-    if (app.isQuitting()) return false;
+pub fn saveShortcutDraft(app: *App, keys: [storage.action_count][]const u8) bool {
+    if (!app.canStartEdit()) {
+        if (!app.isQuitting()) app.ui.palette.alert("前の処理が完了してから保存してください。");
+        return false;
+    }
     var next = app.snapshot.data.preferences;
     next.shortcut_keys = keys;
     writePreferences(app, next) catch |failure| {

@@ -337,15 +337,15 @@ pub const Batch = struct {
     ) !void {
         const shared = exec.shared;
         if (target == null or win.GetForegroundWindow() != target) return error.ForegroundChanged;
-        if (exec.isAborted()) return error.InputCancelled;
+        if (exec.abortReason()) |reason| return switch (reason) {
+            .cancelled => error.InputCancelled,
+            .deadline_exceeded => error.ResolveDeadlineExceeded,
+        };
         if (self.event_count == 0) return;
 
         var stack_chunk: [256]win.INPUT = undefined;
         const buf_len = @max(@as(usize, 6), @min(stack_chunk.len, self.event_count));
         const chunk_buf: []win.INPUT = stack_chunk[0..buf_len];
-
-        if (win.GetForegroundWindow() != target) return error.ForegroundChanged;
-        if (exec.isAborted()) return error.InputCancelled;
 
         if (shared) |s| s.beginSendingInput();
         defer if (shared) |s| s.endSendingInput();
@@ -375,9 +375,12 @@ pub const Batch = struct {
                 restoreModifiers(physical_mask, shared, null, false);
                 return error.ForegroundChanged;
             }
-            if (exec.isAborted()) {
+            if (exec.abortReason()) |reason| {
                 restoreModifiers(physical_mask, shared, null, false);
-                return error.InputCancelled;
+                return switch (reason) {
+                    .cancelled => error.InputCancelled,
+                    .deadline_exceeded => error.ResolveDeadlineExceeded,
+                };
             }
         }
 

@@ -274,6 +274,16 @@ pub const UnitTestSpec = struct {
 
 pub const unit_test_specs = [_]UnitTestSpec{
     .{
+        .name = "chatpalette-win-abi-tests",
+        .group = .headless,
+        .module = .{ .reuse = .win_abi_core },
+    },
+    .{
+        .name = "chatpalette-desktop-win-tests",
+        .group = .headless,
+        .module = .{ .reuse = .desktop_win },
+    },
+    .{
         .name = "chatpalette-app-tests",
         .group = .headless,
         .module = .{ .reuse = .desktop },
@@ -345,10 +355,60 @@ pub const palette_tab_files = [_][]const u8{
     "palette_shortcuts.zig",
     "palette_library.zig",
 };
+/// Helper modules owned by `palette_danmaku_tab.zig`: must not import any tab or `palette.zig`.
+pub const palette_danmaku_helper_files = [_][]const u8{
+    "palette_card_renderer.zig",
+    "palette_list_interaction.zig",
+};
 pub const desktop_leaf_files = [_][]const u8{
     "messages.zig",
     "ui_contract.zig",
 };
+
+/// Centralized boundary whitelists enforced by `tools/hygiene_tests.zig`.
+pub const allowed_extern_files = [_][]const u8{
+    "src/win32/core.zig",
+    "src/win32/http.zig",
+    "src/win32/ui.zig",
+    "src/win32/uia.zig",
+    "src/win32/tools.zig",
+    "tests/integration/test_win_abi.zig",
+};
+pub const allowed_global_var_files = [_][]const u8{
+    "src/desktop/input.zig",
+    "src/desktop/win.zig",
+    "src/win32/sync.zig",
+};
+pub const allowed_src_c_allocator_files = [_][]const u8{
+    "src/desktop/win.zig",
+    "src/desktop/worker_host.zig",
+    "src/worker/main.zig",
+    "src/worker/protocol.zig",
+    "src/worker/session.zig",
+    "src/worker/windows.zig",
+};
+pub const allowed_set_window_pos_files = [_][]const u8{
+    "src/desktop/win.zig",
+};
+pub const allowed_move_window_files = [_][]const u8{
+    "src/desktop/viewport.zig",
+};
+pub const allowed_create_window_files = [_][]const u8{
+    "src/desktop/win.zig",
+    "src/desktop/window_shell.zig",
+    "src/desktop/main.zig",
+};
+pub const allowed_raw_rgb_files = [_][]const u8{
+    "src/desktop/win.zig",
+};
+pub const allowed_error_name_files = [_][]const u8{
+    "src/desktop/main.zig",
+    "src/desktop/messages.zig",
+};
+pub const allowed_tools_c_allocator_files = [_][]const u8{
+    "tools/main.zig",
+};
+
 pub const dag_checked_dirs = [_][]const u8{
     "src/domain",
     "src/desktop_core",

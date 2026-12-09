@@ -79,39 +79,35 @@ pub const Registration = struct {
     }
 };
 
-fn encodedJsonStringLen(value: []const u8) usize {
-    var discarding = std.Io.Writer.Discarding.init(&.{});
-    std.json.Stringify.encodeJsonString(value, .{}, &discarding.writer) catch unreachable;
-    return @intCast(discarding.count);
-}
+const keyLit = json2_schema.keyLit;
 
-fn decimalIntLen(value: i32) usize {
-    var buf: [16]u8 = undefined;
-    return (std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable).len;
-}
-
-/// Computes the exact canonical JSON byte length of `reg` without heap allocation,
-/// matching `storage/codec.writeRegistrationJson` byte-for-byte via `json2_schema`.
-pub fn encodedRegistrationSize(reg: Registration) usize {
+/// Canonical fixed-schema registration JSON writer shared by `encodedRegistrationSize`
+/// and `storage/codec.zig`, guaranteeing byte-for-byte identical size accounting and output.
+pub fn writeRegistrationJson(w: *std.Io.Writer, reg: Registration) !void {
     const RegKey = json2_schema.RegKey;
     const TokenKey = json2_schema.TokenKey;
-    // {"<browser>":<str>,"<tokens>":[...]}
-    var total: usize = 1 + (2 + @tagName(RegKey.browser).len + 1) + encodedJsonStringLen(reg.browser) +
-        1 + (2 + @tagName(RegKey.tokens).len + 1) + 1 + 2;
-    const token_overhead: usize = 1 +
-        (2 + @tagName(TokenKey.name).len + 1) +
-        1 + (2 + @tagName(TokenKey.id).len + 1) +
-        1 + (2 + @tagName(TokenKey.class).len + 1) +
-        1 + (2 + @tagName(TokenKey.type).len + 1) + 1;
+    try w.writeAll("{" ++ keyLit(RegKey, .browser));
+    try std.json.Stringify.encodeJsonString(reg.browser, .{}, w);
+    try w.writeAll("," ++ keyLit(RegKey, .tokens) ++ "[");
     for (reg.tokens, 0..) |tok, i| {
-        if (i != 0) total += 1;
-        total += token_overhead +
-            encodedJsonStringLen(tok.name) +
-            encodedJsonStringLen(tok.id) +
-            encodedJsonStringLen(tok.class) +
-            decimalIntLen(tok.type);
+        if (i != 0) try w.writeByte(',');
+        try w.writeAll("{" ++ keyLit(TokenKey, .name));
+        try std.json.Stringify.encodeJsonString(tok.name, .{}, w);
+        try w.writeAll("," ++ keyLit(TokenKey, .id));
+        try std.json.Stringify.encodeJsonString(tok.id, .{}, w);
+        try w.writeAll("," ++ keyLit(TokenKey, .class));
+        try std.json.Stringify.encodeJsonString(tok.class, .{}, w);
+        try w.print("," ++ keyLit(TokenKey, .type) ++ "{d}}}", .{tok.type});
     }
-    return total;
+    try w.writeAll("]}");
+}
+
+/// Computes the exact canonical JSON byte length of `reg` without heap allocation
+/// by streaming `writeRegistrationJson` into a single discarding writer.
+pub fn encodedRegistrationSize(reg: Registration) usize {
+    var discarding = std.Io.Writer.Discarding.init(&.{});
+    writeRegistrationJson(&discarding.writer, reg) catch unreachable;
+    return @intCast(discarding.count);
 }
 
 /// Validates a single registration's browser name, token strings (UTF-8 / no-NUL),
@@ -142,9 +138,10 @@ pub const BudgetTracker = struct {
     }
 
     pub fn add(self: *BudgetTracker, allocator: std.mem.Allocator, browser: []const u8, canonical_len: usize) !void {
-        self.total_bytes += canonical_len;
-        if (self.total_bytes > max_registrations_bytes) return error.RegistrationsTooLarge;
+        const next_total = self.total_bytes +| canonical_len;
+        if (next_total > max_registrations_bytes) return error.RegistrationsTooLarge;
         if ((try self.seen_browsers.getOrPut(allocator, browser)).found_existing) return error.DuplicateRegistration;
+        self.total_bytes = next_total;
     }
 };
 

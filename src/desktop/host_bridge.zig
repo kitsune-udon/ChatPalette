@@ -4,6 +4,7 @@ const std = @import("std");
 const ui_contract = @import("ui_contract");
 const windows = @import("desktop_win");
 const win = windows.api;
+const OrderedMutex = windows.core.sync.OrderedMutex;
 const shortcuts = @import("shortcuts.zig");
 
 pub const wm_host_event = ui_contract.wm_host_event;
@@ -22,6 +23,15 @@ pub const ReactionChoice = struct {
     kind: u8,
     count: u32,
     interval: u32,
+};
+
+/// Events enqueued via `EventQueue.push` / `pushFromWorker` (shortcuts use the lock-free `ShortcutRing`).
+pub const QueuedEvent = union(enum) {
+    drain,
+    advance_reaction: ReactionGen,
+    popup_closed,
+    stop_reaction,
+    worker_done: u64,
 };
 
 pub const HostEvent = union(enum) {
@@ -73,35 +83,26 @@ pub const ShortcutRing = struct {
 };
 
 pub const EventQueue = struct {
-    const Flags = packed struct(u8) {
-        drain: bool = false,
-        popup_closed: bool = false,
-        stop_reaction: bool = false,
-        _pad: u5 = 0,
-
-        fn any(self: Flags) bool {
-            return @as(u8, @bitCast(self)) != 0;
-        }
-    };
-
-    mutex: std.Thread.Mutex = .{},
-    flags: Flags = .{},
+    mutex: OrderedMutex(0) = .{},
+    drain_pending: bool = false,
     advance_reaction: ?ReactionGen = null,
     /// Single completion slot matching `HostCore.completed` (at most 1 in-flight request).
     worker_done: ?u64 = null,
     /// Lock-free SPSC shortcut ring populated from `WH_KEYBOARD_LL` without acquiring `mutex`.
     shortcut_ring: ShortcutRing = .{},
     stop_pending_atomic: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    popup_closed_atomic: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     host_window_atomic: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     wakeup_posted_atomic: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn clearLocked(self: *EventQueue) void {
-        self.flags = .{};
+        self.drain_pending = false;
         self.advance_reaction = null;
         self.worker_done = null;
         self.shortcut_ring.clear();
         self.stop_pending_atomic.store(false, .release);
+        self.popup_closed_atomic.store(false, .release);
         self.wakeup_posted_atomic.store(false, .release);
     }
 
@@ -164,10 +165,11 @@ pub const EventQueue = struct {
     }
 
     fn isEmptyLocked(self: *const EventQueue) bool {
-        return !self.flags.any() and
+        return !self.drain_pending and
             self.advance_reaction == null and
             self.worker_done == null and
             !self.stop_pending_atomic.load(.seq_cst) and
+            !self.popup_closed_atomic.load(.seq_cst) and
             self.shortcut_ring.isEmpty();
     }
 
@@ -184,18 +186,17 @@ pub const EventQueue = struct {
         return accepted;
     }
 
-    fn mergeLocked(self: *EventQueue, event: HostEvent) void {
+    fn mergeLocked(self: *EventQueue, event: QueuedEvent) void {
         switch (event) {
-            .drain => self.flags.drain = true,
-            .popup_closed => self.flags.popup_closed = true,
-            .stop_reaction => self.flags.stop_reaction = true,
+            .drain => self.drain_pending = true,
+            .popup_closed => self.popup_closed_atomic.store(true, .seq_cst),
+            .stop_reaction => self.stop_pending_atomic.store(true, .seq_cst),
             .advance_reaction => |generation| self.advance_reaction = generation,
             .worker_done => |request_id| self.worker_done = request_id,
-            .shortcut => unreachable,
         }
     }
 
-    fn pushInternal(self: *EventQueue, explicit_window: win.HWND, event: HostEvent) bool {
+    fn pushInternal(self: *EventQueue, explicit_window: win.HWND, event: QueuedEvent) bool {
         var target: win.HWND = null;
         {
             self.mutex.lock();
@@ -208,41 +209,38 @@ pub const EventQueue = struct {
     }
 
     /// GUI-thread event enqueue with coalesced `wm_host_event` delivery (works identically in main and nested loops).
-    pub fn push(self: *EventQueue, host_window: win.HWND, event: HostEvent) bool {
+    pub fn push(self: *EventQueue, host_window: win.HWND, event: QueuedEvent) bool {
         return self.pushInternal(host_window, event);
     }
 
     /// Thread-safe enqueue for background worker threads: never touches GUI-only `App` state.
-    pub fn pushFromWorker(self: *EventQueue, event: HostEvent) void {
+    pub fn pushFromWorker(self: *EventQueue, event: QueuedEvent) void {
         _ = self.pushInternal(null, event);
     }
 
     pub fn hasPending(self: *EventQueue) bool {
-        if (self.stop_pending_atomic.load(.seq_cst) or !self.shortcut_ring.isEmpty()) return true;
+        if (self.stop_pending_atomic.load(.seq_cst) or
+            self.popup_closed_atomic.load(.seq_cst) or
+            !self.shortcut_ring.isEmpty()) return true;
         self.mutex.lock();
         defer self.mutex.unlock();
         return !self.isEmptyLocked();
     }
 
     pub fn pop(self: *EventQueue) ?HostEvent {
-        if (self.stop_pending_atomic.swap(false, .seq_cst)) {
-            return .stop_reaction;
-        }
         var repost_target: win.HWND = null;
         const next: ?HostEvent = blk_locked: {
             self.mutex.lock();
             defer self.mutex.unlock();
             const item: ?HostEvent = blk: {
-                if (self.flags.stop_reaction) {
-                    self.flags.stop_reaction = false;
+                if (self.stop_pending_atomic.swap(false, .seq_cst)) {
                     break :blk .stop_reaction;
                 }
                 if (self.worker_done) |request_id| {
                     self.worker_done = null;
                     break :blk .{ .worker_done = request_id };
                 }
-                if (self.flags.popup_closed) {
-                    self.flags.popup_closed = false;
+                if (self.popup_closed_atomic.swap(false, .seq_cst)) {
                     break :blk .popup_closed;
                 }
                 if (self.advance_reaction) |generation| {
@@ -252,8 +250,8 @@ pub const EventQueue = struct {
                 if (self.shortcut_ring.pop()) |ev| {
                     break :blk .{ .shortcut = ev };
                 }
-                if (self.flags.drain) {
-                    self.flags.drain = false;
+                if (self.drain_pending) {
+                    self.drain_pending = false;
                     break :blk .drain;
                 }
                 break :blk null;
@@ -270,6 +268,12 @@ pub const EventQueue = struct {
         };
         if (repost_target != null) _ = self.postWakeup(repost_target);
         return next;
+    }
+
+    pub fn clearReconcile(self: *EventQueue) void {
+        if (self.popup_closed_atomic.load(.acquire)) {
+            self.popup_closed_atomic.store(false, .release);
+        }
     }
 
     pub fn clear(self: *EventQueue) void {
@@ -310,7 +314,7 @@ pub const HostCommand = union(enum) {
     },
 
     // Cross-screen events & nested menu loops
-    post_event: HostEvent,
+    request_stop_reaction,
     nested_loop: bool,
 };
 
@@ -326,7 +330,6 @@ pub const HostQuery = union(enum) {
     },
     library_confirm: ConfirmDialogRequest,
     shortcut_save: struct {
-        dialog: win.HWND,
         keys: [shortcuts.action_count][]const u8,
     },
     shortcut_confirm: ConfirmDialogRequest,

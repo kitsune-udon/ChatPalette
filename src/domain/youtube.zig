@@ -185,10 +185,25 @@ pub fn channelKey(allocator: std.mem.Allocator, address: []const u8) ![]u8 {
 
 fn isValidChannelSegment(segment: []const u8) bool {
     if (segment.len == 0) return false;
-    _ = text.validateStorageText(segment, false) catch return false;
     if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return false;
-    for (segment) |ch| {
-        if (ch <= 0x20 or ch == '/' or ch == '\\') return false;
+    var pos: usize = 0;
+    var units: usize = 0;
+    while (pos < segment.len) {
+        const b = segment[pos];
+        if (b < 0x80) {
+            if (b <= 0x20 or b == 0x7F or b == '/' or b == '\\') return false;
+            units += 1;
+            if (units > text.max_utf16_units) return false;
+            pos += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch return false;
+        if (pos + seq_len > segment.len) return false;
+        const cp = std.unicode.utf8Decode(segment[pos .. pos + seq_len]) catch return false;
+        if ((cp >= 0x80 and cp <= 0x9F) or text.isUnicodeWhitespace(cp)) return false;
+        units += if (cp > 0xFFFF) 2 else 1;
+        if (units > text.max_utf16_units) return false;
+        pos += seq_len;
     }
     return true;
 }

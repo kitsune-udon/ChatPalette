@@ -308,7 +308,7 @@ test "desktop: quit while modal is active refuses without setting quitting and S
     const app = &harness.app;
     _ = try harness.attachDummyHost();
     {
-        const modal_guard = app.coordinator.app_scope.enter(.modal_dialog);
+        const modal_guard = app.coordinator.enter(.modal_dialog, null);
         defer modal_guard.end();
         main.quit(app, false);
         try t.expect(!app.isQuitting());
@@ -316,7 +316,7 @@ test "desktop: quit while modal is active refuses without setting quitting and S
     // D16-2 / D17-1 / D17-2 / D18-2 / D18-3 / V19-2: Popup menus on App or Management, quitting, and confirming/busy states
     // consistently gate idle, edit, menu entry, shortcuts, and the low-level keyboard hook context via InteractionPolicy.
     {
-        const guard = app.coordinator.app_scope.enter(.popup_menu);
+        const guard = app.coordinator.enter(.popup_menu, null);
         defer guard.end();
         try t.expect(app.coordinator.hasPopupMenu());
         try t.expect(!app.canEdit());
@@ -326,7 +326,7 @@ test "desktop: quit while modal is active refuses without setting quitting and S
     }
 
     {
-        const guard = app.coordinator.editor_scope.enter(.popup_menu);
+        const guard = app.coordinator.enterEditor(.popup_menu, null);
         defer guard.end();
         try t.expect(app.coordinator.hasPopupMenu());
         try t.expect(!app.canEdit());
@@ -335,7 +335,7 @@ test "desktop: quit while modal is active refuses without setting quitting and S
     }
 
     {
-        const guard = app.coordinator.editor_scope.enter(.confirm_box);
+        const guard = app.coordinator.enterEditor(.confirm_box, null);
         defer guard.end();
         try t.expect(!app.canStartEdit());
         try t.expect(!main.keyboardContext(app, .chat_focus).browser);

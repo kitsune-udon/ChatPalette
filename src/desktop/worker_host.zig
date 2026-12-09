@@ -24,6 +24,7 @@ const worker_shutdown_wait_ms: u64 = spec_constants.worker_shutdown_wait_ms;
 const max_detached_workers: u32 = spec_constants.max_detached_workers;
 
 const setCurrentThreadName = desktop_win.core.setCurrentThreadName;
+const OrderedMutex = desktop_win.core.sync.OrderedMutex;
 
 pub const AsyncClient = struct {
     pub const State = enum(u8) { idle, active, stopping };
@@ -75,7 +76,7 @@ pub const AsyncClient = struct {
     const WorkerSession = struct {
         core: *HostCore,
         generation: u64,
-        mutex: std.Thread.Mutex = .{},
+        mutex: OrderedMutex(2) = .{},
         cond: std.Thread.Condition = .{},
         done_cond: std.Thread.Condition = .{},
         thread: ?std.Thread = null,
@@ -110,7 +111,7 @@ pub const AsyncClient = struct {
         refs: protocol.RefCount = protocol.RefCount.init(1),
         state: std.atomic.Value(State) = std.atomic.Value(State).init(.idle),
 
-        mutex: std.Thread.Mutex = .{},
+        mutex: OrderedMutex(1) = .{},
         watchdog_cond: std.Thread.Condition = .{},
         watchdog_thread: ?std.Thread = null,
         watchdog_stop: bool = false,
@@ -186,6 +187,56 @@ pub const AsyncClient = struct {
             return .{};
         }
 
+        const DetachedSession = struct {
+            session: *WorkerSession,
+            thread: ?std.Thread = null,
+            finished: bool = false,
+            dropped_pending: ?PendingWork = null,
+
+            fn cleanup(self: *DetachedSession) void {
+                if (self.dropped_pending) |*p| p.deinit();
+                if (self.thread) |t| {
+                    if (self.finished) t.join() else t.detach();
+                }
+                self.session.release();
+            }
+        };
+
+        /// Detaches `s` under `self.mutex` using canonical `self.mutex -> s.mutex` lock order
+        /// and returns all OS handles and heap objects for teardown outside every mutex.
+        fn detachSessionLocked(self: *HostCore, s: *WorkerSession, request_stop: bool) DetachedSession {
+            s.mutex.lock();
+            const already_done = s.done;
+            if (request_stop) {
+                s.stop = true;
+                s.stop_req_id = null;
+            }
+            const dropped_pending = if (request_stop) blk: {
+                const p = s.pending;
+                s.pending = null;
+                break :blk p;
+            } else null;
+            if (!already_done) {
+                s.detached = true;
+                if (!s.counted_detached) {
+                    s.counted_detached = true;
+                    self.detached_workers +|= 1;
+                }
+                if (request_stop) s.cond.signal();
+            } else {
+                s.detached = true;
+            }
+            const thr = s.thread;
+            s.thread = null;
+            s.mutex.unlock();
+            return .{
+                .session = s,
+                .thread = thr,
+                .finished = already_done,
+                .dropped_pending = dropped_pending,
+            };
+        }
+
         fn publishCompletion(
             self: *HostCore,
             req_id: u64,
@@ -195,7 +246,7 @@ pub const AsyncClient = struct {
             var outcome = outcome_in;
             var notify_pair: NotifyPair = .{};
             var drop_outcome = false;
-            var stopped_session: ?*WorkerSession = null;
+            var stopped_session: ?DetachedSession = null;
 
             self.mutex.lock();
             if (self.host_alive and self.active_req_id == req_id and !self.active_claimed and self.session_gen == generation) {
@@ -205,18 +256,7 @@ pub const AsyncClient = struct {
                     if (self.session) |s| {
                         if (s.generation == generation) {
                             self.session = null;
-                            s.mutex.lock();
-                            const already_done = s.done;
-                            s.detached = true;
-                            if (!already_done and !s.counted_detached) {
-                                s.counted_detached = true;
-                                self.detached_workers +|= 1;
-                            }
-                            const thr = s.thread;
-                            s.thread = null;
-                            s.mutex.unlock();
-                            if (thr) |t| t.detach();
-                            stopped_session = s;
+                            stopped_session = self.detachSessionLocked(s, false);
                         }
                     }
                 }
@@ -226,7 +266,11 @@ pub const AsyncClient = struct {
             }
             self.mutex.unlock();
 
-            if (stopped_session) |s| s.release();
+            if (stopped_session) |*det| {
+                // Worker thread itself publishes `.stopped`; detach handle instead of self-joining.
+                det.finished = false;
+                det.cleanup();
+            }
             if (drop_outcome) outcome.deinit();
             self.finishNotify(notify_pair.cb, notify_pair.ctx, req_id);
         }
@@ -259,7 +303,7 @@ pub const AsyncClient = struct {
         c.notify_ctx = ctx;
         c.notify_fn = cb;
         if (ctx == null or cb == null) {
-            while (c.notify_in_flight != 0) c.notify_cond.wait(&c.mutex);
+            while (c.notify_in_flight != 0) c.mutex.wait(&c.notify_cond);
         }
     }
 
@@ -320,7 +364,11 @@ pub const AsyncClient = struct {
         c.mutex.lock();
         if (c.session) |s| s.cancel.abort();
         if (!c.active_claimed and !c.active_is_stop) {
-            c.active_deadline_ms = protocol.nowMs() +| spec_constants.worker_quit_cancel_ms;
+            const quit_deadline = protocol.nowMs() +| spec_constants.worker_quit_cancel_ms;
+            c.active_deadline_ms = if (c.active_deadline_ms == 0)
+                quit_deadline
+            else
+                @min(c.active_deadline_ms, quit_deadline);
             c.watchdog_cond.signal();
         }
         c.mutex.unlock();
@@ -456,46 +504,22 @@ pub const AsyncClient = struct {
         return true;
     }
 
-    fn joinSessionBounded(c: *HostCore, s: *WorkerSession, request_stop: bool, deadline_ms: u64) void {
+    fn joinSessionBounded(c: *HostCore, s: *WorkerSession, deadline_ms: u64) void {
         s.mutex.lock();
-        if (request_stop) {
-            s.stop = true;
-            s.stop_req_id = null;
-            if (s.pending) |*p| {
-                p.deinit();
-                s.pending = null;
-            }
-            s.cond.signal();
-        }
         while (!s.done) {
             const now = protocol.nowMs();
             if (now >= deadline_ms) break;
             const wait_ns = (deadline_ms - now) *| std.time.ns_per_ms;
-            s.done_cond.timedWait(&s.mutex, wait_ns) catch {};
+            s.mutex.timedWait(&s.done_cond, wait_ns) catch {};
         }
         s.mutex.unlock();
 
         // Canonical lock order `c.mutex -> s.mutex` guarantees `c.detached_workers`
         // is incremented BEFORE `workerMain` can observe `s.counted_detached == true`.
         c.mutex.lock();
-        s.mutex.lock();
-        const finished = s.done;
-        const thr = s.thread;
-        s.thread = null;
-        if (!finished and !s.detached) {
-            s.detached = true;
-            s.counted_detached = true;
-            c.detached_workers +|= 1;
-        }
-        s.mutex.unlock();
+        var detached = c.detachSessionLocked(s, false);
         c.mutex.unlock();
-
-        if (finished) {
-            if (thr) |t| t.join();
-        } else {
-            if (thr) |t| t.detach();
-        }
-        s.release();
+        detached.cleanup();
     }
 
     pub fn deinit(self: *AsyncClient) void {
@@ -506,6 +530,7 @@ pub const AsyncClient = struct {
 
         var wt: ?std.Thread = null;
         var session_to_stop: ?*WorkerSession = null;
+        var dropped_pending: ?PendingWork = null;
 
         c.mutex.lock();
         c.host_alive = false;
@@ -519,19 +544,34 @@ pub const AsyncClient = struct {
         session_to_stop = c.session;
         c.session = null;
         if (session_to_stop) |s| {
+            // Signal the worker to stop in parallel with the watchdog (canonical `c.mutex -> s.mutex`).
+            s.mutex.lock();
+            s.stop = true;
+            s.stop_req_id = null;
+            if (s.pending) |p| {
+                dropped_pending = p;
+                s.pending = null;
+            }
+            s.cond.signal();
+            s.mutex.unlock();
             s.cancel.abort();
         }
         c.state.store(.idle, .release);
-        if (c.completed) |*old| {
-            old.deinit();
+        var dropped_completed: ?Completed = null;
+        if (c.completed) |old| {
+            dropped_completed = old;
             c.completed = null;
         }
         if (c.shared_handle) |h| {
             _ = h.state.bumpCancelEpoch();
         }
         c.watchdog_cond.signal();
-        while (c.notify_in_flight != 0) c.notify_cond.wait(&c.mutex);
+        // Wait for any in-flight `notify_fn(notify_ctx, ...)` (leaf EventQueue lock + PostMessageW only)
+        // so `notify_ctx` is never accessed after `deinit()` returns.
+        while (c.notify_in_flight != 0) c.mutex.wait(&c.notify_cond);
         c.mutex.unlock();
+        if (dropped_pending) |*p| p.deinit();
+        if (dropped_completed) |*old| old.deinit();
 
         if (wt) |t| {
             c.mutex.lock();
@@ -539,13 +579,13 @@ pub const AsyncClient = struct {
                 const now = protocol.nowMs();
                 if (now >= shutdown_deadline) break;
                 const wait_ns = (shutdown_deadline - now) *| std.time.ns_per_ms;
-                c.watchdog_done_cond.timedWait(&c.mutex, wait_ns) catch {};
+                c.mutex.timedWait(&c.watchdog_done_cond, wait_ns) catch {};
             }
             const wd_done = c.watchdog_done;
             c.mutex.unlock();
             if (wd_done) t.join() else t.detach();
         }
-        if (session_to_stop) |s| joinSessionBounded(c, s, true, shutdown_deadline);
+        if (session_to_stop) |s| joinSessionBounded(c, s, shutdown_deadline);
 
         c.release();
     }
@@ -561,7 +601,7 @@ pub const AsyncClient = struct {
         }
         while (true) {
             var timed_out_id: u64 = 0;
-            var session_to_release: ?*WorkerSession = null;
+            var detached_session: ?HostCore.DetachedSession = null;
 
             c.mutex.lock();
             if (c.watchdog_stop) {
@@ -571,7 +611,7 @@ pub const AsyncClient = struct {
             }
             if (c.active_claimed or c.active_deadline_ms == 0) {
                 c.watchdog_waiting_deadline_ms = 0;
-                c.watchdog_cond.wait(&c.mutex);
+                c.mutex.wait(&c.watchdog_cond);
                 c.mutex.unlock();
                 continue;
             }
@@ -579,7 +619,7 @@ pub const AsyncClient = struct {
             if (now < c.active_deadline_ms) {
                 c.watchdog_waiting_deadline_ms = c.active_deadline_ms;
                 const wait_ns = (c.active_deadline_ms - now) *| std.time.ns_per_ms;
-                c.watchdog_cond.timedWait(&c.mutex, wait_ns) catch {};
+                c.mutex.timedWait(&c.watchdog_cond, wait_ns) catch {};
                 c.watchdog_waiting_deadline_ms = 0;
                 c.mutex.unlock();
                 continue;
@@ -593,20 +633,7 @@ pub const AsyncClient = struct {
             if (c.session) |s| {
                 s.cancel.abort();
                 c.session = null;
-                s.mutex.lock();
-                const already_done = s.done;
-                s.detached = true;
-                if (!already_done) s.counted_detached = true;
-                s.stop = true;
-                s.cond.signal();
-                const thr = s.thread;
-                s.thread = null;
-                s.mutex.unlock();
-                if (!already_done) {
-                    c.detached_workers +|= 1;
-                }
-                if (thr) |t| t.detach();
-                session_to_release = s;
+                detached_session = c.detachSessionLocked(s, true);
             }
             if (!is_stop) {
                 if (c.shared_handle) |h| {
@@ -620,7 +647,10 @@ pub const AsyncClient = struct {
             );
             c.mutex.unlock();
 
-            if (session_to_release) |s| s.release();
+            if (detached_session) |*det| {
+                det.finished = false;
+                det.cleanup();
+            }
             c.finishNotify(notify_pair.cb, notify_pair.ctx, timed_out_id);
         }
     }
@@ -635,8 +665,10 @@ pub const AsyncClient = struct {
 
             session.mutex.lock();
             const was_counted_detached = session.counted_detached;
-            session.done = true;
-            session.done_cond.broadcast();
+            if (!session.done) {
+                session.done = true;
+                session.done_cond.broadcast();
+            }
             session.mutex.unlock();
 
             if (was_counted_detached) {
@@ -653,14 +685,16 @@ pub const AsyncClient = struct {
 
             session.mutex.lock();
             while (session.pending == null and !session.stop and !session.detached) {
-                session.cond.wait(&session.mutex);
+                session.mutex.wait(&session.cond);
             }
             if (session.detached) {
-                if (session.pending) |*p| {
-                    p.deinit();
-                    session.pending = null;
-                }
+                const dropped = session.pending;
+                session.pending = null;
                 session.mutex.unlock();
+                if (dropped) |p| {
+                    var owned_p = p;
+                    owned_p.deinit();
+                }
                 break;
             }
             if (session.pending) |p| {
@@ -675,6 +709,12 @@ pub const AsyncClient = struct {
                     worker_inst = null;
                 }
                 _ = arena.reset(.free_all);
+                // Mark done before publishing `.stopped` so normal stop does not falsely
+                // count this exiting thread against `detached_workers`.
+                session.mutex.lock();
+                session.done = true;
+                session.done_cond.broadcast();
+                session.mutex.unlock();
                 if (stop_id) |id| {
                     session.core.publishCompletion(id, session.generation, .stopped);
                 }

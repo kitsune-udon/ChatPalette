@@ -298,7 +298,7 @@ pub const IUIAutomationVtbl = extern struct {
     Release: ?*const fn ([*c]IUIAutomation) callconv(.winapi) ULONG = null, // 2
     CompareElements: ?*const fn ([*c]IUIAutomation, [*c]IUIAutomationElement, [*c]IUIAutomationElement, [*c]BOOL) callconv(.winapi) HRESULT = null, // 3
     CompareRuntimeIds: VtblSlot = null, // 4
-    GetRootElement: VtblSlot = null, // 5
+    GetRootElement: ?*const fn ([*c]IUIAutomation, [*c][*c]IUIAutomationElement) callconv(.winapi) HRESULT = null, // 5
     ElementFromHandle: ?*const fn ([*c]IUIAutomation, UIA_HWND, [*c][*c]IUIAutomationElement) callconv(.winapi) HRESULT = null, // 6
     ElementFromPoint: ?*const fn ([*c]IUIAutomation, POINT, [*c][*c]IUIAutomationElement) callconv(.winapi) HRESULT = null, // 7
     GetFocusedElement: ?*const fn ([*c]IUIAutomation, [*c][*c]IUIAutomationElement) callconv(.winapi) HRESULT = null, // 8
@@ -482,6 +482,7 @@ comptime {
         @offsetOf(IUIAutomationElementVtbl, "GetClickablePoint") == 84 * 8);
     std.debug.assert(@sizeOf(IUIAutomationVtbl) == 464 and
         @offsetOf(IUIAutomationVtbl, "CompareElements") == 3 * 8 and
+        @offsetOf(IUIAutomationVtbl, "GetRootElement") == 5 * 8 and
         @offsetOf(IUIAutomationVtbl, "ElementFromHandle") == 6 * 8 and
         @offsetOf(IUIAutomationVtbl, "ElementFromPoint") == 7 * 8 and
         @offsetOf(IUIAutomationVtbl, "GetFocusedElement") == 8 * 8 and
@@ -490,6 +491,7 @@ comptime {
         @offsetOf(IUIAutomationVtbl, "CreateTreeWalker") == 13 * 8 and
         @offsetOf(IUIAutomationVtbl, "get_ControlViewWalker") == 14 * 8 and
         @offsetOf(IUIAutomationVtbl, "get_RawViewWalker") == 16 * 8 and
+        @offsetOf(IUIAutomationVtbl, "get_ControlViewCondition") == 18 * 8 and
         @offsetOf(IUIAutomationVtbl, "CreateCacheRequest") == 20 * 8 and
         @offsetOf(IUIAutomationVtbl, "CreatePropertyCondition") == 23 * 8 and
         @offsetOf(IUIAutomationVtbl, "CreateAndCondition") == 25 * 8 and
@@ -502,7 +504,10 @@ comptime {
         @offsetOf(IUIAutomationValuePatternVtbl, "get_CurrentIsReadOnly") == 5 * 8 and
         @offsetOf(IUIAutomationValuePatternVtbl, "get_CachedValue") == 6 * 8 and
         @offsetOf(IUIAutomationValuePatternVtbl, "get_CachedIsReadOnly") == 7 * 8);
-    std.debug.assert(@sizeOf(IUIAutomationTextRangeVtbl) == 168 and @offsetOf(IUIAutomationTextRangeVtbl, "GetAttributeValue") == 9 * 8);
+    std.debug.assert(@sizeOf(IUIAutomationTextRangeVtbl) == 168 and
+        @offsetOf(IUIAutomationTextRangeVtbl, "Clone") == 3 * 8 and
+        @offsetOf(IUIAutomationTextRangeVtbl, "GetAttributeValue") == 9 * 8 and
+        @offsetOf(IUIAutomationTextRangeVtbl, "MoveEndpointByRange") == 15 * 8);
     std.debug.assert(@sizeOf(IUIAutomationTextPatternVtbl) == 72 and @offsetOf(IUIAutomationTextPatternVtbl, "get_DocumentRange") == 7 * 8);
     std.debug.assert(@sizeOf(IUIAutomationInvokePatternVtbl) == 32 and @offsetOf(IUIAutomationInvokePatternVtbl, "Invoke") == 3 * 8);
     std.debug.assert(@sizeOf(IUIAutomationLegacyIAccessiblePatternVtbl) == 216 and

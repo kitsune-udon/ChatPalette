@@ -40,28 +40,38 @@ fn isWordByte(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
+/// Returns true if `cp` is a Unicode whitespace code point (ASCII whitespace, U+0085, U+00A0,
+/// U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 full-width space).
+pub fn isUnicodeWhitespace(cp: u21) bool {
+    return switch (cp) {
+        9...13, 32, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
+}
+
 /// Returns true if the slice is empty or begins with a Unicode whitespace code point.
 pub fn startsWithUnicodeSpace(value: []const u8) bool {
     if (value.len == 0) return true;
     const len = std.unicode.utf8ByteSequenceLength(value[0]) catch return false;
     if (value.len < len) return false;
     const ch = std.unicode.utf8Decode(value[0..len]) catch return false;
-    return switch (ch) {
-        9...13, 32, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
-        else => false,
-    };
+    return isUnicodeWhitespace(ch);
 }
 
 pub const max_utf16_units: usize = spec_constants.max_text_bytes / 2;
 pub const max_utf8_bytes: usize = max_utf16_units * 3;
 pub const max_id_bytes: usize = spec_constants.max_id_bytes;
 
+/// Validates an identifier in a single pass and returns its UTF-16LE byte count when valid.
+pub fn validIdentityBytes(value: []const u8) ?usize {
+    if (value.len == 0 or value.len > max_id_bytes) return null;
+    return validateStorageText(value, false) catch null;
+}
+
 /// Returns true when `value` is non-empty, <= `max_id_bytes`, contains no C0/DEL/C1 control chars,
 /// and is valid UTF-8 (matching `validateStorageText`'s character-set contract).
 pub fn validIdentity(value: []const u8) bool {
-    if (value.len == 0 or value.len > max_id_bytes) return false;
-    _ = validateStorageText(value, false) catch return false;
-    return true;
+    return validIdentityBytes(value) != null;
 }
 
 /// Validates a storage/input text field under a single character-set contract (rejecting C0 controls
@@ -109,7 +119,7 @@ pub fn validateStorageText(value: []const u8, required: bool) error{ InvalidText
             pos += seq_len;
             continue;
         }
-        has_non_ws = true;
+        if (!isUnicodeWhitespace(cp)) has_non_ws = true;
         units += if (cp > 0xFFFF) 2 else 1;
         if (units > max_utf16_units) return error.TextTooLong;
         pos += seq_len;
@@ -162,6 +172,9 @@ test "hex token, word boundary, whitespace, and UTF-16 helpers enforce exact dom
     try t.expectEqual(@as(usize, 0), try validateStorageText("", false));
     try t.expectEqual(@as(usize, 4), try validateStorageText("  ", false));
     try t.expectError(error.InvalidText, validateStorageText("  ", true));
+    try t.expectError(error.InvalidText, validateStorageText("　", true));
+    try t.expectError(error.InvalidText, validateStorageText(" \u{00a0}　", true));
+    try t.expectEqual(@as(usize, 6), try validateStorageText("あ　い", true));
     try t.expectError(error.InvalidText, validateStorageText(" \t", false));
     try t.expectError(error.InvalidText, validateStorageText("a\x01b", true));
     try t.expectError(error.InvalidText, validateStorageText("a\x7fb", true));

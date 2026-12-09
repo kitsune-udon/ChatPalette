@@ -204,7 +204,7 @@ test "desktop: reaction buttons reconcile a stop while starting and a replacemen
             if (message == win.WM_SETTEXT) {
                 _ = win.RemoveWindowSubclass(hwnd, duringTerminalStatus, id);
                 const probe: *@This() = @ptrFromInt(data);
-                probe.app.queue.enqueue(allocator, .{ .action = .reaction, .window = 1 }, 0, null) catch |failure| {
+                probe.app.queue.enqueue(.{ .action = .reaction, .window = 1 }, 0, null) catch |failure| {
                     probe.replacement_enqueue_error = failure;
                     return win.DefSubclassProc(hwnd, message, wparam, lparam);
                 };
@@ -225,10 +225,10 @@ test "desktop: reaction buttons reconcile a stop while starting and a replacemen
     var app: App = .{ .db = undefined, .snapshot = undefined, .window = host };
     defer app.ui.reaction_progress.close();
     defer app.reactions.timer.deinit(app.window);
-    defer app.queue.deinit(allocator);
+    defer app.queue.deinit();
     app.ui.palette.reaction.start_button = start;
     app.ui.palette.reaction.stop_button = stop_button;
-    app_state.updateReactionButtons(&app);
+    app.ui.palette.operationButtons(true, false);
     var probe: Reentry = .{ .app = &app };
     const job: operations.Reaction = .{ .target = 1, .video = "Fixture0001".*, .page = @splat(0), .kind = 1, .count = 10, .interval = 200 };
 
@@ -252,14 +252,14 @@ test "desktop: reaction buttons reconcile a stop while starting and a replacemen
     try t.expect(win.IsWindowEnabled(start) != 0 and win.IsWindowEnabled(stop_button) == 0);
 
     app.ui.palette.message = status;
-    try app.queue.enqueue(allocator, .{ .action = .reaction, .window = 1 }, 0, null);
+    try app.queue.enqueue(.{ .action = .reaction, .window = 1 }, 0, null);
     const generation = app.queue.generation;
     try t.expect(win.SetWindowSubclass(status, Reentry.duringTerminalStatus, 2, @intFromPtr(&probe)) != 0);
     defer _ = win.RemoveWindowSubclass(status, Reentry.duringTerminalStatus, 2);
     main.drain(&app);
     try t.expectEqual(@as(?anyerror, null), probe.replacement_enqueue_error);
-    try t.expectEqual(@as(usize, 1), app.queue.pending.items.len);
-    try t.expect(!app.queue.active and app.queue.pending.items[0].generation != generation);
+    try t.expectEqual(@as(usize, 1), app.queue.pendingLen());
+    try t.expect(!app.queue.active and app.queue.pendingAt(0).generation != generation);
     try t.expectEqual(feedback.Reason.wrong_window, app.reactions.last_outcome.?.reason);
     try t.expectEqual(@as(u32, 0), app.reactions.last_outcome.?.counts.?.completed);
     try t.expect(win.IsWindowEnabled(start) == 0 and win.IsWindowEnabled(stop_button) != 0);

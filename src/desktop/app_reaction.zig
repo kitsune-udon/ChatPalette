@@ -98,8 +98,14 @@ pub fn startReaction(app: *App, job: operations.Reaction, shortcut_ticket: ?*ope
         if (shortcut_ticket) |t| if (!checkCommandTarget(app, t)) return false;
         return reactionSetupFailed(app, job, shortcut_ticket);
     };
-    if (app.reactions.generation != before_open or (shortcut_ticket == null and app.reactions.revision != revision)) return false;
-    if (shortcut_ticket) |t| if (!checkCommandTarget(app, t)) return false;
+    if (app.reactions.generation != before_open or (shortcut_ticket == null and app.reactions.revision != revision)) {
+        if (!app.reactions.isRunning() and app.reactions.hide_at == null) app.ui.reaction_progress.hide();
+        return false;
+    }
+    if (shortcut_ticket) |t| if (!checkCommandTarget(app, t)) {
+        if (!app.reactions.isRunning() and app.reactions.hide_at == null) app.ui.reaction_progress.hide();
+        return false;
+    };
     const generation = before_open.next();
     app.reactions.generation = generation;
     app.reactions.revision +%= 1;
@@ -138,10 +144,13 @@ pub fn scheduleReactionAdvance(app: *App, generation: ReactionGen, wait_ms: u32)
 }
 
 pub fn scheduleReactionAdvanceNs(app: *App, generation: ReactionGen, wait_ns: u64) bool {
+    app.reactions.advance_queued = false;
     if (wait_ns != 0) return app.reactions.timer.armNs(app.window, .send, wait_ns);
     app.reactions.timer.cancel(app.window);
     if (app.isSessionEnded()) return false;
-    return app.events.push(app.window, .{ .advance_reaction = generation });
+    const pushed = app.events.push(app.window, .{ .advance_reaction = generation });
+    app.reactions.advance_queued = pushed;
+    return pushed;
 }
 
 pub fn openReactionProgress(app: *App, anchor: win.HWND) !void {
@@ -152,24 +161,19 @@ pub fn openReactionProgress(app: *App, anchor: win.HWND) !void {
 
 /// Pure UI progress renderer: updates Palette status + overlay text without implicit timer side effects.
 pub fn updateReactionProgress(app: *App, message: []const u8, phase: feedback.Phase) bool {
-    var len = @min(message.len, summary_capacity);
-    if (len < message.len) {
-        while (len > 0 and (message[len] & 0xc0) == 0x80) len -= 1;
-    }
-    var update: ProgressUpdate = .{ .len = len, .phase = phase, .revision = app.reactions.revision };
-    @memcpy(update.text[0..len], message[0..len]);
-    app.reactions.setPendingProgress(update);
+    app.reactions.setPendingProgress(message, phase);
     // Win32 control updates are synchronous. A newer, nested update takes precedence.
     if (app.reactions.rendering_progress) return true;
     app.reactions.rendering_progress = true;
     defer app.reactions.rendering_progress = false;
     var last_ok = false;
-    while (app.reactions.takePendingProgress()) |current_update| {
+    var current_update: ProgressUpdate = .{ .len = 0, .phase = .running, .revision = 0 };
+    while (app.reactions.takePendingProgressInto(&current_update)) {
         const terminal = current_update.phase == .finished;
         if (terminal and current_update.revision != app.reactions.revision) continue;
         const text = current_update.text[0..current_update.len];
         if (text.len != 0) app.ui.palette.status(text);
-        if (app.reactions.pending_progress != null or (terminal and current_update.revision != app.reactions.revision)) continue;
+        if (app.reactions.has_pending_progress or (terminal and current_update.revision != app.reactions.revision)) continue;
         const overlay_updated = app.ui.reaction_progress.update(text, app.keyboard.tracker.bindings, current_update.phase);
         app.reactions.render_at = win.GetTickCount64();
         last_ok = overlay_updated;
@@ -246,12 +250,13 @@ pub fn saveReactionDefaults(app: *App, options: view.ReactionOptions) !void {
     prefs.reaction_kind = options.kind;
     prefs.reaction_count = options.count;
     prefs.reaction_interval_ms = options.interval;
-    try app_ui.writePreferences(app, prefs);
+    try app_ui.writeReactionPreferences(app, prefs);
 }
 
 pub fn launchPaletteReaction(app: *App, origin: Origin, video: operations.VideoId, page_proof: operations.PageToken, options: view.ReactionOptions) void {
+    if (!origin.isCurrent(app) or !interaction.Policy.canStartPaletteReaction(app.interactionState())) return;
     const delay: u64 = 3000;
-    const handed_off = app.handoffForeground(origin.target, null);
+    const handed_off = app.handoffForeground(origin.target);
     if (!origin.isCurrent(app) or !interaction.Policy.canStartPaletteReaction(app.interactionState())) return;
     if (!handed_off) {
         publishReactionResult(app, origin.target, .wrong_window, null);
@@ -268,8 +273,9 @@ pub fn launchPaletteReaction(app: *App, origin: Origin, video: operations.VideoI
 }
 
 pub fn launchPreparation(app: *App, origin: Origin, video: operations.VideoId, page_proof: operations.PageToken, mode: transport.Mode) void {
+    if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState())) return;
     const target = windows.number(origin.target);
-    const handed_off = app.handoffForeground(origin.target, null);
+    const handed_off = app.handoffForeground(origin.target);
     if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState())) return;
     if (!handed_off) {
         publishReactionResult(app, origin.target, .wrong_window, null);
@@ -279,7 +285,10 @@ pub fn launchPreparation(app: *App, origin: Origin, video: operations.VideoId, p
         if (origin.isCurrent(app)) publishReactionResult(app, origin.target, .unavailable, null);
         return;
     };
-    if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState())) return;
+    if (!origin.isCurrent(app) or !interaction.Policy.canStartEdit(app.interactionState())) {
+        if (!app.reactions.isRunning() and app.reactions.hide_at == null) app.ui.reaction_progress.hide();
+        return;
+    }
     const delay: u32 = if (mode == .reaction_capture) 1000 else 5000;
     app.reactions.generation = app.reactions.generation.next();
     app.reactions.revision +%= 1;
@@ -308,6 +317,7 @@ pub fn launchPreparation(app: *App, origin: Origin, video: operations.VideoId, p
         finishPreparation(app, .unavailable);
         return;
     }
+    app.reactions.advance_queued = false;
     if (!app.reactions.timer.arm(app.window, .preparation, 1000)) {
         finishPreparation(app, .unavailable);
     }
@@ -319,6 +329,7 @@ pub fn preparationCurrent(app: *App, pending: Preparation) bool {
 
 pub fn schedulePreparation(app: *App, pending: Preparation, wait: u32) bool {
     if (!preparationCurrent(app, pending)) return false;
+    app.reactions.advance_queued = false;
     if (app.reactions.timer.arm(app.window, .preparation, wait)) return true;
     finishPreparation(app, .unavailable);
     return false;
@@ -338,7 +349,7 @@ pub fn finishPreparation(app: *App, reason: feedback.Reason) void {
     if (app.reactions.revision == revision and (!app.queue.hasQueuedReaction() or app.queue.target == pending.target)) {
         publishReactionResult(app, @ptrFromInt(pending.target), reason, null);
     }
-    app.onBlockerReleased(.queued);
+    app.notifyBlockerReleased();
 }
 
 pub fn reactionTargetCurrent(app: *App, sending: *const app_state.ReactionState.Sending) bool {
@@ -363,7 +374,7 @@ pub fn finishReaction(app: *App, reason: feedback.Reason) void {
         result.settings = .{ .kind = job.kind, .standard = is_shortcut };
         showReactionResult(app, @ptrFromInt(job.target), result);
     }
-    app.onBlockerReleased(.queued);
+    app.notifyBlockerReleased();
 }
 
 pub fn stop(app: *App) void {
@@ -395,6 +406,7 @@ pub fn stop(app: *App) void {
 }
 
 pub fn resumeReactionTimersAfterPopup(app: *App) void {
+    app.reactions.advance_queued = false;
     switch (app.reactions.activity) {
         .preparing => prepareNow(app),
         .sending => |*sending| {
@@ -438,9 +450,7 @@ pub fn startPreparation(app: *App, mode: transport.Mode) void {
     if (!interaction.Policy.canStartEdit(app.interactionState())) return;
     const origin = reactionOrigin(app);
     if (origin.foreground != null and origin.foreground == app.ui.palette.window and input.browser(origin.target) == null) {
-        const notice = "YouTubeを前面にし、パレットを開いて対象を選んでください。";
-        app.ui.palette.alert(notice);
-        if (origin.isCurrent(app)) publishReactionResult(app, origin.target, .wrong_window, null);
+        app.ui.palette.alert("YouTubeを前面にし、パレットを開いて対象を選んでください。");
         return;
     }
     startReactionContext(app, origin, .{ .prepare = mode });
@@ -462,7 +472,6 @@ pub fn prepareNow(app: *App) void {
     if (!preparationCurrent(app, pending)) return;
     const current_pending = app.reactions.copyPreparation() orelse return;
     startReactionPrepare(app, current_pending);
-    if (app.active_job == null) app_state.reconcileRuntimeState(app, true);
 }
 
 pub fn advanceReaction(app: *App) void {
@@ -501,7 +510,7 @@ pub fn startReactionContext(app: *App, origin: Origin, purpose: ReactionContextP
     };
     app_state.submitTyped(app, .{ .hwnd = windows.number(origin.target), .page = .bind, .op = .browser_context }, .{ .reaction_context = job }) catch {
         publishContextWorkerError(app, origin);
-        app_state.finishAndSchedule(app);
+        app.notifyBlockerReleased();
     };
 }
 
@@ -557,7 +566,7 @@ pub fn startReactionSend(app: *App, generation: ReactionGen) void {
         finishReaction(app, .wrong_window);
         return;
     }
-    const kind = if (job.kind == 6) std.crypto.random.intRangeAtMost(u8, 1, 5) else job.kind;
+    const kind = if (job.kind == 6) app.reactions.nextRandomReactionKind() else job.kind;
     job.markSendStart(sending.clock.read());
     app_state.submitTyped(
         app,
@@ -673,7 +682,11 @@ pub fn handleReactionSendDone(app: *App, state: ReactionSendJob, outcome: app_st
     const observed_at = win.GetTickCount64();
     if (observed_at -| app.reactions.render_at >= 100 or job.remainingMs(sending.clock.read()) >= 100)
         _ = showReactionCounts(app, "リアクションを実行中です。", job.*, .running);
-    if (app.reactions.generation != state.generation or !app.reactions.isSending()) return;
+    if (!app.reactions.isSending()) return;
+    if (app.reactions.generation != state.generation) {
+        finishReaction(app, .stopped);
+        return;
+    }
     const live_sending = app.reactions.sendingPtr().?;
     const wait_ns = live_sending.job.remainingNs(live_sending.clock.read());
     if (!scheduleReactionAdvanceNs(app, state.generation, wait_ns))

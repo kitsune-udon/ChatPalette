@@ -136,17 +136,17 @@ pub const Tracker = struct {
         return null;
     }
 
-    fn putHeldEvent(self: *Tracker, vk: u8, event: Event) void {
+    fn putHeldEvent(self: *Tracker, vk: u8, event: Event) bool {
         for (self.held_events[0..self.held_len]) |*entry| {
             if (entry.vk == vk) {
                 entry.event = event;
-                return;
+                return true;
             }
         }
-        if (self.held_len < max_pending_events) {
-            self.held_events[self.held_len] = .{ .vk = vk, .event = event };
-            self.held_len += 1;
-        }
+        if (self.held_len >= max_pending_events) return false;
+        self.held_events[self.held_len] = .{ .vk = vk, .event = event };
+        self.held_len += 1;
+        return true;
     }
 
     pub fn key(self: *Tracker, vk: u8, released: bool, modifiers: u8, window: usize, browser: bool, stoppable: bool) Decision {
@@ -171,8 +171,8 @@ pub const Tracker = struct {
             return .{ .consume = true, .event = .{ .action = action, .window = window } };
         }
         if (action != .palette and !browser) return .{};
+        if (!self.putHeldEvent(vk, .{ .action = action, .window = window })) return .{};
         self.captured_vks.set(vk);
-        self.putHeldEvent(vk, .{ .action = action, .window = window });
         return .{ .consume = true };
     }
 };
@@ -228,4 +228,13 @@ test "reconcileReleased drops orphaned captured keys while keeping physically he
     try std.testing.expect(!tracker.key('F', false, 0, 20, true, false).consume);
     // Still-held '3' fires normally on release.
     try std.testing.expectEqual(Event{ .action = .shared1, .window = 20 }, tracker.key('3', true, 0, 20, true, false).event.?);
+
+    // Overflowing `held_events` fails open without consuming or setting `captured_vks`.
+    var full = Tracker.init(try validate(default_keys));
+    for (0..Tracker.max_pending_events) |i| {
+        const vk: u8 = @intCast('A' + i);
+        try std.testing.expect(full.keyMatched(vk, false, .chat_focus, 20, true, false).consume);
+    }
+    const overflow = full.keyMatched('Z', false, .chat_focus, 20, true, false);
+    try std.testing.expect(!overflow.consume and !full.isCaptured('Z'));
 }

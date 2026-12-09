@@ -47,7 +47,6 @@ test "only a new browser context proof can inspect a background document" {
         .{ .hwnd = 1234, .page = .bind, .op = .chat_focus },
         .{ .hwnd = 1234, .page = .bind, .op = .reactions_show },
         .{ .hwnd = 1234, .page = .bind, .op = .chat_focus_and_clear },
-        .{ .hwnd = 1234, .video = "ZigTest0001".*, .page = .bind, .op = .{ .reaction_send = .{ .reaction = 1 } } },
     }) |req| {
         try std.testing.expectEqual(@as(?uia_chrome.DocumentLookup, .foreground), main.documentBinding(req));
     }
@@ -60,6 +59,7 @@ test "only a new browser context proof can inspect a background document" {
     for ([_]framing.TypedRequest{
         .{ .hwnd = 1234, .video = "ZigTest0001".*, .page = .bind, .op = .{ .reaction_capture = .{ .x = 0, .y = 0 } } },
         .{ .hwnd = 1234, .video = "ZigTest0001".*, .page = .bind, .op = .reaction_check },
+        .{ .hwnd = 1234, .video = "ZigTest0001".*, .page = .bind, .op = .{ .reaction_send = .{ .reaction = 1 } } },
     }) |req| {
         try std.testing.expect(main.documentBinding(req) == null);
     }
@@ -157,13 +157,13 @@ test "V26-10B regressions: focused_doc vs active_doc separation, fatal COM propa
     provider.setFocusObservations(&chrome_edit, &chrome_edit);
     var obs: uia_chrome.RequestObservation = .{};
     defer obs.deinit();
-    const state = try uia_chrome.documentActiveStateObserved(&client, &window, &doc_a.element, &obs);
+    const state = try uia_chrome.documentActiveStateObserved(&client, &window, &doc_a.element, &obs, .{});
     try t.expectEqual(uia_chrome.DocumentActiveState.active, state);
     try t.expect(obs.hasActiveDocument());
     try t.expectEqual(@as(uia_chrome.RequestObservation.FocusedDocState, .no_document), obs.focusedDocState());
     try t.expect(obs.focusedDocument() == null);
-    try t.expectEqual(uia_input.FocusedInputResult.wrong_input, try uia_input.focusedInputObserved(&client, &window, null, null, &doc_a.element, &obs, t.allocator, null));
-    var observed_chrome = try uia_input.focusedInputObserved(&client, &window, null, .{ .element = &chrome_edit.element, .kind = .chat }, &doc_a.element, &obs, t.allocator, null);
+    try t.expectEqual(uia_input.FocusedInputResult.wrong_input, try uia_input.focusedInputObserved(&client, &window, null, null, &doc_a.element, &obs, .{}, t.allocator, null));
+    var observed_chrome = try uia_input.focusedInputObserved(&client, &window, null, .{ .element = &chrome_edit.element, .kind = .chat }, &doc_a.element, &obs, .{}, t.allocator, null);
     defer if (observed_chrome == .matched) observed_chrome.matched.deinit();
     try t.expectEqual(uia_input.FocusedInputResult.wrong_input, observed_chrome);
 
@@ -396,7 +396,7 @@ test "V31 15B: dead HWND windowFor eviction, SPA PageProof eviction, and verify_
     defer obs_non_chat.deinit();
     try t.expectEqual(
         uia_input.FocusedInputResult.wrong_input,
-        try uia_input.focusedInputObserved(&worker.client, win_ref, null, null, &doc_a.element, &obs_non_chat, t.allocator, null),
+        try uia_input.focusedInputObserved(&worker.client, win_ref, null, null, &doc_a.element, &obs_non_chat, .{}, t.allocator, null),
     );
     try t.expectEqual(uia_chrome.RequestObservation.FocusedDocState.in_document, obs_non_chat.focusedDocState());
     const cached_doc = obs_non_chat.focusedDocument().?;
@@ -419,7 +419,7 @@ test "V31 15B: dead HWND windowFor eviction, SPA PageProof eviction, and verify_
     worker.client.window_alive_fn = DeadHook.alive;
     defer worker.client.window_alive_fn = prev_alive;
     try t.expectError(error.WindowUnavailable, uia_chrome.windowForTracked(&worker.client, provider.hwnd, null));
-    try t.expectEqual(@as(usize, 0), worker.client.windows.count());
+    try t.expectEqual(@as(usize, 0), worker.client.windows.len);
 }
 
 test "V36 20B: input_cache separates chat/comment per page, FocusProof cascades on page eviction, and win.check maps UIA errors" {
@@ -441,7 +441,7 @@ test "V36 20B: input_cache separates chat/comment per page, FocusProof cascades 
     }
 
     const vid: uia_core.Video = "ZigTest0001".*;
-    const tok = try worker.sessions.insertPageSession(win_ref.hwnd, &doc.element, vid, null);
+    const tok = worker.sessions.insertPageSession(win_ref.hwnd, &doc.element, vid);
 
     // 1. Storing `.chat` and `.comment` on the same `(hwnd, page)` retains both entries independently inside the unified PageSession.
     worker.sessions.storeInput(provider.hwnd, tok, vid, &chat_el.element, .chat);
@@ -491,7 +491,7 @@ test "V37 21B: InputKind eviction isolation, light->full doc reset, and document
     defer sessions.deinit();
 
     const vid: uia_core.Video = "ZigTest0001".*;
-    const tok_a = try sessions.insertPageSession(provider.hwnd, &doc_a.element, vid, null);
+    const tok_a = sessions.insertPageSession(provider.hwnd, &doc_a.element, vid);
 
     // 1. Unified PageSession holds both `.chat` and `.comment` cleanly per page token.
     sessions.storeInput(provider.hwnd, tok_a, vid, &chat_a.element, .chat);
@@ -525,7 +525,7 @@ test "V37 21B: InputKind eviction isolation, light->full doc reset, and document
     // 4. focusedInputObserved preserves `.document_changed` when focused chat belongs to doc_b instead of doc_a.
     provider.setFocusObservations(&chat_b, &chat_b);
     obs.reset();
-    var observed = try uia_input.focusedInputObserved(&client, &window, null, null, &doc_a.element, &obs, t.allocator, null);
+    var observed = try uia_input.focusedInputObserved(&client, &window, null, null, &doc_a.element, &obs, .{}, t.allocator, null);
     defer if (observed == .matched) observed.matched.deinit();
     try t.expectEqual(uia_input.FocusedInputResult.document_changed, observed);
 
@@ -610,7 +610,7 @@ test "V44 28B: wake_event wakes WaitBudget on bumpCancelEpoch, reactions.lookup 
             .cancel_epoch = 0, // already bumped above -> immediately aborted
         };
         try t.expectError(
-            error.InputCancelled,
+            error.WorkerRequestCancelled,
             registry.findWithToken(t.allocator, &client, &sessions, win_ref, "V44Abort001".*, profile, &doc.element, @splat('c'), null, aborted_tok),
         );
         try btn.expectReleased();

@@ -77,15 +77,33 @@ pub const RequestObservation = struct {
     prefer_full_focused: bool = false,
     matched_expected_doc: win.ComPtr(win.Element) = .{},
     active_document: win.ComPtr(win.Element) = .{},
+    root_element: win.ComPtr(win.Element) = .{},
     video_obs: VideoObservation = .unknown,
     verified_address_gen: ?u64 = null,
 
-    pub fn reset(self: *RequestObservation) void {
+    /// Clears transient focus/document/video observations before a poll or post-network recheck
+    /// while preserving `verified_address_gen` and `root_element` for the same window.
+    pub fn resetForRecheck(self: *RequestObservation) void {
         self.focused_state.deinit();
         self.matched_expected_doc.deinit();
         self.active_document.deinit();
         self.video_obs = .unknown;
+    }
+
+    pub fn reset(self: *RequestObservation) void {
+        self.resetForRecheck();
+        self.root_element.deinit();
         self.verified_address_gen = null;
+    }
+
+    pub fn rootFor(self: *RequestObservation, core: *UiaCore, hwnd: usize) !*win.Element {
+        if (self.root_element.get()) |el| return el;
+        self.root_element = try core.root(hwnd);
+        return self.root_element.get().?;
+    }
+
+    pub fn clearRoot(self: *RequestObservation) void {
+        self.root_element.deinit();
     }
 
     pub fn deinit(self: *RequestObservation) void {
@@ -98,6 +116,8 @@ pub const RequestObservation = struct {
 
     pub fn resetFocusSample(self: *RequestObservation) void {
         self.focused_state.deinit();
+        self.matched_expected_doc.deinit();
+        self.active_document.deinit();
     }
 
     pub fn isFocusFreshForCommit(self: *const RequestObservation) bool {
@@ -227,28 +247,37 @@ pub fn windowForTracked(core: *UiaCore, hwnd: usize, evicted_stale: ?*bool) !*Wi
     const alive = core.isWindowAlive(hwnd);
     const live_pid: u32 = if (alive) win.windowProcessId(hwnd) else 0;
     const valid_live = alive and (builtin.is_test or live_pid != 0);
-    var hit_idx: ?usize = null;
-    for (windows.slotsSlice(), 0..) |slot, i| {
+    // Fast O(1) lookup for the requested HWND without probing unrelated cached windows.
+    for (&windows.slots, 0..) |slot, i| {
         if (slot) |window| {
-            if (window.hwnd == hwnd) {
-                const pid_mismatch = if (builtin.is_test)
-                    (window.window_pid != 0 and live_pid != 0 and window.window_pid != live_pid)
-                else
-                    (window.window_pid == 0 or live_pid == 0 or window.window_pid != live_pid);
-                if (!valid_live or pid_mismatch) {
-                    if (evicted_stale) |flag_ptr| flag_ptr.* = true;
-                    windows.evictSlot(i);
-                } else {
-                    windows.touch(i);
-                    hit_idx = i;
-                }
-            } else if (!core.isWindowAlive(window.hwnd)) {
+            if (window.hwnd != hwnd) continue;
+            const pid_mismatch = if (builtin.is_test)
+                (window.window_pid != 0 and live_pid != 0 and window.window_pid != live_pid)
+            else
+                (window.window_pid == 0 or live_pid == 0 or window.window_pid != live_pid);
+            if (!valid_live or pid_mismatch) {
+                if (evicted_stale) |flag_ptr| flag_ptr.* = true;
+                windows.evictSlot(i);
+                break;
+            }
+            windows.touch(i);
+            return &windows.slots[i].?;
+        }
+    }
+    if (!valid_live) return error.WindowUnavailable;
+    // Sweep dead windows only on cache miss before allocating a new slot.
+    for (&windows.slots, 0..) |slot, i| {
+        if (slot) |window| {
+            const other_alive = core.isWindowAlive(window.hwnd);
+            const other_pid_mismatch = if (other_alive and !builtin.is_test and window.window_pid != 0)
+                win.windowProcessId(window.hwnd) != window.window_pid
+            else
+                false;
+            if (!other_alive or other_pid_mismatch) {
                 windows.evictSlot(i);
             }
         }
     }
-    if (hit_idx) |i| return &windows.slotsSlice()[i].?;
-    if (!valid_live) return error.WindowUnavailable;
     const automation = core.automation.get().?;
     var condition = try win.integerCondition(automation, sdk.UIA_NativeWindowHandlePropertyId, @bitCast(@as(u32, @truncate(hwnd))));
     defer condition.deinit();
@@ -268,7 +297,7 @@ pub fn windowForTracked(core: *UiaCore, hwnd: usize, evicted_stale: ?*bool) !*Wi
 
 // A page can contain an Edit named "Address". Require the target's native
 // window in the ancestry before crossing any Document boundary.
-fn addressInWindow(core: *UiaCore, window: *Window, element: *win.Element, scratch: std.mem.Allocator) !?struct { check_descendant_focus: bool } {
+fn addressInWindow(core: *UiaCore, window: *Window, element: *win.Element, exec: protocol.ExecutionToken, scratch: std.mem.Allocator) !?struct { check_descendant_focus: bool } {
     const id = try string(scratch, "get_CachedAutomationId", element);
     const name = try string(scratch, "get_CachedName", element);
     if (!youtube.addressLabel(id, name)) return null;
@@ -276,7 +305,7 @@ fn addressInWindow(core: *UiaCore, window: *Window, element: *win.Element, scrat
     const cache = try core.cacheFor(.nav);
     const walker = window.document_walker.get() orelse core.control.get().?;
     const max_depth: usize = if (window.document_walker.get() != null) 8 else 30;
-    var walk = AncestorWalker.init(walker, cache, element, max_depth);
+    var walk = AncestorWalker.init(walker, cache, element, max_depth, exec);
     defer walk.deinit();
     var check_descendant_focus = false;
     while (walk.node() != null) {
@@ -326,6 +355,7 @@ fn findAddressInChrome(
     root_element: *win.Element,
     address_cache: *win.CacheRequest,
     obs: ?*RequestObservation,
+    exec: protocol.ExecutionToken,
     arena: *std.heap.ArenaAllocator,
 ) !ChromeLookup {
     const light_cache = try core.cacheFor(.nav);
@@ -334,6 +364,7 @@ fn findAddressInChrome(
         window: *Window,
         address_cache: *win.CacheRequest,
         obs: ?*RequestObservation,
+        exec: protocol.ExecutionToken,
         arena: *std.heap.ArenaAllocator,
         result: ?(?youtube.VideoContext) = null,
 
@@ -349,16 +380,15 @@ fn findAddressInChrome(
                 defer full.deinit();
                 const full_el = full.get().?;
 
-                const id = string(scratch, "get_CachedAutomationId", full_el) catch |err| if (win.isTransientElementError(err)) break :blk else return err;
-                if (role == sdk.UIA_ComboBoxControlTypeId and !std.mem.eql(u8, id, "urlbar-input")) break :blk;
-                const name = string(scratch, "get_CachedName", full_el) catch |err| if (win.isTransientElementError(err)) break :blk else return err;
-                if (!youtube.addressLabel(id, name)) break :blk;
-                const in_window = self.window.belongs(full_el) catch |err| if (win.isTransientElementError(err)) false else return err;
-                if (!in_window) break :blk;
-                const is_combo = role == sdk.UIA_ComboBoxControlTypeId;
-                const context = currentVideoContext(self.core, full_el, is_combo, true, scratch) catch |err|
+                if (role == sdk.UIA_ComboBoxControlTypeId) {
+                    const id = string(scratch, "get_CachedAutomationId", full_el) catch |err| if (win.isTransientElementError(err)) break :blk else return err;
+                    if (!std.mem.eql(u8, id, "urlbar-input")) break :blk;
+                }
+                const matched = (addressInWindow(self.core, self.window, full_el, self.exec, scratch) catch |err|
+                    if (win.isTransientElementError(err)) null else return err) orelse break :blk;
+                const context = currentVideoContext(self.core, full_el, matched.check_descendant_focus, true, scratch) catch |err|
                     if (err == error.StaleAddress or win.isTransientElementError(err)) break :blk else return err;
-                const gen = self.window.setAddress(full_el, is_combo);
+                const gen = self.window.setAddress(full_el, matched.check_descendant_focus);
                 if (self.obs) |cache| cache.recordAddressVerified(gen);
                 self.result = context;
                 return .stop;
@@ -371,9 +401,10 @@ fn findAddressInChrome(
         .window = window,
         .address_cache = address_cache,
         .obs = obs,
+        .exec = exec,
         .arena = arena,
     };
-    return switch (try uia_core.walkChromeBfs(64, true, 256, 14, core, root_element, light_cache, &visitor)) {
+    return switch (try uia_core.walkChromeBfs(64, true, 256, 14, core, root_element, light_cache, exec, &visitor)) {
         .stopped => .{ .found = visitor.result.? },
         .exhausted => .exhausted_not_found,
         .truncated_or_unsupported => .truncated_or_unsupported,
@@ -381,6 +412,16 @@ fn findAddressInChrome(
 }
 
 pub fn readVideoObserved(core: *UiaCore, window: *Window, obs: ?*RequestObservation, allocator: std.mem.Allocator) !?Video {
+    return readVideoObservedWithToken(core, window, obs, .{}, allocator);
+}
+
+pub fn readVideoObservedWithToken(
+    core: *UiaCore,
+    window: *Window,
+    obs: ?*RequestObservation,
+    exec: protocol.ExecutionToken,
+    allocator: std.mem.Allocator,
+) !?Video {
     if (obs) |cache| {
         switch (cache.video_obs) {
             .known => |vid| return vid,
@@ -388,11 +429,21 @@ pub fn readVideoObserved(core: *UiaCore, window: *Window, obs: ?*RequestObservat
             .unknown => {},
         }
     }
-    const context = (try readVideoContext(core, window, obs, allocator)) orelse return null;
+    const context = (try readVideoContextWithToken(core, window, obs, exec, allocator)) orelse return null;
     return context.id;
 }
 
 pub fn readVideoContext(core: *UiaCore, window: *Window, obs: ?*RequestObservation, allocator: std.mem.Allocator) !?youtube.VideoContext {
+    return readVideoContextWithToken(core, window, obs, .{}, allocator);
+}
+
+pub fn readVideoContextWithToken(
+    core: *UiaCore,
+    window: *Window,
+    obs: ?*RequestObservation,
+    exec: protocol.ExecutionToken,
+    allocator: std.mem.Allocator,
+) !?youtube.VideoContext {
     var stack = std.heap.stackFallback(4096, allocator);
     var arena = std.heap.ArenaAllocator.init(stack.get());
     defer arena.deinit();
@@ -422,10 +473,17 @@ pub fn readVideoContext(core: *UiaCore, window: *Window, obs: ?*RequestObservati
         window.clearAddress();
     }
     if (!core.isWindowAlive(window.hwnd)) return error.WindowUnavailable;
-    var root_element = try core.root(window.hwnd);
-    defer root_element.deinit();
+    try exec.checkAbort();
+    var owned_root: win.ComPtr(win.Element) = .{};
+    defer owned_root.deinit();
+    const root_el = if (obs) |cache_obs|
+        try cache_obs.rootFor(core, window.hwnd)
+    else blk: {
+        owned_root = try core.root(window.hwnd);
+        break :blk owned_root.get().?;
+    };
     const cache = try core.cacheFor(.address);
-    switch (try findAddressInChrome(core, window, root_element.get().?, cache, obs, &arena)) {
+    switch (try findAddressInChrome(core, window, root_el, cache, obs, exec, &arena)) {
         .found => |context| {
             if (obs) |cache_obs| cache_obs.recordVideo(if (context) |c| c.id else null);
             return context;
@@ -436,16 +494,18 @@ pub fn readVideoContext(core: *UiaCore, window: *Window, obs: ?*RequestObservati
         },
         .truncated_or_unsupported => {},
     }
+    try exec.checkAbort();
     const address_cond = try core.conditionFor(.address_controls);
-    var iter = try ElementArrayIter.init(root_element.get().?, sdk.TreeScope_Descendants, address_cond, cache);
+    var iter = try ElementArrayIter.init(root_el, sdk.TreeScope_Descendants, address_cond, cache);
     defer iter.deinit();
     while (try iter.next()) |owned_el| {
+        try exec.checkAbort();
         _ = arena.reset(.retain_capacity);
         const scratch = arena.allocator();
         var element_ptr = owned_el;
         defer element_ptr.deinit();
         const element = element_ptr.get().?;
-        const matched = (addressInWindow(core, window, element, scratch) catch |err| if (win.isTransientElementError(err)) null else return err) orelse continue;
+        const matched = (addressInWindow(core, window, element, exec, scratch) catch |err| if (win.isTransientElementError(err)) null else return err) orelse continue;
         const context = currentVideoContext(core, element, matched.check_descendant_focus, true, scratch) catch |err| if (err == error.StaleAddress or win.isTransientElementError(err)) continue else return err;
         const gen = window.setAddress(element, matched.check_descendant_focus);
         if (obs) |cache_obs| {
@@ -456,21 +516,6 @@ pub fn readVideoContext(core: *UiaCore, window: *Window, obs: ?*RequestObservati
     }
     if (obs) |cache_obs| cache_obs.recordVideo(null);
     return null;
-}
-
-pub fn foregroundObserved(core: *UiaCore, window: *Window, obs: ?*RequestObservation) !bool {
-    if (!window.isForeground()) return false;
-    if (obs) |cache| {
-        switch (cache.focusedDocState()) {
-            .in_document, .no_document => return window.isForeground(),
-            .outside_window => return false,
-            .unknown => {},
-        }
-    }
-    var element = try observeFocused(core, obs);
-    defer element.deinit();
-    const el = element.get() orelse return false;
-    return (try window.belongs(el)) and window.isForeground();
 }
 
 // ============================================================================
@@ -558,18 +603,18 @@ pub fn observeFocusedInput(core: *UiaCore, obs: ?*RequestObservation) !win.ComPt
 }
 
 /// Use the outer browser document so an embedded chat keeps the same page identity.
-pub fn documentOfWithCache(core: *UiaCore, window: *Window, element: *win.Element) !win.ComPtr(win.Element) {
-    return switch (try documentOfDetailed(core, window, element)) {
+pub fn documentOfWithCache(core: *UiaCore, window: *Window, element: *win.Element, exec: protocol.ExecutionToken) !win.ComPtr(win.Element) {
+    return switch (try documentOfDetailed(core, window, element, exec)) {
         .document => |doc| doc,
         .outside_window, .in_window_no_document => .{},
     };
 }
 
-pub fn documentOfDetailed(core: *UiaCore, window: *Window, element: *win.Element) !DocumentLookupResult {
+pub fn documentOfDetailed(core: *UiaCore, window: *Window, element: *win.Element, exec: protocol.ExecutionToken) !DocumentLookupResult {
     const cache = try core.cacheFor(.nav);
     const walker = window.document_walker.get() orelse core.raw.get().?;
     const max_depth: usize = if (window.document_walker.get() != null) 24 else 60;
-    var walk = AncestorWalker.init(walker, cache, element, max_depth);
+    var walk = AncestorWalker.init(walker, cache, element, max_depth, exec);
     defer walk.deinit();
     var outer: win.ComPtr(win.Element) = .{};
     defer outer.deinit();
@@ -612,7 +657,7 @@ fn confirmVisibleDocument(
     return .{ .document = win.ComPtr(win.Element).initRetained(doc_el) };
 }
 
-fn resolveForegroundDocumentDetailed(core: *UiaCore, window: *Window, obs: ?*RequestObservation, allow_visible_fallback: bool, need_input_props: bool) !ForegroundResolve {
+fn resolveForegroundDocumentDetailed(core: *UiaCore, window: *Window, obs: ?*RequestObservation, allow_visible_fallback: bool, need_input_props: bool, exec: protocol.ExecutionToken) !ForegroundResolve {
     if (!window.isForeground()) return .wrong_window;
     if (obs) |cache| {
         const doc_state = cache.focusedDocState();
@@ -636,7 +681,7 @@ fn resolveForegroundDocumentDetailed(core: *UiaCore, window: *Window, obs: ?*Req
         };
         defer focused_ptr.deinit();
         if (focused_ptr.get()) |focused_element| {
-            const lookup_res = documentOfDetailed(core, window, focused_element) catch |err| {
+            const lookup_res = documentOfDetailed(core, window, focused_element, exec) catch |err| {
                 if (win.isTransientElementError(err)) return transientResolveState(window, obs, allow_visible_fallback);
                 return err;
             };
@@ -671,8 +716,11 @@ fn resolveForegroundDocumentDetailed(core: *UiaCore, window: *Window, obs: ?*Req
     if (!allow_visible_fallback) {
         return if (window.isForeground()) .no_focused_document else .wrong_window;
     }
-    const visible_res = uniqueVisibleDocumentDetailed(core, window) catch |err| {
-        if (win.isTransientElementError(err)) return transientResolveState(window, obs, allow_visible_fallback);
+    const visible_res = uniqueVisibleDocumentDetailed(core, window, obs, exec) catch |err| {
+        if (win.isTransientElementError(err)) {
+            if (obs) |cache| cache.clearRoot();
+            return transientResolveState(window, obs, allow_visible_fallback);
+        }
         return err;
     };
     return switch (visible_res) {
@@ -689,9 +737,9 @@ fn resolveForegroundDocumentDetailed(core: *UiaCore, window: *Window, obs: ?*Req
     };
 }
 
-pub fn resolveForegroundDocument(core: *UiaCore, window: *Window, obs: ?*RequestObservation) !ForegroundDocument {
+pub fn resolveForegroundDocument(core: *UiaCore, window: *Window, obs: ?*RequestObservation, exec: protocol.ExecutionToken) !ForegroundDocument {
     const need_input_props = obs != null and obs.?.prefer_full_focused;
-    return (try resolveForegroundDocumentDetailed(core, window, obs, true, need_input_props)).toForegroundDocument();
+    return (try resolveForegroundDocumentDetailed(core, window, obs, true, need_input_props, exec)).toForegroundDocument();
 }
 
 fn pollForegroundDocument(
@@ -709,12 +757,13 @@ fn pollForegroundDocument(
         if (!window.isForeground()) return .{ .result = .wrong_window, .polled = polled.* };
         switch (budget.sleepNext()) {
             .continued => polled.* = true,
-            .timed_out => break,
+            .budget_exhausted => break,
+            .deadline_exceeded => return error.ResolveDeadlineExceeded,
             .cancelled => return .{ .result = .cancelled, .polled = polled.* },
         }
         if (!window.isForeground()) return .{ .result = .wrong_window, .polled = polled.* };
-        obs.reset();
-        switch (try resolveForegroundDocumentDetailed(core, window, obs, allow_visible_fallback, need_input_props)) {
+        obs.resetForRecheck();
+        switch (try resolveForegroundDocumentDetailed(core, window, obs, allow_visible_fallback, need_input_props, budget.exec)) {
             .wrong_window => return .{ .result = .wrong_window, .polled = polled.* },
             .changed => return .{ .result = .changed, .polled = polled.* },
             .no_focused_document => return .{ .result = .no_focused_document, .polled = polled.* },
@@ -738,14 +787,15 @@ pub fn findDocumentObservedBudgeted(
     var polled = false;
     switch (budget.checkBeforeStep()) {
         .continued => {},
-        .timed_out => return .{ .result = .changed, .polled = polled },
+        .budget_exhausted => return .{ .result = .changed, .polled = polled },
+        .deadline_exceeded => return error.ResolveDeadlineExceeded,
         .cancelled => return .{ .result = .cancelled, .polled = polled },
     }
     try budget.start();
     if (window.isForeground()) {
         const allow_visible_fallback = lookup != .focused_only;
         const need_input_props = lookup == .focused_only or obs.prefer_full_focused;
-        const first = try resolveForegroundDocumentDetailed(core, window, obs, allow_visible_fallback, need_input_props);
+        const first = try resolveForegroundDocumentDetailed(core, window, obs, allow_visible_fallback, need_input_props, budget.exec);
         if (first == .transient_focus) {
             var transient_budget = protocol.WaitBudget.fromToken(
                 initial_budget.exec,
@@ -764,8 +814,13 @@ pub fn findDocumentObservedBudgeted(
         return .{ .result = .wrong_window, .polled = polled };
     }
     while (true) {
-        const visible: UniqueDocumentResult = uniqueVisibleDocumentDetailed(core, window) catch |err|
-            if (win.isTransientElementError(err)) .none_yet else return err;
+        const visible: UniqueDocumentResult = uniqueVisibleDocumentDetailed(core, window, obs, budget.exec) catch |err| blk: {
+            if (win.isTransientElementError(err)) {
+                obs.clearRoot();
+                break :blk .none_yet;
+            }
+            return err;
+        };
         switch (visible) {
             .document => |doc| return .{ .result = .{ .document = doc }, .polled = polled },
             .ambiguous => return .{ .result = .changed, .polled = polled },
@@ -775,9 +830,10 @@ pub fn findDocumentObservedBudgeted(
         switch (budget.sleepNext()) {
             .continued => {
                 polled = true;
-                obs.reset();
+                obs.resetForRecheck();
             },
-            .timed_out => return .{ .result = .changed, .polled = polled },
+            .budget_exhausted => return .{ .result = .changed, .polled = polled },
+            .deadline_exceeded => return error.ResolveDeadlineExceeded,
             .cancelled => return .{ .result = .cancelled, .polled = polled },
         }
         if (win.core.IsWindowVisible(hwnd) == 0 or win.core.IsIconic(hwnd) != 0) return .{ .result = .wrong_window, .polled = polled };
@@ -789,10 +845,11 @@ fn considerVisibleDocumentCandidate(
     window: *Window,
     candidate: *win.Element,
     found: *win.ComPtr(win.Element),
+    exec: protocol.ExecutionToken,
 ) !enum { ok, ambiguous } {
     const candidate_offscreen = flag("get_CachedIsOffscreen", candidate) catch |err| if (win.isTransientElementError(err)) return .ok else return err;
     if (candidate_offscreen) return .ok;
-    var outer = documentOfWithCache(core, window, candidate) catch |err| if (win.isTransientElementError(err)) return .ok else return err;
+    var outer = documentOfWithCache(core, window, candidate, exec) catch |err| if (win.isTransientElementError(err)) return .ok else return err;
     defer outer.deinit();
     const outer_el = outer.get() orelse return .ok;
     if (outer_el != candidate) {
@@ -811,22 +868,38 @@ fn considerVisibleDocumentCandidate(
     return .ok;
 }
 
-fn uniqueVisibleDocumentDetailed(core: *UiaCore, window: *Window) !UniqueDocumentResult {
-    var root_element = try core.root(window.hwnd);
-    defer root_element.deinit();
+fn uniqueVisibleDocumentDetailed(core: *UiaCore, window: *Window, obs: ?*RequestObservation, exec: protocol.ExecutionToken) !UniqueDocumentResult {
+    try exec.checkAbort();
+    var owned_root: win.ComPtr(win.Element) = .{};
+    defer owned_root.deinit();
+    const root_el = if (obs) |cache_obs|
+        try cache_obs.rootFor(core, window.hwnd)
+    else blk: {
+        owned_root = try core.root(window.hwnd);
+        break :blk owned_root.get().?;
+    };
     const cache = try core.cacheFor(.nav);
 
     const Visitor = struct {
         core: *UiaCore,
-        window: *Window,
         found: win.ComPtr(win.Element) = .{},
         ambiguous: bool = false,
 
         pub fn visit(self: *@This(), child: *win.Element, role: i32) !uia_core.ChromeBfsAction {
             if (role == document_control_type) {
-                if (try considerVisibleDocumentCandidate(self.core, self.window, child, &self.found) == .ambiguous) {
-                    self.ambiguous = true;
-                    return .stop;
+                // `walkChromeBfs` already filters offscreen elements and stops at outermost Documents
+                // strictly under `root_el`, avoiding redundant parent walks per visible document.
+                if (self.found.get()) |previous| {
+                    switch (try self.core.sameOrStale(previous, child)) {
+                        .equal => {},
+                        .stale => self.found.resetRetained(child),
+                        .not_equal => {
+                            self.ambiguous = true;
+                            return .stop;
+                        },
+                    }
+                } else {
+                    self.found = win.ComPtr(win.Element).initRetained(child);
                 }
                 return .skip_children;
             }
@@ -834,35 +907,37 @@ fn uniqueVisibleDocumentDetailed(core: *UiaCore, window: *Window) !UniqueDocumen
             return .descend;
         }
     };
-    var visitor: Visitor = .{ .core = core, .window = window };
+    var visitor: Visitor = .{ .core = core };
     defer visitor.found.deinit();
 
-    switch (try uia_core.walkChromeBfs(64, false, 256, 14, core, root_element.get().?, cache, &visitor)) {
+    switch (try uia_core.walkChromeBfs(64, false, 256, 14, core, root_el, cache, exec, &visitor)) {
         .stopped => if (visitor.ambiguous) return .ambiguous,
         .exhausted => return if (visitor.found.get() != null) .{ .document = visitor.found.move() } else .none_yet,
         .truncated_or_unsupported => {},
     }
 
+    try exec.checkAbort();
     const condition = try core.conditionFor(.visible_document);
-    var iter = try ElementArrayIter.init(root_element.get().?, sdk.TreeScope_Descendants, condition, cache);
+    var iter = try ElementArrayIter.init(root_el, sdk.TreeScope_Descendants, condition, cache);
     defer iter.deinit();
     var found: win.ComPtr(win.Element) = .{};
     defer found.deinit();
     while (try iter.next()) |cand_owned| {
+        try exec.checkAbort();
         var candidate_ptr = cand_owned;
         defer candidate_ptr.deinit();
-        if (try considerVisibleDocumentCandidate(core, window, candidate_ptr.get().?, &found) == .ambiguous) return .ambiguous;
+        if (try considerVisibleDocumentCandidate(core, window, candidate_ptr.get().?, &found, exec) == .ambiguous) return .ambiguous;
     }
     return if (found.get() != null) .{ .document = found.move() } else .none_yet;
 }
 
-pub fn documentActiveStateObserved(core: *UiaCore, window: *Window, expected: *win.Element, obs: ?*RequestObservation) !DocumentActiveState {
+pub fn documentActiveStateObserved(core: *UiaCore, window: *Window, expected: *win.Element, obs: ?*RequestObservation, exec: protocol.ExecutionToken) !DocumentActiveState {
     if (obs) |cache| {
         if (cache.matchesExpectedCached(expected, null)) {
             return if (window.isForeground()) .active else .wrong_window;
         }
     }
-    return switch (try resolveForegroundDocument(core, window, obs)) {
+    return switch (try resolveForegroundDocument(core, window, obs, exec)) {
         .wrong_window => .wrong_window,
         .changed, .cancelled, .no_focused_document => .changed,
         .document => |owned_doc| {
@@ -880,8 +955,8 @@ pub fn documentActiveStateObserved(core: *UiaCore, window: *Window, expected: *w
     };
 }
 
-pub fn inDocumentCached(core: *UiaCore, window: *Window, element: *win.Element, expected: *win.Element) !bool {
-    var current = try documentOfWithCache(core, window, element);
+pub fn inDocumentCached(core: *UiaCore, window: *Window, element: *win.Element, expected: *win.Element, exec: protocol.ExecutionToken) !bool {
+    var current = try documentOfWithCache(core, window, element, exec);
     defer current.deinit();
     const doc = current.get() orelse return false;
     return try core.sameOrStale(expected, doc) == .equal;

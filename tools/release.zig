@@ -183,10 +183,7 @@ fn extractVerified(alloc: std.mem.Allocator, file: std.fs.File, manifest: []cons
     {
         var directory = try std.fs.cwd().openDir(stage_path, .{ .iterate = true, .no_follow = true });
         defer directory.close();
-        var read_buffer: [8192]u8 = undefined;
-        var reader = file.reader(&read_buffer);
-        try std.zip.extract(directory, &reader, .{});
-        try zip.verifyTree(alloc, directory, manifest);
+        try zip.extractVerified(alloc, file, directory, manifest);
     }
     try files.publish(alloc, stage_path, out_absolute);
 }

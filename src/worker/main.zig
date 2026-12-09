@@ -25,111 +25,76 @@ const eq = std.mem.eql;
 pub const OpSpec = struct {
     doc_binding: ?uia_chrome.DocumentLookup = null,
     preserve_focus: bool = false,
-    hwnd_zero_state: ?protocol.State = .wrong_window,
     require_scoped: bool = false,
     prefer_full_focused: bool = false,
-    observe_fg_when_unbound: bool = false,
-    page_opts: Worker.PageResolveOptions = .{},
+    fg_loss_state: ?protocol.State = null,
+    reconfirm_new_video: bool = false,
+    resolve_existing_doc_token: bool = false,
+    require_video: bool = false,
+
+    pub fn checksExistingActive(self: OpSpec) bool {
+        return self.doc_binding != .focused_only;
+    }
 };
 
 pub const op_specs = std.EnumArray(Mode, OpSpec).init(.{
     .browser_context = .{
         .doc_binding = .browser_context,
         .preserve_focus = true,
-        .hwnd_zero_state = null,
-        .page_opts = .{},
+        .reconfirm_new_video = true,
     },
     .resolve = .{
         .doc_binding = .foreground,
         .preserve_focus = true,
-        .hwnd_zero_state = null,
-        .page_opts = .{},
+        .reconfirm_new_video = true,
     },
     .chat_focus = .{
         .doc_binding = .foreground,
         .prefer_full_focused = true,
-        .observe_fg_when_unbound = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_window,
-            .check_existing_active = true,
-            .reconfirm_new_video = false,
-            .resolve_existing_doc_token = true,
-        },
+        .fg_loss_state = .wrong_window,
+        .resolve_existing_doc_token = true,
     },
     .reactions_show = .{
         .doc_binding = .foreground,
-        .observe_fg_when_unbound = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_window,
-            .check_existing_active = true,
-            .reconfirm_new_video = false,
-        },
+        .require_scoped = true,
+        .fg_loss_state = .wrong_window,
+        .resolve_existing_doc_token = true,
     },
     .reaction_capture = .{
-        .doc_binding = null,
         .require_scoped = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_window,
-            .check_existing_active = true,
-            .reconfirm_new_video = true,
-            .require_video = true,
-        },
+        .fg_loss_state = .wrong_window,
+        .require_video = true,
     },
     .reaction_check = .{
-        .doc_binding = null,
         .require_scoped = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_window,
-            .check_existing_active = true,
-            .reconfirm_new_video = true,
-            .require_video = true,
-        },
+        .fg_loss_state = .wrong_window,
+        .require_video = true,
     },
     .reaction_send = .{
-        .doc_binding = .foreground,
         .require_scoped = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_window,
-            .check_existing_active = true,
-            .reconfirm_new_video = true,
-            .require_video = true,
-        },
+        .fg_loss_state = .wrong_window,
+        .require_video = true,
     },
     .verify_and_insert = .{
         .doc_binding = .focused_only,
-        .hwnd_zero_state = .wrong_input,
         .require_scoped = true,
         .prefer_full_focused = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_input,
-            .check_existing_active = false,
-            .reconfirm_new_video = false,
-            .resolve_existing_doc_token = true,
-        },
+        .fg_loss_state = .wrong_input,
+        .resolve_existing_doc_token = true,
     },
     .verify_and_enter = .{
         .doc_binding = .focused_only,
-        .hwnd_zero_state = .wrong_input,
         .require_scoped = true,
         .prefer_full_focused = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_input,
-            .check_existing_active = false,
-            .reconfirm_new_video = false,
-            .resolve_existing_doc_token = true,
-        },
+        .fg_loss_state = .wrong_input,
+        .resolve_existing_doc_token = true,
     },
     .chat_focus_and_clear = .{
         .doc_binding = .foreground,
         .require_scoped = true,
         .prefer_full_focused = true,
-        .observe_fg_when_unbound = true,
-        .page_opts = .{
-            .fg_loss_state = .wrong_window,
-            .check_existing_active = true,
-            .reconfirm_new_video = false,
-            .resolve_existing_doc_token = true,
-        },
+        .fg_loss_state = .wrong_window,
+        .resolve_existing_doc_token = true,
     },
 });
 
@@ -187,6 +152,7 @@ pub const Worker = struct {
         out_alloc: std.mem.Allocator,
         video: uia_core.Video,
         exec: protocol.ExecutionToken,
+        skip_cache: bool,
     ) anyerror!oembed.Metadata {
         if (exec.isCancelled()) return error.WorkerRequestCancelled;
         const deadline = exec.deadline orelse protocol.deadlineAfter(protocol.resolve_total_ms);
@@ -195,6 +161,18 @@ pub const Worker = struct {
             if (self.metadata_fetch_fn) |fetch_fn| {
                 return fetch_fn(self.metadata_fetch_ctx, out_alloc, video, exec);
             }
+        }
+        if (skip_cache) {
+            return oembed.SharedMetadataCache.fetchAndStore(
+                self.metadata_cache,
+                &self.http,
+                out_alloc,
+                video,
+                deadline,
+                exec.shared,
+                exec.cancel_epoch,
+                self.oembed_cancel,
+            );
         }
         return oembed.SharedMetadataCache.resolveVideo(
             self.metadata_cache,
@@ -208,9 +186,11 @@ pub const Worker = struct {
         );
     }
 
+    const MetadataGateResult = enum { matched_cached, matched_live, aborted };
+
     /// Resolves YouTube oEmbed metadata directly into `out_alloc` with zero intermediate copy.
-    /// If `expected_channel` is non-empty, returns `true` when the channel matches (leaving `reply` untouched)
-    /// and `false` after populating `reply` with `.changed` + resolved payload or error state.
+    /// Distinguishes zero-I/O cache hits (`.matched_cached`) from live network fetches (`.matched_live`)
+    /// so callers only invalidate pre-network UIA observations when network I/O actually occurred.
     fn resolveMetadataIntoReply(
         self: *Worker,
         out_alloc: std.mem.Allocator,
@@ -218,24 +198,50 @@ pub const Worker = struct {
         exec: protocol.ExecutionToken,
         expected_channel: ?[]const u8,
         reply: *Reply,
-    ) !bool {
-        if (self.resolveMetadata(out_alloc, video, exec)) |meta| {
+    ) !MetadataGateResult {
+        var skip_cache = false;
+        // Zero-allocation fast path when checking `expected_channel` against `SharedMetadataCache`.
+        if (expected_channel) |expected| {
+            const has_test_override = if (builtin.is_test) self.metadata_fetch_fn != null else false;
+            if (!has_test_override) {
+                if (self.metadata_cache) |shared_cache| {
+                    switch (shared_cache.matchChannelCached(out_alloc, video, expected)) {
+                        .miss => skip_cache = true,
+                        .matched => return .matched_cached,
+                        .mismatch => |meta| {
+                            reply.clearPayload();
+                            reply.state = .changed;
+                            reply.allocator = out_alloc;
+                            reply.payload = .{ .resolved = .{ .author = meta.author, .channel = meta.channel } };
+                            return .aborted;
+                        },
+                        .err => |err| {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
+                            reply.state = .unavailable;
+                            if (protocol.ResolveFailureKind.fromError(err)) |re| reply.payload = .{ .resolve_err = re };
+                            return .aborted;
+                        },
+                    }
+                }
+            }
+        }
+        if (self.resolveMetadata(out_alloc, video, exec, skip_cache)) |meta| {
             if (expected_channel) |expected| {
                 if (std.mem.eql(u8, meta.channel, expected)) {
                     meta.deinit(out_alloc);
-                    return true;
+                    return .matched_live;
                 }
                 reply.clearPayload();
                 reply.state = .changed;
                 reply.allocator = out_alloc;
                 reply.payload = .{ .resolved = .{ .author = meta.author, .channel = meta.channel } };
-                return false;
+                return .aborted;
             }
             reply.clearPayload();
             reply.state = .ok;
             reply.allocator = out_alloc;
             reply.payload = .{ .resolved = .{ .author = meta.author, .channel = meta.channel } };
-            return true;
+            return .matched_live;
         } else |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.WorkerRequestCancelled) {
@@ -244,7 +250,7 @@ pub const Worker = struct {
                 reply.state = .unavailable;
                 if (protocol.ResolveFailureKind.fromError(err)) |re| reply.payload = .{ .resolve_err = re };
             }
-            return false;
+            return .aborted;
         }
     }
 
@@ -288,7 +294,7 @@ pub const Worker = struct {
         obs: *uia_chrome.RequestObservation,
         reply: *Reply,
     ) !?AcquiredWindow {
-        const fg_loss_state = policy.page_opts.fg_loss_state;
+        const fg_loss_state = policy.fg_loss_state;
         if (exec.isCancelled()) {
             reply.state = .cancelled;
             return null;
@@ -307,11 +313,7 @@ pub const Worker = struct {
             }
         }
         if (fg_loss_state) |fg_loss| {
-            const fg_ok = if (policy.observe_fg_when_unbound and req.page == .none)
-                try uia_chrome.foregroundObserved(&self.client, window, obs)
-            else
-                window.isForeground();
-            if (!fg_ok) {
+            if (!window.isForeground()) {
                 reply.state = fg_loss;
                 return null;
             }
@@ -320,7 +322,7 @@ pub const Worker = struct {
             reply.state = .cancelled;
             return null;
         }
-        const video = try uia_chrome.readVideoObserved(&self.client, window, obs, allocator) orelse {
+        const video = try uia_chrome.readVideoObservedWithToken(&self.client, window, obs, exec, allocator) orelse {
             self.sessions.clearFocus();
             return null;
         };
@@ -328,14 +330,6 @@ pub const Worker = struct {
         reply.video_id = video;
         return .{ .window = window, .video = video };
     }
-
-    pub const PageResolveOptions = struct {
-        fg_loss_state: ?protocol.State = null,
-        check_existing_active: bool = true,
-        reconfirm_new_video: bool = true,
-        resolve_existing_doc_token: bool = false,
-        require_video: bool = false,
-    };
 
     fn resolvePage(
         self: *Worker,
@@ -346,7 +340,7 @@ pub const Worker = struct {
         owned_doc: *win.ComPtr(win.Element),
         initial_page: session.BoundPage,
         exec: protocol.ExecutionToken,
-        opts: PageResolveOptions,
+        policy: OpSpec,
         obs: *uia_chrome.RequestObservation,
         reply: *Reply,
     ) !?session.BoundPage {
@@ -361,7 +355,7 @@ pub const Worker = struct {
                     page.polled = budgeted.polled;
                 },
                 .wrong_window => {
-                    if (opts.fg_loss_state) |fg_loss| {
+                    if (policy.fg_loss_state) |fg_loss| {
                         reply.state = fg_loss;
                         return null;
                     }
@@ -371,7 +365,7 @@ pub const Worker = struct {
                     return null;
                 },
                 .no_focused_document => {
-                    reply.state = opts.fg_loss_state orelse .wrong_input;
+                    reply.state = policy.fg_loss_state orelse .wrong_input;
                     return null;
                 },
                 .changed => {},
@@ -389,13 +383,13 @@ pub const Worker = struct {
             .window = window,
             .video = video,
             .page = page,
-            .fg_loss_state = opts.fg_loss_state orelse .wrong_window,
+            .fg_loss_state = policy.fg_loss_state orelse .wrong_window,
             .exec = exec,
             .obs = obs,
             .scratch = allocator,
         };
-        if (!try self.validateResolvedPage(allocator, ctx, req_video, opts, reply)) return null;
-        if (opts.resolve_existing_doc_token and !page.token_resolved) {
+        if (!try self.validateResolvedPage(ctx, req_video, policy, reply)) return null;
+        if (policy.resolve_existing_doc_token and !page.token_resolved) {
             if (page.document) |doc| {
                 page.token = try self.sessions.resolveDocToken(&self.client, window.hwnd, doc, video);
                 page.token_resolved = true;
@@ -406,10 +400,9 @@ pub const Worker = struct {
 
     pub fn validateResolvedPage(
         self: *Worker,
-        allocator: std.mem.Allocator,
         ctx: RequestContext,
         req_video: ?protocol.VideoId,
-        opts: PageResolveOptions,
+        policy: OpSpec,
         reply: *Reply,
     ) !bool {
         if (ctx.page.saved_video) |saved_vid| {
@@ -423,26 +416,26 @@ pub const Worker = struct {
                 reply.state = .changed;
                 return false;
             }
-        } else if (opts.require_video) {
+        } else if (policy.require_video) {
             reply.state = .changed;
             return false;
         }
         if (ctx.page.document) |doc| {
             if (ctx.page.lookup) |lookup| {
                 if (lookup == .foreground and !ctx.window.isForeground()) {
-                    reply.state = opts.fg_loss_state orelse .changed;
+                    reply.state = policy.fg_loss_state orelse .changed;
                     return false;
                 }
                 const video_still_fresh = !ctx.page.polled and ctx.obs.matchesKnownVideo(ctx.video);
-                if (opts.reconfirm_new_video and !video_still_fresh and !try session.sameVideoObserved(&self.client, ctx.window, ctx.video, ctx.obs, allocator)) {
+                if (policy.reconfirm_new_video and !video_still_fresh and !try session.sameVideoObserved(&self.client, ctx.window, ctx.video, ctx.obs, ctx.exec, ctx.scratch)) {
                     reply.state = .changed;
                     return false;
                 }
-            } else if (opts.check_existing_active) {
-                switch (try uia_chrome.documentActiveStateObserved(&self.client, ctx.window, doc, ctx.obs)) {
+            } else if (policy.checksExistingActive()) {
+                switch (try uia_chrome.documentActiveStateObserved(&self.client, ctx.window, doc, ctx.obs, ctx.exec)) {
                     .active => {},
                     .wrong_window => {
-                        reply.state = opts.fg_loss_state orelse .wrong_window;
+                        reply.state = policy.fg_loss_state orelse .wrong_window;
                         return false;
                     },
                     .changed => {
@@ -459,18 +452,15 @@ pub const Worker = struct {
         self: *Worker,
         mode: Mode,
         ctx: RequestContext,
-        resolve_deadline: ?u64,
         verified_input: ?*const session.VerifiedInput,
-        pending_reactions: ?*session.ReactionGroupSlot,
         reply: *Reply,
     ) !void {
         const doc = ctx.page.document orelse return;
         if (!reply.state.bindsPageProof(mode)) return;
-        self.commitPageBindingInner(mode, ctx, doc, resolve_deadline, verified_input, pending_reactions, reply) catch |failure| {
+        self.commitPageBindingInner(mode, ctx, doc, verified_input, reply) catch |failure| {
             if (reply.state.bindsPageProof(mode)) {
                 reply.state = if (mode.retainsOutcome()) .unknown else .unavailable;
             }
-            if (mode == .chat_focus) self.sessions.clearFocusIfUnbound(ctx.window.hwnd);
             return failure;
         };
     }
@@ -480,28 +470,17 @@ pub const Worker = struct {
         mode: Mode,
         ctx: RequestContext,
         doc: *win.Element,
-        resolve_deadline: ?u64,
         verified_input: ?*const session.VerifiedInput,
-        pending_reactions: ?*session.ReactionGroupSlot,
         reply: *Reply,
     ) !void {
         const known_tok = ctx.page.token orelse if (!ctx.page.token_resolved)
             try self.sessions.resolveDocToken(&self.client, ctx.window.hwnd, doc, ctx.video)
         else
             null;
-        const tok = known_tok orelse try self.sessions.insertPageSession(ctx.window.hwnd, doc, ctx.video, resolve_deadline);
+        const tok = known_tok orelse self.sessions.insertPageSession(ctx.window.hwnd, doc, ctx.video);
         if (verified_input) |vi| {
             if (vi.element.get()) |el| {
                 if (!vi.stored) self.sessions.storeInput(ctx.window.hwnd, tok, ctx.video, el, vi.kind);
-            }
-        }
-        if (pending_reactions) |vr| {
-            if (vr.isSet()) {
-                const browser = vr.browser();
-                const group = vr.group;
-                vr.group = @splat(.{});
-                vr.browser_len = 0;
-                self.sessions.storeReactions(ctx.window.hwnd, tok, ctx.video, browser, group);
             }
         }
         if (mode == .chat_focus) self.sessions.bindFocusPageToken(ctx.window.hwnd, tok);
@@ -524,10 +503,12 @@ pub const Worker = struct {
     ) !protocol.Reply {
         var reply: Reply = .{ .window_num = req.hwnd };
         errdefer reply.deinit();
+        const reports_resolve_err = req.op == .resolve or
+            (req.op == .verify_and_insert and req.op.verify_and_insert.expected_channel.len != 0);
         if (self.needs_reinit) {
             self.client.reinit() catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                if (req.op == .resolve) {
+                if (reports_resolve_err) {
                     reply = Reply.initResolveError(req.hwnd, protocol.ResolveFailureKind.fromError(err) orelse .automation, "", null);
                 } else {
                     reply.state = .unavailable;
@@ -540,56 +521,58 @@ pub const Worker = struct {
             reply.state = .unavailable;
             return reply;
         }
+        var resolve_gate_passed = false;
         self.executeWithAllocators(out_alloc, scratch_alloc, req, .{
             .deadline = work_deadline,
             .shared = shared,
             .cancel_epoch = cancel_epoch,
-        }, &reply) catch |failure| {
+        }, &resolve_gate_passed, &reply) catch |failure| {
             if (failure == error.OutOfMemory) return error.OutOfMemory;
             if (failure == error.AutomationDisconnected) {
                 self.sessions.evictWindow(req.hwnd);
-                self.client.windows.evict(req.hwnd);
+                self.client.evictWindow(req.hwnd);
                 // Only tear down the entire COM/MTA apartment if IUIAutomation itself is disconnected;
                 // a single crashed browser tab/window should only evict its own window/session cache.
                 if (self.client.com_initialized and !self.isAutomationProxyHealthy()) {
                     self.resetComApartment();
                 }
-            } else if (failure == error.AutomationUnavailable) {
+            } else if (failure == error.AutomationUnavailable or failure == error.AutomationTimeout) {
                 self.sessions.evictWindow(req.hwnd);
-                self.client.windows.evict(req.hwnd);
+                self.client.evictWindow(req.hwnd);
             }
             if (!req.mode().retainsOutcome()) {
                 reply.deinit();
                 reply = .{ .window_num = req.hwnd };
+                if (failure == error.WorkerRequestCancelled) reply.state = .cancelled;
             } else {
                 reply.clearPayload();
+                if (failure == error.WorkerRequestCancelled and reply.state == .unavailable) reply.state = .cancelled;
             }
-            if (reply.state == .unavailable) {
+            if (reply.state == .unavailable and reports_resolve_err and !resolve_gate_passed) {
                 if (protocol.ResolveFailureKind.fromError(failure)) |re| {
                     reply.payload = .{ .resolve_err = re };
                 }
             }
         };
-        if (req.op == .resolve and reply.state != .ok and reply.state != .cancelled) {
-            if (work_deadline) |deadline| {
-                protocol.checkDeadline(deadline) catch {
-                    reply.deinit();
-                    reply = Reply.initResolveError(req.hwnd, .deadline, "", null);
-                };
-            }
-        }
         return reply;
     }
 
     fn isAutomationProxyHealthy(self: *const Worker) bool {
         const auto = self.client.automation.get() orelse return false;
+        if (auto.lpVtbl.*.GetRootElement != null) {
+            var root = win.objectOrNull(win.Element, "GetRootElement", auto, .{}) catch return false;
+            root.deinit();
+            return true;
+        }
         var cond = win.objectOrNull(win.Condition, "get_ControlViewCondition", auto, .{}) catch return false;
         cond.deinit();
         return true;
     }
 
     pub fn execute(self: *Worker, allocator: std.mem.Allocator, req: protocol.TypedRequest, reply: *Reply) !void {
-        return self.executeWithAllocators(allocator, allocator, req, .{}, reply);
+        comptime std.debug.assert(builtin.is_test);
+        var gate_passed = false;
+        return self.executeWithAllocators(allocator, allocator, req, .{}, &gate_passed, reply);
     }
 
     pub fn executeWithContext(
@@ -599,7 +582,9 @@ pub const Worker = struct {
         exec: protocol.ExecutionToken,
         reply: *Reply,
     ) !void {
-        return self.executeWithAllocators(allocator, allocator, req, exec, reply);
+        comptime std.debug.assert(builtin.is_test);
+        var gate_passed = false;
+        return self.executeWithAllocators(allocator, allocator, req, exec, &gate_passed, reply);
     }
 
     fn executeWithAllocators(
@@ -608,6 +593,7 @@ pub const Worker = struct {
         allocator: std.mem.Allocator,
         req: protocol.TypedRequest,
         exec: protocol.ExecutionToken,
+        resolve_gate_passed: *bool,
         reply: *Reply,
     ) !void {
         self.sessions.pruneDeadSessions();
@@ -623,7 +609,7 @@ pub const Worker = struct {
         defer if (proof) |*p| p.deinit();
 
         if (req.hwnd == 0) {
-            if (policy.hwnd_zero_state) |st| reply.state = st;
+            if (policy.fg_loss_state) |st| reply.state = st;
             return;
         }
 
@@ -711,7 +697,7 @@ pub const Worker = struct {
             &owned_doc,
             initial_page,
             exec,
-            policy.page_opts,
+            policy,
             &obs,
             reply,
         )) orelse return;
@@ -724,23 +710,25 @@ pub const Worker = struct {
 
         // Single-roundtrip auto-mode channel gate before touching focus/keyboard.
         if (req.op == .verify_and_insert and req.op.verify_and_insert.expected_channel.len != 0 and self.canResolveMetadata()) {
-            if (!try self.resolveMetadataIntoReply(out_alloc, win_ctx.video, exec, req.op.verify_and_insert.expected_channel, reply)) {
-                return;
+            switch (try self.resolveMetadataIntoReply(out_alloc, win_ctx.video, exec, req.op.verify_and_insert.expected_channel, reply)) {
+                .aborted => return,
+                .matched_cached => resolve_gate_passed.* = true,
+                // Only invalidate pre-network focus/video observations when network I/O actually occurred.
+                .matched_live => {
+                    resolve_gate_passed.* = true;
+                    obs.resetForRecheck();
+                },
             }
-            // Invalidate pre-network focus/video observations so commit always re-verifies live browser state.
-            obs.reset();
         }
 
         var verified_input: session.VerifiedInput = .{};
         defer verified_input.deinit();
-        var pending_reactions: session.ReactionGroupSlot = .{};
-        defer pending_reactions.clear();
 
         const ctx: RequestContext = .{
             .window = win_ctx.window,
             .video = win_ctx.video,
             .page = bound_page,
-            .fg_loss_state = policy.page_opts.fg_loss_state orelse .wrong_window,
+            .fg_loss_state = policy.fg_loss_state orelse .wrong_window,
             .exec = exec,
             .obs = &obs,
             .scratch = allocator,
@@ -755,14 +743,13 @@ pub const Worker = struct {
                     reply.state = .ok;
                 }
             },
-            .chat_focus => try input_ops.moveFocus(self.inputRuntime(), allocator, ctx, &verified_input, reply),
-            .reactions_show => try reactions.hover(self.reactionRuntime(), allocator, ctx, reply),
-            .reaction_capture => |r| try reactions.captureReaction(self.reactionRuntime(), out_alloc, allocator, ctx, .{ .x = r.x, .y = r.y }, reply),
-            .reaction_check => try reactions.react(self.reactionRuntime(), allocator, ctx, null, &pending_reactions, reply),
-            .reaction_send => |r| try reactions.react(self.reactionRuntime(), allocator, ctx, r.reaction, &pending_reactions, reply),
+            .chat_focus => try input_ops.moveFocus(self.inputRuntime(), ctx, &verified_input, reply),
+            .reactions_show => try reactions.hover(self.reactionRuntime(), ctx, reply),
+            .reaction_capture => |r| try reactions.captureReaction(self.reactionRuntime(), out_alloc, ctx, .{ .x = r.x, .y = r.y }, reply),
+            .reaction_check => try reactions.react(self.reactionRuntime(), ctx, null, reply),
+            .reaction_send => |r| try reactions.react(self.reactionRuntime(), ctx, r.reaction, reply),
             .verify_and_insert => |r| try input_ops.verifyAndCommit(
                 self.inputRuntime(),
-                allocator,
                 ctx,
                 .{ .insert = r.text },
                 .inserted,
@@ -773,7 +760,6 @@ pub const Worker = struct {
             ),
             .verify_and_enter => try input_ops.verifyAndCommit(
                 self.inputRuntime(),
-                allocator,
                 ctx,
                 .enter,
                 .enter_sent,
@@ -782,10 +768,10 @@ pub const Worker = struct {
                 &verified_input,
                 reply,
             ),
-            .chat_focus_and_clear => try input_ops.chatFocusAndClear(self.inputRuntime(), allocator, ctx, &verified_input, reply),
+            .chat_focus_and_clear => try input_ops.chatFocusAndClear(self.inputRuntime(), ctx, &verified_input, reply),
         }
 
-        try self.commitPageBinding(mode, ctx, exec.deadline, &verified_input, &pending_reactions, reply);
+        try self.commitPageBinding(mode, ctx, &verified_input, reply);
     }
 };
 

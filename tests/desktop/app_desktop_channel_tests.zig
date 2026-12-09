@@ -151,7 +151,7 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
     var sink: TestSink = .{};
     app.window = try createDummyWindow(0, null);
     defer _ = win.DestroyWindow(app.window);
-    defer app.queue.deinit(allocator);
+    defer app.queue.deinit();
     try app.ui.palette.open();
     app.ui.palette.shell.host_port = sink.hostPort();
     defer app.ui.palette.close();
@@ -174,7 +174,7 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
     try t.expect(Probe.buttons(&app.ui.palette, true, true));
     try t.expectError(error.ReadWorkerReply, Probe.simulateAsyncJob(&app, true));
     try t.expect(Probe.buttons(&app.ui.palette, true, true));
-    try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 1 }, 0, null);
+    try app.queue.enqueue(.{ .action = .chat_focus, .window = 1 }, 0, null);
     app_state.syncOperationButtons(&app);
     try t.expect(Probe.buttons(&app.ui.palette, false, false));
     app_reaction.stop(&app);
@@ -184,7 +184,7 @@ test "desktop: palette operation buttons follow the worker wait, search publicat
         .job = .{ .target = 1, .video = "Fixture0001".*, .page = @splat(0), .kind = 1, .count = 5, .interval = 200 },
         .clock = try std.time.Timer.start(),
     } };
-    app_state.updateReactionButtons(&app);
+    app_state.syncOperationButtons(&app);
     try t.expect(Probe.buttons(&app.ui.palette, false, false) and win.IsWindowEnabled(app.ui.palette.reaction.stop_button) != 0);
     app_reaction.stop(&app);
     try t.expect(Probe.buttons(&app.ui.palette, true, true) and win.IsWindowEnabled(app.ui.palette.reaction.stop_button) == 0);
@@ -226,13 +226,12 @@ test "desktop: palette channel lookup distinguishes current failures and drops o
         if (sample.scenario == .no_target) {
             app.ui.palette.library.startChannelLookup("");
         } else {
-            const origin_scope = try allocator.dupe(u8, "");
             app.active_job = .{
                 .request_id = 1,
                 .mode = .resolve,
                 .generation = app.queue.generation,
                 .state = .{ .resolve_channel = .{
-                    .purpose = .{ .open_dialog = .{ .origin_scope = origin_scope } },
+                    .purpose = .{ .open_dialog = .{ .origin_scope = app_state.FixedId.fromSlice("").? } },
                     .lookup_origin = .{
                         .target = app.window,
                         .owner = owner_pid,
@@ -332,7 +331,7 @@ test "desktop: automatic profile selection updates volatile match without overwr
     const held = bindings[@intFromEnum(shortcuts.Action.shared1)].?;
     const vk = shortcuts.virtualKey(held.key);
     try t.expect(app.keyboard.tracker.key(vk, false, held.modifiers, 42, true, false).consume);
-    try app.queue.enqueue(allocator, .{ .action = .profile1, .window = 42 }, app.library_revision, null);
+    try app.queue.enqueue(.{ .action = .profile1, .window = 42 }, app.library_revision, null);
 
     const missing = app_ui.selectDetectedProfile(app, "/channel/missing", .immediate);
     try t.expect(missing.profile == null and !missing.changed);
@@ -405,7 +404,7 @@ test "desktop: link_profile save completes asynchronously through single async_w
         .state = .{ .resolve_channel = .{
             .purpose = .{ .verify_for_save = .{
                 .editor_window = editor_hwnd,
-                .target_id = try allocator.dupe(u8, "p1"),
+                .target_id = app_state.FixedId.fromSlice("p1").?,
                 .display_name = try allocator.dupe(u8, "AsyncCaster"),
             } },
             .lookup_origin = .{

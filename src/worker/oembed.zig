@@ -9,6 +9,7 @@ const core = @import("win_abi_core");
 const http = core.http;
 
 const Allocator = std.mem.Allocator;
+const OrderedMutex = core.sync.OrderedMutex;
 pub const HINTERNET = http.HINTERNET;
 pub const Video = domain.youtube.VideoId;
 
@@ -34,11 +35,14 @@ pub const Metadata = struct {
     }
 };
 
-/// Per-request WinHTTP async completion state owned exclusively by the worker thread stack.
-/// `fetchLive` always closes `req` itself and waits for `WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING`
-/// before unwinding, guaranteeing callbacks never touch a freed `AsyncOp` or read buffer.
+/// Per-request WinHTTP async completion state, reference-counted between the worker caller and
+/// the WinHTTP status callback until `WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING` fires.
+/// This allows `waitClosedBounded` to return within the shutdown budget without UAF even if
+/// WPAD/DNS stalls `HANDLE_CLOSING`.
 pub const AsyncOp = struct {
-    mutex: std.Thread.Mutex = .{},
+    allocator: ?Allocator = null,
+    refs: protocol.RefCount = protocol.RefCount.init(1),
+    mutex: OrderedMutex(4) = .{},
     cond: std.Thread.Condition = .{},
     completed: bool = false,
     status: u32 = 0,
@@ -46,6 +50,23 @@ pub const AsyncOp = struct {
     win_err: u32 = 0,
     closing_done: bool = false,
     cancelled: bool = false,
+    chunk: [4096]u8 = undefined,
+
+    fn create(allocator: Allocator) !*AsyncOp {
+        const ptr = try allocator.create(AsyncOp);
+        ptr.* = .{ .allocator = allocator };
+        return ptr;
+    }
+
+    fn retain(self: *AsyncOp) void {
+        self.refs.retain();
+    }
+
+    fn release(self: *AsyncOp) void {
+        if (self.refs.release()) {
+            if (self.allocator) |alloc| alloc.destroy(self);
+        }
+    }
 
     fn resetStep(self: *AsyncOp) void {
         self.mutex.lock();
@@ -63,12 +84,17 @@ pub const AsyncOp = struct {
         self.mutex.unlock();
     }
 
-    fn waitClosed(self: *AsyncOp) void {
+    fn waitClosedBounded(self: *AsyncOp, max_wait_ms: u64) bool {
+        const deadline = protocol.deadlineAfter(max_wait_ms);
         self.mutex.lock();
         while (!self.closing_done) {
-            self.cond.wait(&self.mutex);
+            const rem_ms = protocol.remainingMs(deadline, protocol.nowMs());
+            if (rem_ms == 0) break;
+            self.mutex.timedWait(&self.cond, rem_ms *| std.time.ns_per_ms) catch {};
         }
+        const closed = self.closing_done;
         self.mutex.unlock();
+        return closed;
     }
 
     const StepResult = struct {
@@ -91,8 +117,10 @@ pub const AsyncOp = struct {
             }
             const rem_ms = protocol.remainingMs(deadline, protocol.nowMs());
             if (rem_ms == 0) return error.ResolveDeadlineExceeded;
+            // `CancelSlot.abort()` wakes `self.cond` immediately; use a short fallback poll only
+            // for lock-free external `SharedState.cancel_epoch` bumps (e.g. `WH_KEYBOARD_LL` Esc).
             const wait_ms: u64 = if (shared != null) @min(rem_ms, 50) else rem_ms;
-            self.cond.timedWait(&self.mutex, wait_ms *| std.time.ns_per_ms) catch {};
+            self.mutex.timedWait(&self.cond, wait_ms *| std.time.ns_per_ms) catch {};
         }
         return .{ .status = self.status, .bytes_read = self.bytes_read, .win_err = self.win_err };
     }
@@ -107,12 +135,14 @@ pub const AsyncOp = struct {
         if (context == 0) return;
         const self: *AsyncOp = @ptrFromInt(context);
         self.mutex.lock();
-        defer self.mutex.unlock();
         if (status == http.WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
             self.closing_done = true;
             self.cond.broadcast();
+            self.mutex.unlock();
+            self.release();
             return;
         }
+        defer self.mutex.unlock();
         self.status = status;
         if (status == http.WINHTTP_CALLBACK_STATUS_READ_COMPLETE) {
             self.bytes_read = info_len;
@@ -131,7 +161,7 @@ pub const AsyncOp = struct {
 /// External threads only signal `abort()` — they never invoke `WinHttpCloseHandle` on
 /// handles owned by the worker thread, eliminating cross-thread use-after-close / handle reuse.
 pub const CancelSlot = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: OrderedMutex(3) = .{},
     active: ?*AsyncOp = null,
     aborted: bool = false,
 
@@ -232,12 +262,22 @@ pub const MetadataCache = struct {
         return null;
     }
 
-    /// Stores a completed fetch outcome unless transient (OOM/cancel/deadline).
-    pub fn store(self: *MetadataCache, video: Video, value: anyerror!Metadata) void {
-        if (value) |_| {} else |err| switch (err) {
-            error.OutOfMemory, error.WorkerRequestCancelled, error.ResolveDeadlineExceeded => return,
-            else => {},
+    pub fn isCacheableOutcome(value: anyerror!Metadata) bool {
+        if (value) |_| return true else |err| {
+            if (protocol.isTransportError(err)) return false;
+            return switch (err) {
+                error.OutOfMemory,
+                error.WorkerRequestCancelled,
+                error.ResolveDeadlineExceeded,
+                => false,
+                else => true,
+            };
         }
+    }
+
+    /// Stores a completed fetch outcome unless transient (OOM/cancel/deadline/transport error).
+    pub fn store(self: *MetadataCache, video: Video, value: anyerror!Metadata) void {
+        if (!isCacheableOutcome(value)) return;
         const stored_at: i64 = @intCast(protocol.nowMs());
         const slot = self.selectSlot(video, stored_at);
         if (slot.used) {
@@ -267,7 +307,7 @@ pub const MetadataCache = struct {
 /// Thread-safe, ownership-safe wrapper around `MetadataCache`.
 /// Always returns caller-owned clones under lock so concurrent cache eviction can never UAF borrowed slices.
 pub const SharedMetadataCache = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: OrderedMutex(0) = .{},
     cache: MetadataCache,
 
     pub fn init(allocator: Allocator) SharedMetadataCache {
@@ -278,6 +318,27 @@ pub const SharedMetadataCache = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.cache.deinit();
+    }
+
+    pub const CachedChannelMatch = union(enum) {
+        miss,
+        matched,
+        mismatch: Metadata,
+        err: anyerror,
+    };
+
+    /// Zero-allocation fast path for auto-mode channel verification: compares `expected_channel`
+    /// under lock and allocates a cloned `Metadata` only on mismatch.
+    pub fn matchChannelCached(self: *SharedMetadataCache, out_alloc: Allocator, video: Video, expected_channel: []const u8) CachedChannelMatch {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const found = self.cache.lookup(video) orelse return .miss;
+        if (found) |meta| {
+            if (std.mem.eql(u8, meta.channel, expected_channel)) return .matched;
+            return .{ .mismatch = meta.clone(out_alloc) catch |err| return .{ .err = err } };
+        } else |err| {
+            return .{ .err = err };
+        }
     }
 
     pub fn lookupClone(self: *SharedMetadataCache, out_alloc: Allocator, video: Video) ?(anyerror!Metadata) {
@@ -292,6 +353,7 @@ pub const SharedMetadataCache = struct {
     }
 
     pub fn storeClone(self: *SharedMetadataCache, video: Video, value: anyerror!Metadata) void {
+        if (!MetadataCache.isCacheableOutcome(value)) return;
         const to_store: anyerror!Metadata = if (value) |meta|
             meta.clone(self.cache.allocator) catch return
         else |err|
@@ -299,6 +361,26 @@ pub const SharedMetadataCache = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.cache.store(video, to_store);
+    }
+
+    pub fn fetchAndStore(
+        self: ?*SharedMetadataCache,
+        http_client: *HttpClient,
+        out_alloc: Allocator,
+        video: Video,
+        deadline: u64,
+        shared: ?*const protocol.SharedState,
+        cancel_epoch: ?u32,
+        cancel_slot: ?*CancelSlot,
+    ) anyerror!Metadata {
+        const fetched = http_client.fetchInto(out_alloc, video, deadline, shared, cancel_epoch, cancel_slot);
+        if (fetched) |meta| {
+            if (self) |shared_cache| shared_cache.storeClone(video, meta);
+            return meta;
+        } else |err| {
+            if (self) |shared_cache| shared_cache.storeClone(video, err);
+            return err;
+        }
     }
 
     pub fn resolveVideo(
@@ -314,14 +396,7 @@ pub const SharedMetadataCache = struct {
         if (self) |shared_cache| {
             if (shared_cache.lookupClone(out_alloc, video)) |cached| return cached;
         }
-        const fetched = http_client.fetchInto(out_alloc, video, deadline, shared, cancel_epoch, cancel_slot);
-        if (fetched) |meta| {
-            if (self) |shared_cache| shared_cache.storeClone(video, meta);
-            return meta;
-        } else |err| {
-            if (self) |shared_cache| shared_cache.storeClone(video, err);
-            return err;
-        }
+        return fetchAndStore(self, http_client, out_alloc, video, deadline, shared, cancel_epoch, cancel_slot);
     }
 };
 
@@ -353,19 +428,16 @@ pub const HttpClient = struct {
     ) anyerror!Metadata {
         if (isCancelled(shared, cancel_epoch, cancel_slot)) return error.WorkerRequestCancelled;
         try protocol.checkDeadline(deadline);
-        const value = self.fetchLive(out_alloc, video, deadline, shared, cancel_epoch, cancel_slot);
-        if (value) |ok| return ok else |err| {
-            // Tear down reused WinHTTP session/connection on transport failure so the next call reconnects cleanly.
-            switch (err) {
-                error.HttpOpenFailed,
-                error.HttpSetupFailed,
-                error.HttpConnectionFailed,
-                error.HttpRequestFailed,
-                error.HttpResponseFailed,
-                error.HttpReadFailed,
-                error.ResolveDeadlineExceeded,
-                => self.deinit(),
-                else => {},
+        var close_incomplete = false;
+        const value = self.fetchLive(out_alloc, video, deadline, shared, cancel_epoch, cancel_slot, &close_incomplete);
+        if (value) |ok| {
+            if (close_incomplete) self.deinit();
+            return ok;
+        } else |err| {
+            // Tear down reused WinHTTP session/connection on transport failure, timeout, or
+            // incomplete request-handle close so the next call reconnects cleanly.
+            if (close_incomplete or protocol.isTransportError(err) or err == error.ResolveDeadlineExceeded) {
+                self.deinit();
             }
             if (err != error.OutOfMemory and err != error.ResolveDeadlineExceeded and isCancelled(shared, cancel_epoch, cancel_slot)) {
                 return error.WorkerRequestCancelled;
@@ -388,6 +460,7 @@ pub const HttpClient = struct {
         shared: ?*const protocol.SharedState,
         cancel_epoch: ?u32,
         cancel_slot: ?*CancelSlot,
+        close_incomplete: *bool,
     ) !Metadata {
         const wide = std.unicode.utf8ToUtf16LeStringLiteral;
         if (self.session == null) {
@@ -397,8 +470,6 @@ pub const HttpClient = struct {
         const rem_ms = protocol.remainingMs(deadline, protocol.nowMs());
         if (rem_ms == 0) return error.ResolveDeadlineExceeded;
         const timeouts = splitPhaseTimeouts(rem_ms);
-        if (http.WinHttpSetTimeouts(self.session, timeouts.resolve, timeouts.connect, timeouts.send, timeouts.receive) == 0)
-            return error.HttpSetupFailed;
 
         if (self.conn == null) {
             self.conn = http.WinHttpConnect(self.session, wide("www.youtube.com"), http.INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -411,14 +482,14 @@ pub const HttpClient = struct {
         for (uri, 0..) |ch, i| uri_wide[i] = ch;
         uri_wide[uri.len] = 0;
 
-        // Declare `op` and `chunk` before `req`'s defer so both stay alive until `HANDLE_CLOSING`.
-        var op: AsyncOp = .{};
-        var chunk: [4096]u8 = undefined;
+        const op = try AsyncOp.create(self.allocator);
+        defer op.release();
 
         const req = http.WinHttpOpenRequest(self.conn, wide("GET"), uri_wide[0..uri.len :0], null, null, null, http.WINHTTP_FLAG_SECURE) orelse return error.HttpRequestFailed;
         var redirect: u32 = http.WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        var ctx_val: usize = @intFromPtr(&op);
-        if (http.WinHttpSetOption(req, http.WINHTTP_OPTION_REDIRECT_POLICY, &redirect, @sizeOf(u32)) == 0 or
+        var ctx_val: usize = @intFromPtr(op);
+        if (http.WinHttpSetTimeouts(req, timeouts.resolve, timeouts.connect, timeouts.send, timeouts.receive) == 0 or
+            http.WinHttpSetOption(req, http.WINHTTP_OPTION_REDIRECT_POLICY, &redirect, @sizeOf(u32)) == 0 or
             http.WinHttpSetOption(req, http.WINHTTP_OPTION_CONTEXT_VALUE, &ctx_val, @sizeOf(usize)) == 0)
         {
             _ = http.WinHttpCloseHandle(req);
@@ -429,17 +500,29 @@ pub const HttpClient = struct {
             http.WINHTTP_CALLBACK_STATUS_READ_COMPLETE |
             http.WINHTTP_CALLBACK_STATUS_REQUEST_ERROR |
             http.WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+        // Retain a second reference owned by the WinHTTP callback until `HANDLE_CLOSING`.
+        op.retain();
         if (http.WinHttpSetStatusCallback(req, AsyncOp.callback, cb_flags, 0) == http.WINHTTP_INVALID_STATUS_CALLBACK) {
+            op.release();
             _ = http.WinHttpCloseHandle(req);
             return error.HttpSetupFailed;
         }
         defer {
-            if (http.WinHttpCloseHandle(req) != 0) op.waitClosed();
+            if (http.WinHttpCloseHandle(req) != 0) {
+                const cancel_close_cap_ms: u64 = @max(@as(u64, 50), spec_constants.worker_quit_cancel_ms / 2);
+                const close_wait_ms: u64 = if (isCancelled(shared, cancel_epoch, cancel_slot))
+                    @min(cancel_close_cap_ms, spec_constants.worker_shutdown_wait_ms)
+                else
+                    @min(@max(cancel_close_cap_ms, protocol.remainingMs(deadline, protocol.nowMs())), spec_constants.worker_shutdown_wait_ms);
+                if (!op.waitClosedBounded(close_wait_ms)) close_incomplete.* = true;
+            } else {
+                op.release();
+            }
         }
         if (cancel_slot) |slot| {
-            if (!slot.attach(&op)) return error.WorkerRequestCancelled;
+            if (!slot.attach(op)) return error.WorkerRequestCancelled;
         }
-        defer if (cancel_slot) |slot| slot.detach(&op);
+        defer if (cancel_slot) |slot| slot.detach(op);
 
         if (isCancelled(shared, cancel_epoch, cancel_slot)) return error.WorkerRequestCancelled;
         op.resetStep();
@@ -479,7 +562,7 @@ pub const HttpClient = struct {
             const recv_ms: i32 = @intCast(@min(read_rem, oembed_timeout_ms));
             _ = http.WinHttpSetTimeouts(req, timeouts.resolve, timeouts.connect, timeouts.send, recv_ms);
             op.resetStep();
-            if (http.WinHttpReadData(req, &chunk, chunk.len, null) == 0) {
+            if (http.WinHttpReadData(req, &op.chunk, op.chunk.len, null) == 0) {
                 return if (core.GetLastError() == http.ERROR_WINHTTP_TIMEOUT) error.ResolveDeadlineExceeded else error.HttpReadFailed;
             }
             const read_res = try op.waitStep(deadline, shared, cancel_epoch);
@@ -488,9 +571,9 @@ pub const HttpClient = struct {
             }
             const got = read_res.bytes_read;
             if (got == 0) break;
-            if (got > chunk.len) return error.HttpReadFailed;
+            if (got > op.chunk.len) return error.HttpReadFailed;
             if (body.items.len + got > max_response_bytes) return error.MetadataTooLarge;
-            try body.appendSlice(body_alloc, chunk[0..got]);
+            try body.appendSlice(body_alloc, op.chunk[0..got]);
         }
         return parseMetadata(out_alloc, body.items);
     }
@@ -523,17 +606,19 @@ test "async WinHTTP handle close delivers HANDLE_CLOSING callback without networ
     defer _ = http.WinHttpCloseHandle(session);
     const conn = http.WinHttpConnect(session, wide("127.0.0.1"), http.INTERNET_DEFAULT_HTTPS_PORT, 0) orelse return error.HttpConnectionFailed;
     defer _ = http.WinHttpCloseHandle(conn);
-    var op: AsyncOp = .{};
+    const op = try AsyncOp.create(std.testing.allocator);
+    defer op.release();
     const req = http.WinHttpOpenRequest(conn, wide("GET"), wide("/"), null, null, null, http.WINHTTP_FLAG_SECURE) orelse return error.HttpRequestFailed;
-    var ctx_val: usize = @intFromPtr(&op);
+    var ctx_val: usize = @intFromPtr(op);
     try std.testing.expect(http.WinHttpSetOption(req, http.WINHTTP_OPTION_CONTEXT_VALUE, &ctx_val, @sizeOf(usize)) != 0);
     const cb_flags: u32 = http.WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE |
         http.WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE |
         http.WINHTTP_CALLBACK_STATUS_READ_COMPLETE |
         http.WINHTTP_CALLBACK_STATUS_REQUEST_ERROR |
         http.WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+    op.retain();
     try std.testing.expect(http.WinHttpSetStatusCallback(req, AsyncOp.callback, cb_flags, 0) != http.WINHTTP_INVALID_STATUS_CALLBACK);
     try std.testing.expect(http.WinHttpCloseHandle(req) != 0);
-    op.waitClosed();
+    try std.testing.expect(op.waitClosedBounded(spec_constants.worker_shutdown_wait_ms));
     try std.testing.expect(op.closing_done);
 }

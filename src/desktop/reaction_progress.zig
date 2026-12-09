@@ -12,11 +12,12 @@ const window_shell = @import("window_shell.zig");
 const WindowShell = window_shell.WindowShell;
 
 const allocator = windows.heap;
+const spec_constants = @import("spec_constants");
 const ui_contract = @import("ui_contract");
 pub const class = ui_contract.reaction_progress_class;
 pub const stop_id = ui_contract.reaction_progress_stop_id;
 pub const summary_id = ui_contract.reaction_progress_summary_id;
-pub const finish_hide_ms: u32 = 4000;
+pub const finish_hide_ms: u32 = spec_constants.reaction_finish_hide_ms;
 pub const Phase = ui_state.OverlayPhase;
 pub const kind_labels = [_][]const u8{ "❤️ ハート", "😁 笑顔", "🎉 お祝い", "😲 驚き", "💯 100点", "ランダム（毎回）" };
 
@@ -452,7 +453,7 @@ fn stopButton(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lparam: win
             // The button's default pointer handler can request focus. Stopping never needs focus.
             if (win.IsWindowEnabled(hwnd) != 0 and data != 0) {
                 const overlay: *const Overlay = @ptrFromInt(data);
-                if (overlay.shell.host_port) |port| port.send(.{ .post_event = .stop_reaction });
+                if (overlay.shell.host_port) |port| port.send(.request_stop_reaction);
             }
             return 0;
         },

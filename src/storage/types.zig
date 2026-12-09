@@ -43,10 +43,6 @@ pub fn findItemSlot(items: []const Item, slot: u8) ?usize {
     return null;
 }
 
-pub fn itemsEqlShallow(a: []const Item, b: []const Item) bool {
-    return a.ptr == b.ptr and a.len == b.len;
-}
-
 pub const Profile = struct {
     id: []const u8,
     name: []const u8,
@@ -174,15 +170,14 @@ pub const ProfileCommand = union(enum) {
     delete: []const u8,
 };
 
-/// GUI-thread non-atomic ref-counted string arena shared across structure-only library mutations
-/// (`assignSlots`, `up`, `down`, `move`) so up to 32 MiB of UTF-8 text is never deep-copied.
-pub const StringSlab = struct {
+/// GUI-thread non-atomic ref-counted arena shared across immutable snapshots (`library_slab` and `meta_slab`).
+pub const ArenaSlab = struct {
     allocator: Allocator,
     arena: std.heap.ArenaAllocator,
     refs: usize = 1,
 
-    pub fn create(allocator: Allocator) !*StringSlab {
-        const slab = try allocator.create(StringSlab);
+    pub fn create(allocator: Allocator) !*ArenaSlab {
+        const slab = try allocator.create(ArenaSlab);
         slab.* = .{
             .allocator = allocator,
             .arena = std.heap.ArenaAllocator.init(allocator),
@@ -190,62 +185,15 @@ pub const StringSlab = struct {
         return slab;
     }
 
-    pub fn retain(self: *StringSlab) void {
+    pub fn retain(self: *ArenaSlab) void {
         self.refs += 1;
     }
 
-    pub fn release(self: *StringSlab) void {
+    pub fn release(self: *ArenaSlab) void {
         std.debug.assert(self.refs > 0);
         self.refs -= 1;
         if (self.refs == 0) {
             const alloc = self.allocator;
-            self.arena.deinit();
-            alloc.destroy(self);
-        }
-    }
-};
-
-/// GUI-thread non-atomic ref-counted library slab holding `[]Profile`/`[]Item` slice headers
-/// and retaining the immutable `*StringSlab` that backs their UTF-8 string payloads.
-pub const LibrarySlab = struct {
-    allocator: Allocator,
-    arena: std.heap.ArenaAllocator,
-    strings: *StringSlab,
-    refs: usize = 1,
-
-    pub fn createWithStrings(allocator: Allocator, strings: *StringSlab) !*LibrarySlab {
-        const slab = try allocator.create(LibrarySlab);
-        strings.retain();
-        slab.* = .{
-            .allocator = allocator,
-            .arena = std.heap.ArenaAllocator.init(allocator),
-            .strings = strings,
-        };
-        return slab;
-    }
-
-    pub fn createFresh(allocator: Allocator) !*LibrarySlab {
-        const strings = try StringSlab.create(allocator);
-        errdefer strings.release();
-        const slab = try allocator.create(LibrarySlab);
-        slab.* = .{
-            .allocator = allocator,
-            .arena = std.heap.ArenaAllocator.init(allocator),
-            .strings = strings,
-        };
-        return slab;
-    }
-
-    pub fn retain(self: *LibrarySlab) void {
-        self.refs += 1;
-    }
-
-    pub fn release(self: *LibrarySlab) void {
-        std.debug.assert(self.refs > 0);
-        self.refs -= 1;
-        if (self.refs == 0) {
-            const alloc = self.allocator;
-            self.strings.release();
             self.arena.deinit();
             alloc.destroy(self);
         }
@@ -263,10 +211,13 @@ pub const ByteBudget = struct {
         self.bytes += added;
     }
 
-    pub fn addValidated(self: *ByteBudget, value: []const u8) error{TotalTextTooLong}!void {
-        const added = textBytesValidated(value);
+    pub fn addKnownBytes(self: *ByteBudget, added: usize) error{TotalTextTooLong}!void {
         if (added > max_text_bytes - self.bytes) return error.TotalTextTooLong;
         self.bytes += added;
+    }
+
+    pub fn addValidated(self: *ByteBudget, value: []const u8) error{TotalTextTooLong}!void {
+        try self.addKnownBytes(textBytesValidated(value));
     }
 
     pub fn removeValidated(self: *ByteBudget, value: []const u8) void {
@@ -290,17 +241,20 @@ pub const ByteBudget = struct {
     pub fn compute(data: Data) !ByteBudget {
         var budget: ByteBudget = .{};
         for (data.profiles) |profile| {
-            try budget.addValidated(profile.id);
+            const pid_bytes = domain.text.validIdentityBytes(profile.id) orelse return error.InvalidProfileId;
+            try budget.addKnownBytes(pid_bytes);
             try budget.addText(profile.name, true);
             try budget.addText(profile.channel, false);
             for (profile.items) |item| {
-                try budget.addValidated(item.id);
+                const iid_bytes = domain.text.validIdentityBytes(item.id) orelse return error.InvalidItemId;
+                try budget.addKnownBytes(iid_bytes);
                 try budget.addText(item.name, true);
                 try budget.addText(item.text, true);
             }
         }
         for (data.shared_items) |item| {
-            try budget.addValidated(item.id);
+            const iid_bytes = domain.text.validIdentityBytes(item.id) orelse return error.InvalidItemId;
+            try budget.addKnownBytes(iid_bytes);
             try budget.addText(item.name, true);
             try budget.addText(item.text, true);
         }
@@ -312,7 +266,7 @@ pub const Snapshot = struct {
     /// Narrow read-only lease over library items (`profiles` + `shared_items`) only;
     /// `preferences` and `registrations` are intentionally absent to prevent stale-metadata reads.
     pub const LibraryLease = struct {
-        slab: ?*LibrarySlab = null,
+        slab: ?*ArenaSlab = null,
         profiles: []const Profile = &.{},
         shared_items: []const Item = &.{},
         items_rev: u64 = 0,
@@ -327,7 +281,7 @@ pub const Snapshot = struct {
         }
 
         pub fn matches(self: LibraryLease, snap: *const Snapshot) bool {
-            return self.slab != null and self.slab == snap.library_slab and self.items_rev == snap.items_rev;
+            return self.slab == snap.library_slab and self.items_rev == snap.items_rev and self.items_rev != 0;
         }
 
         pub fn findProfile(self: LibraryLease, id: []const u8) ?*const Profile {
@@ -348,8 +302,8 @@ pub const Snapshot = struct {
         }
     };
 
-    library_slab: ?*LibrarySlab = null,
-    meta_arena: ?std.heap.ArenaAllocator = null,
+    library_slab: ?*ArenaSlab = null,
+    meta_slab: ?*ArenaSlab = null,
     data: Data = .{},
     version: u64 = 0,
     items_rev: u64 = 0,
@@ -374,15 +328,15 @@ pub const Snapshot = struct {
     }
 
     pub fn fromParts(
-        slab: *LibrarySlab,
-        meta_arena: std.heap.ArenaAllocator,
+        slab: *ArenaSlab,
+        meta_slab: *ArenaSlab,
         data: Data,
         version: u64,
         budget: ByteBudget,
     ) Snapshot {
         return .{
             .library_slab = slab,
-            .meta_arena = meta_arena,
+            .meta_slab = meta_slab,
             .data = data,
             .version = version,
             .items_rev = version,
@@ -393,14 +347,15 @@ pub const Snapshot = struct {
 
     pub fn clone(allocator: Allocator, src: Data) !Snapshot {
         const budget = try ByteBudget.compute(src);
-        const slab = try LibrarySlab.createFresh(allocator);
+        const slab = try ArenaSlab.create(allocator);
         errdefer slab.release();
-        const copied_profiles = try cloneProfiles(slab.arena.allocator(), slab.strings.arena.allocator(), src.profiles);
-        const copied_shared = try cloneItems(slab.arena.allocator(), slab.strings.arena.allocator(), src.shared_items);
+        const lib_alloc = slab.arena.allocator();
+        const copied_profiles = try cloneProfiles(lib_alloc, src.profiles);
+        const copied_shared = try cloneItems(lib_alloc, src.shared_items);
 
-        var meta = std.heap.ArenaAllocator.init(allocator);
-        errdefer meta.deinit();
-        const meta_alloc = meta.allocator();
+        const meta = try ArenaSlab.create(allocator);
+        errdefer meta.release();
+        const meta_alloc = meta.arena.allocator();
         const copied_prefs = try clonePreferences(meta_alloc, src.preferences);
         const copied_regs = try cloneRegistrations(meta_alloc, src.registrations);
         return fromParts(slab, meta, .{
@@ -411,7 +366,7 @@ pub const Snapshot = struct {
         }, nextSyntheticVersion(), budget);
     }
 
-    /// Clones `preferences` and `registrations` into a fresh value-owned `meta_arena` while
+    /// Clones `preferences` and `registrations` into a fresh `meta_slab` while
     /// structurally sharing the large `library_slab` (`profiles` + `shared_items`) in O(1).
     pub fn withMetadata(
         self: *const Snapshot,
@@ -420,15 +375,15 @@ pub const Snapshot = struct {
         next_regs: []const Registration,
         next_version: u64,
     ) !Snapshot {
-        var meta = std.heap.ArenaAllocator.init(allocator);
-        errdefer meta.deinit();
-        const meta_alloc = meta.allocator();
+        const meta = try ArenaSlab.create(allocator);
+        errdefer meta.release();
+        const meta_alloc = meta.arena.allocator();
         const copied_prefs = try clonePreferences(meta_alloc, next_prefs);
         const copied_regs = try cloneRegistrations(meta_alloc, next_regs);
         if (self.library_slab) |s| s.retain();
         return .{
             .library_slab = self.library_slab,
-            .meta_arena = meta,
+            .meta_slab = meta,
             .data = .{
                 .profiles = self.data.profiles,
                 .shared_items = self.data.shared_items,
@@ -442,8 +397,8 @@ pub const Snapshot = struct {
         };
     }
 
-    /// Rebuilds library slice headers and strings into a fresh `LibrarySlab` + `StringSlab`
-    /// (compacting removed strings) and copies metadata into a fresh `meta_arena`.
+    /// Rebuilds library data into a fresh `library_slab` (compacting removed strings) and shares
+    /// the existing `meta_slab` in O(1) when preferences did not change.
     pub fn withLibrary(
         self: *const Snapshot,
         allocator: Allocator,
@@ -454,52 +409,38 @@ pub const Snapshot = struct {
         next_version: u64,
         bump_profiles: bool,
     ) !Snapshot {
-        const slab = try LibrarySlab.createFresh(allocator);
+        const slab = try ArenaSlab.create(allocator);
         errdefer slab.release();
-        const copied_profiles = try cloneProfiles(slab.arena.allocator(), slab.strings.arena.allocator(), next_profiles);
-        const copied_shared = try cloneItems(slab.arena.allocator(), slab.strings.arena.allocator(), next_shared);
-        return self.finishLibraryUpdate(allocator, slab, copied_profiles, copied_shared, updated_prefs, next_budget, next_version, bump_profiles);
-    }
-
-    /// Structure-only library update (`assignSlots`, `up`, `down`, `move`): retains the existing
-    /// `StringSlab` in O(1) and allocates only the updated `[]Profile`/`[]Item` slice headers.
-    pub fn withLibraryReuseStrings(
-        self: *const Snapshot,
-        allocator: Allocator,
-        next_profiles: []const Profile,
-        next_shared: []const Item,
-        next_version: u64,
-    ) !Snapshot {
-        const prev_slab = self.library_slab orelse {
-            return self.withLibrary(allocator, next_profiles, next_shared, null, self.budget, next_version, false);
-        };
-        const slab = try LibrarySlab.createWithStrings(allocator, prev_slab.strings);
-        errdefer slab.release();
-        const slice_alloc = slab.arena.allocator();
-        const copied_profiles = try cloneProfileSlicesOnly(slice_alloc, next_profiles);
-        const copied_shared = try slice_alloc.dupe(Item, next_shared);
-        return self.finishLibraryUpdate(allocator, slab, copied_profiles, copied_shared, null, self.budget, next_version, false);
-    }
-
-    fn finishLibraryUpdate(
-        self: *const Snapshot,
-        allocator: Allocator,
-        slab: *LibrarySlab,
-        copied_profiles: []const Profile,
-        copied_shared: []const Item,
-        updated_prefs: ?Preferences,
-        next_budget: ByteBudget,
-        next_version: u64,
-        bump_profiles: bool,
-    ) !Snapshot {
-        var meta = std.heap.ArenaAllocator.init(allocator);
-        errdefer meta.deinit();
-        const meta_alloc = meta.allocator();
+        const lib_alloc = slab.arena.allocator();
+        const copied_profiles = try cloneProfiles(lib_alloc, next_profiles);
+        const copied_shared = try cloneItems(lib_alloc, next_shared);
+        if (updated_prefs == null) {
+            if (self.meta_slab) |existing_meta| {
+                existing_meta.retain();
+                return .{
+                    .library_slab = slab,
+                    .meta_slab = existing_meta,
+                    .data = .{
+                        .profiles = copied_profiles,
+                        .shared_items = copied_shared,
+                        .preferences = self.data.preferences,
+                        .registrations = self.data.registrations,
+                    },
+                    .version = next_version,
+                    .items_rev = next_version,
+                    .profiles_rev = if (bump_profiles) next_version else self.profiles_rev,
+                    .budget = next_budget,
+                };
+            }
+        }
+        const meta = try ArenaSlab.create(allocator);
+        errdefer meta.release();
+        const meta_alloc = meta.arena.allocator();
         const copied_prefs = try clonePreferences(meta_alloc, updated_prefs orelse self.data.preferences);
         const copied_regs = try cloneRegistrations(meta_alloc, self.data.registrations);
         return .{
             .library_slab = slab,
-            .meta_arena = meta,
+            .meta_slab = meta,
             .data = .{
                 .profiles = copied_profiles,
                 .shared_items = copied_shared,
@@ -518,9 +459,9 @@ pub const Snapshot = struct {
             s.release();
             self.library_slab = null;
         }
-        if (self.meta_arena) |*m| {
-            m.deinit();
-            self.meta_arena = null;
+        if (self.meta_slab) |m| {
+            m.release();
+            self.meta_slab = null;
         }
         self.data = .{};
     }
@@ -536,18 +477,18 @@ pub const Snapshot = struct {
     }
 };
 
-fn cloneItem(string_alloc: Allocator, src: Item) !Item {
+fn cloneItem(allocator: Allocator, src: Item) !Item {
     return .{
-        .id = try string_alloc.dupe(u8, src.id),
-        .name = try string_alloc.dupe(u8, src.name),
-        .text = try string_alloc.dupe(u8, src.text),
+        .id = try allocator.dupe(u8, src.id),
+        .name = try allocator.dupe(u8, src.name),
+        .text = try allocator.dupe(u8, src.text),
         .slot = src.slot,
     };
 }
 
-fn cloneItems(slice_alloc: Allocator, string_alloc: Allocator, items: []const Item) ![]Item {
-    const out = try slice_alloc.alloc(Item, items.len);
-    for (out, items) |*dst, src| dst.* = try cloneItem(string_alloc, src);
+fn cloneItems(allocator: Allocator, items: []const Item) ![]Item {
+    const out = try allocator.alloc(Item, items.len);
+    for (out, items) |*dst, src| dst.* = try cloneItem(allocator, src);
     return out;
 }
 
@@ -564,27 +505,14 @@ fn cloneRegistrations(allocator: Allocator, src: []const Registration) ![]Regist
     return out;
 }
 
-fn cloneProfiles(slice_alloc: Allocator, string_alloc: Allocator, src: []const Profile) ![]Profile {
-    const profiles = try slice_alloc.alloc(Profile, src.len);
+fn cloneProfiles(allocator: Allocator, src: []const Profile) ![]Profile {
+    const profiles = try allocator.alloc(Profile, src.len);
     for (profiles, src) |*dst, p| {
         dst.* = .{
-            .id = try string_alloc.dupe(u8, p.id),
-            .name = try string_alloc.dupe(u8, p.name),
-            .channel = try string_alloc.dupe(u8, p.channel),
-            .items = try cloneItems(slice_alloc, string_alloc, p.items),
-        };
-    }
-    return profiles;
-}
-
-fn cloneProfileSlicesOnly(slice_alloc: Allocator, src: []const Profile) ![]Profile {
-    const profiles = try slice_alloc.alloc(Profile, src.len);
-    for (profiles, src) |*dst, p| {
-        dst.* = .{
-            .id = p.id,
-            .name = p.name,
-            .channel = p.channel,
-            .items = try slice_alloc.dupe(Item, p.items),
+            .id = try allocator.dupe(u8, p.id),
+            .name = try allocator.dupe(u8, p.name),
+            .channel = try allocator.dupe(u8, p.channel),
+            .items = try cloneItems(allocator, p.items),
         };
     }
     return profiles;
@@ -609,7 +537,7 @@ pub fn textBytes(value: []const u8, required: bool) error{ InvalidText, InvalidU
 }
 
 pub fn textBytesValidated(value: []const u8) usize {
-    return domain.text.validateStorageText(value, false) catch 0;
+    return domain.text.validateStorageText(value, false) catch unreachable;
 }
 
 pub fn validIdentity(value: []const u8) bool {

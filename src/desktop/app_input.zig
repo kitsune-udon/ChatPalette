@@ -42,11 +42,15 @@ const PaletteInsertFailure = union(enum) {
 /// Presents a palette-insert failure by re-showing the palette only when `Policy.canRevealPaletteAfterInsert`
 /// permits it and the target/palette is still foreground. Returns `true` if the failure was shown in the palette.
 fn reportPaletteFailure(app: *App, context: app_state.QueueTarget, failure: PaletteInsertFailure) bool {
+    return reportPaletteFailureWithRefresh(app, context, failure, true);
+}
+
+fn reportPaletteFailureWithRefresh(app: *App, context: app_state.QueueTarget, failure: PaletteInsertFailure, do_refresh: bool) bool {
     if (!interaction.Policy.canRevealPaletteAfterInsert(app.interactionState())) return false;
     if (app.paletteContextCurrent(context) and (app.foreground(windows.number(context.target)) or
         app.foreground(windows.number(app.ui.palette.window))))
     {
-        app.refreshPalette();
+        if (do_refresh) app.refreshPalette();
         app.ui.palette.inputFailure(failure.message());
         app.ui.palette.show();
         return true;
@@ -59,7 +63,6 @@ pub fn insertFromPalette(app: *App, index: usize) void {
     if (!interaction.Policy.canStartPaletteInsert(snap) or !app.ui.palette.canInsert()) return;
     const context = app.paletteContext();
     startPaletteInsert(app, index, context);
-    if (app.active_job == null) app_state.finishAndSchedule(app);
 }
 
 fn submitShortcutStep(
@@ -143,7 +146,7 @@ pub fn startPaletteInsert(app: *App, index: usize, owner: app_state.QueueTarget)
     defer if (owned_plan) |*p| p.deinit();
     const auto_profile = owned_plan.?.scope.len != 0 and app.snapshot.data.preferences.auto_mode;
     const hwnd = windows.number(target);
-    const handed_off = app.handoffForeground(target, null);
+    const handed_off = app.handoffForeground(target);
     if (!handed_off) {
         if (!reportPaletteFailure(app, owner, .{ .local = error.ForegroundChanged })) {
             app.reportState(.changed);
@@ -171,22 +174,11 @@ pub fn startPaletteInsert(app: *App, index: usize, owner: app_state.QueueTarget)
     const expected_channel = if (auto_profile) moved.plan.channel else "";
     submitVerifyAndInsertWithChannel(app, hwnd, null, .bind, moved.plan.text, expected_channel, .{ .palette_insert = moved }) catch |failure| {
         owned_job = moved;
-        finishPaletteInsert(app, &owned_job.?, .{ .worker = WorkerErrorInfo.fromSubmitError(.verify_and_insert, failure) });
+        finishPaletteInsert(app, &owned_job.?, .{ .worker = WorkerErrorInfo.fromSubmitError(.verify_and_insert, failure) }, true);
     };
 }
 
-pub fn submitVerifyAndInsert(
-    app: *App,
-    hwnd: usize,
-    video: ?frame.VideoId,
-    page: frame.PageTarget,
-    text: []const u8,
-    state: app_state.JobState,
-) !void {
-    return submitVerifyAndInsertWithChannel(app, hwnd, video, page, text, "", state);
-}
-
-fn submitVerifyAndInsertWithChannel(
+pub fn submitVerifyAndInsertWithChannel(
     app: *App,
     hwnd: usize,
     video: ?frame.VideoId,
@@ -215,10 +207,9 @@ fn submitVerifyAndInsertWithChannel(
 fn finishShortcut(app: *App, job: *ShortcutJob, success: bool) void {
     const command = job.command();
     if (command.event.action == .reaction and app.reactions.activity == .starting) {
-        app.reactions.activity = .idle;
+        app.reactions.clearActivity();
     }
     job.ticket.finish(success);
-    job.deinit();
 }
 
 fn finishShortcutError(app: *App, job: *ShortcutJob, err: WorkerErrorInfo) void {
@@ -410,7 +401,7 @@ pub fn handleShortcutDone(app: *App, job: *ShortcutJob, outcome: app_state.Valid
             const success_state = commit_mode.outcomeState();
             const reply_outcome: frame.State = if (reply.isState(success_state)) blk: {
                 if (bindShortcutReplyContext(job, reply) == null) break :blk success_state;
-                return finishShortcutError(app, job, WorkerErrorInfo.fromSubmitError(commit_mode.workerMode(), error.InputOutcomeUnknown));
+                return finishShortcutError(app, job, WorkerErrorInfo.inputOutcomeUnknown(commit_mode.workerMode()));
             } else switch (reply.stateKind()) {
                 .changed, .cancelled, .wrong_input, .invalid_text, .unavailable, .chat_missing, .chat_ambiguous, .focus_failed, .wrong_window => |s| s,
                 else => .unknown,
@@ -422,51 +413,54 @@ pub fn handleShortcutDone(app: *App, job: *ShortcutJob, outcome: app_state.Valid
     }
 }
 
-fn finishPaletteInsert(app: *App, job: *PaletteInsertJob, failure_opt: ?PaletteInsertFailure) void {
+fn finishPaletteInsert(app: *App, job: *PaletteInsertJob, failure_opt: ?PaletteInsertFailure, refresh_on_reveal: bool) void {
     const owner = job.owner;
     const unconfirmed = !job.profile_confirmed;
-    job.deinit();
-    if (unconfirmed and app.detected_profile_active) {
+    var refreshed = false;
+    if (unconfirmed and app.detected_profile_active and owner.matchesTarget(app)) {
         app.setDetectedProfileActive(false);
-        if (!app.isQuitting()) app.refreshSavedPalette();
+        if (!app.isQuitting()) {
+            app.refreshSavedPalette();
+            refreshed = true;
+        }
     }
     if (failure_opt) |failure| {
-        _ = reportPaletteFailure(app, owner, failure);
+        const revealed = reportPaletteFailureWithRefresh(app, owner, failure, refresh_on_reveal and !refreshed);
+        if (!revealed and refresh_on_reveal and !refreshed and !app.isQuitting()) {
+            app.refreshSavedPalette();
+        }
     }
 }
 
 pub fn handlePaletteInsertDone(app: *App, job: *PaletteInsertJob, outcome: app_state.ValidatedOutcome) void {
-    const hwnd = windows.number(job.owner.target);
     const reply = switch (outcome) {
         .reply => |r| r,
-        .failed => |err| return finishPaletteInsert(app, job, .{ .worker = err }),
+        .failed => |err| return finishPaletteInsert(app, job, .{ .worker = err }, true),
     };
     if (reply.isState(.inserted)) {
         if (operations.videoId(reply.video()) == null) {
-            return finishPaletteInsert(app, job, .{ .worker = WorkerErrorInfo.fromSubmitError(.verify_and_insert, error.InputOutcomeUnknown) });
+            return finishPaletteInsert(app, job, .{ .worker = WorkerErrorInfo.inputOutcomeUnknown(.verify_and_insert) }, true);
         }
         job.profile_confirmed = true;
-        return finishPaletteInsert(app, job, null);
+        return finishPaletteInsert(app, job, null, false);
     }
     if (job.auto_profile) {
-        if (reply.isState(.changed) and reply.channel().len != 0) {
+        if (job.owner.matchesTarget(app) and reply.isState(.changed) and reply.channel().len != 0) {
             _ = app_ui.selectDetectedProfile(app, reply.channel(), .deferred);
             job.profile_confirmed = true;
-            return finishPaletteInsert(app, job, .{ .local = error.ProfileChanged });
+            return finishPaletteInsert(app, job, .{ .local = error.ProfileChanged }, true);
         }
         if (reply.resolveFailureKind()) |kind| {
-            return finishPaletteInsert(app, job, .{ .notice = messages.resolveFailureMessage(kind) });
+            return finishPaletteInsert(app, job, .{ .notice = messages.resolveFailureMessage(kind) }, true);
         }
     }
     const reply_outcome: frame.State = switch (reply.stateKind()) {
         .changed, .cancelled, .wrong_input, .invalid_text, .unavailable, .chat_missing, .chat_ambiguous, .focus_failed, .wrong_window => |s| s,
         else => .unknown,
     };
-    if (interaction.Policy.canRevealPaletteAfterInsert(app.interactionState()) and
-        job.owner.matchesTarget(app) and app.foreground(hwnd) and job.plan.currentSnapshot(&app.snapshot, app.input_settings_revision))
-    {
-        app.ui.palette.inputFailure(messages.stateNotice(reply_outcome));
-        app.ui.palette.show();
-    }
-    finishPaletteInsert(app, job, null);
+    const reveal: ?PaletteInsertFailure = if (job.plan.currentSnapshot(&app.snapshot, app.input_settings_revision))
+        .{ .notice = messages.stateNotice(reply_outcome) }
+    else
+        null;
+    finishPaletteInsert(app, job, reveal, false);
 }

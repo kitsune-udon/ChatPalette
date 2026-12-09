@@ -4,11 +4,21 @@ const std = @import("std");
 const core = @import("core.zig");
 
 // ── File version & atomic replace ────────────────────────────────────────────
+/// Full Win32 `VS_FIXEDFILEINFO` structure (52 bytes).
 pub const FixedFileInfo = extern struct {
     signature: u32,
     structure_version: u32,
     file_version_msb: u32,
     file_version_lsb: u32,
+    product_version_msb: u32,
+    product_version_lsb: u32,
+    file_flags_mask: u32,
+    file_flags: u32,
+    file_os: u32,
+    file_type: u32,
+    file_subtype: u32,
+    file_date_msb: u32,
+    file_date_lsb: u32,
 };
 
 pub extern "version" fn GetFileVersionInfoSizeW(core.LPCWSTR, *u32) callconv(.winapi) u32;
@@ -113,11 +123,12 @@ pub const IAudioEndpointVolume = extern struct {
 };
 
 comptime {
-    if (@sizeOf(FixedFileInfo) != 16 or
+    if (@sizeOf(FixedFileInfo) != 52 or
         @offsetOf(FixedFileInfo, "signature") != 0 or
         @offsetOf(FixedFileInfo, "structure_version") != 4 or
         @offsetOf(FixedFileInfo, "file_version_msb") != 8 or
-        @offsetOf(FixedFileInfo, "file_version_lsb") != 12)
+        @offsetOf(FixedFileInfo, "file_version_lsb") != 12 or
+        @offsetOf(FixedFileInfo, "file_date_lsb") != 48)
         @compileError("FixedFileInfo ABI mismatch");
     if (@sizeOf(PROCESSENTRY32W) != 568 or
         @offsetOf(PROCESSENTRY32W, "th32ParentProcessID") != 32 or

@@ -103,7 +103,9 @@ pub const ReleaseValidation = struct {
 };
 
 pub fn validateBrowserReport(alloc: std.mem.Allocator, data: []const u8, expected_app: files.HexDigest) !void {
-    const info = try std.json.parseFromSliceLeaky(BrowserFixtureReport, alloc, data, .{ .ignore_unknown_fields = true });
+    const parsed = try std.json.parseFromSlice(BrowserFixtureReport, alloc, data, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const info = parsed.value;
     if (!info.passed or info.failure != null or info.cleanup_error != null or
         info.browser_exit != 0 or info.second_browser_exit != 0 or info.app_exit != 0 or
         info.restarted_app_exit != 0 or info.run.len != browser_case_count or

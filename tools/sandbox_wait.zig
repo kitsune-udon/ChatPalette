@@ -151,7 +151,7 @@ const GuestLogs = struct {
         result_alloc: std.mem.Allocator,
         last_parse_error: *?anyerror,
     ) !?Report {
-        switch (tryReadResult(Report, scratch_alloc, result_alloc, self.results, last_parse_error)) {
+        switch (tryReadResult(Report, scratch_alloc, result_alloc, self.results, last_parse_error, null)) {
             .ready => |report| {
                 self.flush(true);
                 return report;
@@ -183,10 +183,11 @@ pub fn waitForGuest(
     var launcher_state: LauncherState = .running;
     var last_liveness_check: u64 = 0;
     var unknown_streak: u32 = 0;
+    var retry_state: ReadRetryState = .{};
     var last_parse_error: ?anyerror = null;
 
     while (true) {
-        const read_status = tryReadResult(Report, scratch_alloc, result_alloc, results, &last_parse_error);
+        const read_status = tryReadResult(Report, scratch_alloc, result_alloc, results, &last_parse_error, &retry_state);
         logs.flush(read_status != .pending);
         switch (read_status) {
             .ready => |report| return report,
@@ -213,7 +214,10 @@ pub fn waitForGuest(
                             } else {
                                 // Latch non-zero connector exit ONCE: if the VM itself is still alive (or unknown),
                                 // transition to `.exited_grace` and avoid 100ms probe spam or dropping late `result.json`.
-                                const state: LivenessState = if (liveness_probe) |probe| probe(liveness_ctx.?) else .gone;
+                                const state: LivenessState = if (liveness_probe) |probe|
+                                    if (liveness_ctx) |ctx| probe(ctx) else .gone
+                                else
+                                    .gone;
                                 const post_probe_elapsed = timer.read();
                                 switch (state) {
                                     .alive, .unknown => {
@@ -238,7 +242,7 @@ pub fn waitForGuest(
                         elapsed -| last_liveness_check >= liveness_poll_interval_ns)
                     {
                         if (liveness_probe) |probe| {
-                            const state = probe(liveness_ctx.?);
+                            const state: LivenessState = if (liveness_ctx) |ctx| probe(ctx) else .gone;
                             last_liveness_check = timer.read();
                             switch (state) {
                                 .alive => unknown_streak = 0,
@@ -293,38 +297,98 @@ fn ReadResult(comptime Report: type) type {
 ///    a deterministic schema mismatch on syntactically complete JSON fails fast (`.fatal`) instead of
 ///    leaking `result_alloc` every 100 ms until the guest deadline expires.
 /// 3. Only on success, dupes `raw` into `result_alloc` and materializes `Report`.
+const max_access_denied_retries: u32 = 50;
+const max_syntax_error_retries: u32 = 30;
+const max_read_error_retries: u32 = 50;
+
+const ReadRetryState = struct {
+    access_denied_streak: u32 = 0,
+    read_error_streak: u32 = 0,
+    syntax_error_streak: u32 = 0,
+    last_syntax_len: usize = 0,
+
+    fn recordSyntaxError(self: *ReadRetryState, raw_len: usize) bool {
+        if (raw_len == self.last_syntax_len) {
+            self.syntax_error_streak += 1;
+            return self.syntax_error_streak >= max_syntax_error_retries;
+        }
+        self.last_syntax_len = raw_len;
+        self.syntax_error_streak = 1;
+        return false;
+    }
+};
+
 fn tryReadResult(
     comptime Report: type,
     scratch_alloc: std.mem.Allocator,
     result_alloc: std.mem.Allocator,
     results: std.fs.Dir,
     last_parse_error: *?anyerror,
+    retry_state: ?*ReadRetryState,
 ) ReadResult(Report) {
     var scratch = std.heap.ArenaAllocator.init(scratch_alloc);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const raw = results.readFileAlloc(tmp, "result.json", 256 * 1024) catch |err| switch (err) {
-        error.FileNotFound, error.SharingViolation, error.AccessDenied => return .pending,
+        error.FileNotFound, error.SharingViolation => {
+            if (retry_state) |st| {
+                st.access_denied_streak = 0;
+                st.read_error_streak = 0;
+            }
+            return .pending;
+        },
+        error.AccessDenied => {
+            last_parse_error.* = err;
+            if (results.statFile("result.json")) |st| {
+                if (st.kind != .file) return .{ .fatal = error.IsDir };
+            } else |_| {}
+            if (retry_state) |st| {
+                st.access_denied_streak += 1;
+                if (st.access_denied_streak >= max_access_denied_retries) return .{ .fatal = err };
+            }
+            return .pending;
+        },
         error.FileTooBig, error.IsDir, error.NotDir, error.BadPathName => {
             last_parse_error.* = err;
             return .{ .fatal = err };
         },
         else => {
             last_parse_error.* = err;
+            if (retry_state) |st| {
+                st.read_error_streak += 1;
+                if (st.read_error_streak >= max_read_error_retries) return .{ .fatal = err };
+            }
             return .pending;
         },
     };
+    if (retry_state) |st| {
+        st.access_denied_streak = 0;
+        st.read_error_streak = 0;
+    }
     _ = std.json.parseFromSliceLeaky(Report, tmp, raw, .{}) catch |err| {
         last_parse_error.* = err;
         switch (err) {
-            error.UnexpectedEndOfInput, error.SyntaxError => return .pending,
+            error.UnexpectedEndOfInput, error.SyntaxError => {
+                if (retry_state) |st| {
+                    if (st.recordSyntaxError(raw.len)) return .{ .fatal = err };
+                }
+                return .pending;
+            },
             error.UnexpectedToken => {
                 const complete = std.json.validate(tmp, raw) catch false;
-                return if (complete) .{ .fatal = err } else .pending;
+                if (complete) return .{ .fatal = err };
+                if (retry_state) |st| {
+                    if (st.recordSyntaxError(raw.len)) return .{ .fatal = err };
+                }
+                return .pending;
             },
             else => return .{ .fatal = err },
         }
     };
+    if (retry_state) |st| {
+        st.syntax_error_streak = 0;
+        st.last_syntax_len = 0;
+    }
     const owned_raw = result_alloc.dupe(u8, raw) catch |err| {
         last_parse_error.* = err;
         return .{ .fatal = err };
@@ -377,16 +441,17 @@ test "Sandbox log tail ignores transient SharingViolation while polling and drai
     const full_path_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, full_path);
     defer alloc.free(full_path_w);
 
-    const exclusive = win.kernel32.CreateFileW(
+    const exclusive_raw = abi.CreateFileW(
         full_path_w.ptr,
-        win.GENERIC_WRITE | win.GENERIC_READ,
+        abi.GENERIC_WRITE | abi.GENERIC_READ,
         0,
         null,
-        win.CREATE_ALWAYS,
-        win.FILE_ATTRIBUTE_NORMAL,
+        abi.CREATE_ALWAYS,
+        abi.FILE_ATTRIBUTE_NORMAL,
         null,
     );
-    try std.testing.expect(exclusive != win.INVALID_HANDLE_VALUE);
+    try std.testing.expect(exclusive_raw != abi.INVALID_HANDLE_VALUE and exclusive_raw != null);
+    const exclusive: win.HANDLE = @ptrCast(exclusive_raw.?);
     var closed = false;
     defer if (!closed) win.CloseHandle(exclusive);
 
@@ -533,4 +598,22 @@ test "V50 M4: waitForGuest fails fast on deterministic schema mismatch without l
     // into `result_alloc` before scratch schema validation succeeds!
     try t.expectError(error.MissingField, waitForGuest(Sample, t.allocator, std.testing.failing_allocator, dir_path, null, 5000, null, null));
     try t.expect(timer.read() < 1000 * std.time.ns_per_ms);
+}
+
+test "tryReadResult bounds permanent truncated UnexpectedToken JSON via syntax_error_streak" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile("result.json", .{ .exclusive = true });
+    try f.writeAll("{\"passed\": tru");
+    f.close();
+
+    const Sample = struct { passed: bool };
+    var retry: ReadRetryState = .{};
+    var last_err: ?anyerror = null;
+    for (0..max_syntax_error_retries - 1) |_| {
+        try t.expectEqual(ReadResult(Sample).pending, tryReadResult(Sample, t.allocator, t.allocator, tmp.dir, &last_err, &retry));
+    }
+    const final = tryReadResult(Sample, t.allocator, t.allocator, tmp.dir, &last_err, &retry);
+    try t.expect(final == .fatal);
 }

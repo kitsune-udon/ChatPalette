@@ -245,7 +245,7 @@ fn verify(owned: std.mem.Allocator, report: *Report) !void {
     try fixture.front();
     try keyboard.insert(@ptrCast(fixture.host), literal);
     var buffer: [128]u16 = undefined;
-    try waitInsertedAndAssertNoEnter(fixture, report.counts, &buffer, true, error.MicrosoftImeDidNotClose, error.ImeLiteralTextMismatch, .{
+    try waitInsertedAndAssertNoEnter(fixture, &report.counts, &buffer, true, error.MicrosoftImeDidNotClose, error.ImeLiteralTextMismatch, .{
         .owned = owned,
         .profiles = profiles,
         .report = report,
@@ -266,12 +266,12 @@ fn verify(owned: std.mem.Allocator, report: *Report) !void {
     try dispatchFor(fixture, 80);
     try fixture.front();
     try keyboard.insert(@ptrCast(fixture.host), literal);
-    try waitInsertedAndAssertNoEnter(fixture, report.counts, &buffer, false, error.MicrosoftImeDidNotCloseDuringComposition, error.ImeCompositionLiteralMismatch, null);
+    try waitInsertedAndAssertNoEnter(fixture, &report.counts, &buffer, false, error.MicrosoftImeDidNotCloseDuringComposition, error.ImeCompositionLiteralMismatch, null);
 }
 
 fn waitInsertedAndAssertNoEnter(
     fixture: Fixture,
-    counts: Counts,
+    counts: *const Counts,
     buffer: []u16,
     exact: bool,
     open_err: anyerror,

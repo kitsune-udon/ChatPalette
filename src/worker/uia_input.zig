@@ -2,6 +2,7 @@
 const std = @import("std");
 const domain = @import("domain");
 const youtube = domain.youtube;
+const protocol = @import("protocol.zig");
 const uia_core = @import("uia_core.zig");
 const uia_chrome = @import("uia_chrome.zig");
 const win = @import("windows.zig");
@@ -28,11 +29,9 @@ pub const InspectedInput = struct {
 pub const FocusedInput = struct {
     kind: youtube.InputKind,
     element: win.ComPtr(win.Element),
-    document: win.ComPtr(win.Element) = .{},
 
     pub fn deinit(self: *FocusedInput) void {
         self.element.deinit();
-        self.document.deinit();
     }
 };
 
@@ -58,12 +57,13 @@ pub fn resolveInputAncestry(
     id: []const u8,
     want_document: bool,
     in_bound_page: bool,
+    exec: protocol.ExecutionToken,
 ) !InspectedInput {
     const target_hwnd: sdk.UIA_HWND = @ptrFromInt(window.hwnd);
     if (!hints.chat and !hints.comment) {
         const kind = hints.resolve(false, false) orelse return .{};
         if (want_document) {
-            return switch (try uia_chrome.documentOfDetailed(core, window, field)) {
+            return switch (try uia_chrome.documentOfDetailed(core, window, field, exec)) {
                 .document => |doc| .{ .kind = kind, .document = doc },
                 .outside_window, .in_window_no_document => .{},
             };
@@ -73,7 +73,7 @@ pub fn resolveInputAncestry(
         const cache = try core.cacheFor(.nav);
         const walker = window.document_walker.get() orelse core.raw.get().?;
         const max_depth: usize = if (window.document_walker.get() != null) 24 else uia_core.max_dom_ancestor_depth;
-        var walk = AncestorWalker.init(walker, cache, field, max_depth);
+        var walk = AncestorWalker.init(walker, cache, field, max_depth, exec);
         defer walk.deinit();
         while (walk.node() != null) {
             if (try walk.controlType() == uia_core.document_control_type) return .{ .kind = kind };
@@ -84,7 +84,7 @@ pub fn resolveInputAncestry(
     }
 
     const cache = try core.cacheFor(.ancestor);
-    var walk = AncestorWalker.init(core.raw.get().?, cache, field, uia_core.max_dom_ancestor_depth);
+    var walk = AncestorWalker.init(core.raw.get().?, cache, field, uia_core.max_dom_ancestor_depth, exec);
     defer walk.deinit();
     var chat = false;
     var comment = false;
@@ -151,116 +151,59 @@ fn inspectMatchedElement(
     id: []const u8,
     want_document: bool,
     in_bound_page: bool,
+    exec: protocol.ExecutionToken,
 ) !InspectedInput {
     if (!hints.possible) return .{};
     if (!hints.chat and !hints.comment and hints.resolve(false, false) == null) return .{};
     if (!try win.editableCached(element)) return .{};
-    var inspected = try resolveInputAncestry(core, element, window, allocator, hints, id, want_document, in_bound_page);
+    var inspected = try resolveInputAncestry(core, element, window, allocator, hints, id, want_document, in_bound_page, exec);
     if (inspected.kind != null) inspected.host = win.ComPtr(win.Element).initRetained(element);
     return inspected;
 }
 
-const HostAscent = struct {
-    core: *UiaCore,
-    target_hwnd: sdk.UIA_HWND,
-    cache_kind: uia_core.CacheKind,
-    cache: ?*win.CacheRequest = null,
-    current: win.ComPtr(win.Element),
-    depth: usize = 0,
-
-    fn init(core: *UiaCore, window: *const Window, start: *win.Element, cache_kind: uia_core.CacheKind) HostAscent {
-        return .{
-            .core = core,
-            .target_hwnd = @ptrFromInt(window.hwnd),
-            .cache_kind = cache_kind,
-            .current = win.ComPtr(win.Element).initRetained(start),
-        };
-    }
-
-    fn deinit(self: *HostAscent) void {
-        self.current.deinit();
-    }
-
-    fn next(self: *HostAscent) !?*win.Element {
-        if (self.depth > max_editable_host_ascent) return null;
-        if (self.depth == 0) {
-            self.depth = 1;
-            return self.current.get().?;
-        }
-        const cache = self.cache orelse blk: {
-            const c = try self.core.cacheFor(self.cache_kind);
-            self.cache = c;
-            break :blk c;
-        };
-        var parent_ptr = try win.objectOrNull(win.Element, "GetParentElementBuildCache", self.core.raw.get().?, .{ self.current.get().?, cache });
-        defer parent_ptr.deinit();
-        const parent = parent_ptr.get() orelse return null;
-        if (try win.get(i32, "get_CachedControlType", parent, .{}) == uia_core.document_control_type or
-            try win.get(sdk.UIA_HWND, "get_CachedNativeWindowHandle", parent, .{}) == self.target_hwnd)
-        {
-            return null;
-        }
-        self.current.reset(parent_ptr.take());
-        self.depth += 1;
-        return self.current.get().?;
-    }
+const CandidateProbe = union(enum) {
+    none,
+    rejected,
+    matched: struct {
+        hints: youtube.CandidateHints,
+        id: []const u8,
+    },
 };
 
-pub fn inspectInput(
-    core: *UiaCore,
-    field: *win.Element,
-    window: *Window,
-    want_document: bool,
-    in_bound_page: bool,
-    backing_allocator: std.mem.Allocator,
-) !InspectedInput {
-    var stack = std.heap.stackFallback(4096, backing_allocator);
-    var arena = std.heap.ArenaAllocator.init(stack.get());
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    if (!try win.isEnabledOnscreenCached(field)) return .{};
-
-    // Depth 0 inspects `field`; depths 1..max_editable_host_ascent ascend for Chromium `contenteditable`
-    // child text/span/emoji focus inside `#input` or `#contenteditable-root`, failing closed on `rejectField`
-    // and at Document / target-window boundaries.
-    var ascent = HostAscent.init(core, window, field, .input);
-    defer ascent.deinit();
-    while (try ascent.next()) |el| {
-        const depth = ascent.depth - 1;
-        const id = string(allocator, "get_CachedAutomationId", el) catch |err| switch (err) {
-            error.InvalidElementText => return .{},
-            else => return err,
-        };
-        const name = string(allocator, "get_CachedName", el) catch |err| switch (err) {
-            error.InvalidElementText => return .{},
-            else => return err,
-        };
-        if (youtube.rejectField(id, name)) return .{};
-        const hints = youtube.inspectCandidate(id, name);
-        if (hints.possible and (hints.chat or hints.comment or hints.resolve(false, false) != null)) {
-            if (depth > 0 and !try win.isEnabledOnscreenCached(el)) return .{};
-            return inspectMatchedElement(core, el, window, allocator, hints, id, want_document, in_bound_page);
-        }
+fn probeCandidateHost(el: *win.Element, allocator: std.mem.Allocator) !CandidateProbe {
+    const id = string(allocator, "get_CachedAutomationId", el) catch |err| switch (err) {
+        error.InvalidElementText => return .rejected,
+        else => return err,
+    };
+    const name = string(allocator, "get_CachedName", el) catch |err| switch (err) {
+        error.InvalidElementText => return .rejected,
+        else => return err,
+    };
+    if (youtube.rejectField(id, name)) return .rejected;
+    const hints = youtube.inspectCandidate(id, name);
+    if (hints.possible and (hints.chat or hints.comment or hints.resolve(false, false) != null)) {
+        if (!try win.isEnabledOnscreenCached(el)) return .rejected;
+        return .{ .matched = .{ .hints = hints, .id = id } };
     }
-    return .{};
+    return .none;
 }
 
-pub fn stillFocused(core: *UiaCore, window: *const Window, original: *win.Element) !bool {
+pub fn stillFocused(core: *UiaCore, window: *const Window, original: *win.Element, exec: protocol.ExecutionToken) !bool {
     var latest_ptr = try core.focusedBuildCache(.focus_edit);
     defer latest_ptr.deinit();
     const latest = latest_ptr.get() orelse return false;
-    if (!try flag("get_CachedHasKeyboardFocus", latest) or !try win.isEnabledOnscreenCached(latest)) {
+    if (!try flag("get_CachedHasKeyboardFocus", latest)) {
         return false;
     }
-    var ascent = HostAscent.init(core, window, latest, .focus_edit);
-    defer ascent.deinit();
-    while (try ascent.next()) |el| {
-        const depth = ascent.depth - 1;
+    var walk = try AncestorWalker.initHostBounded(core, window, .focus_edit, latest, max_editable_host_ascent, exec);
+    defer walk.deinit();
+    while (walk.node()) |el| {
         switch (try core.sameOrStale(original, el)) {
-            .equal => return (depth == 0 or try win.isEnabledOnscreenCached(el)) and try win.editableCached(el),
+            .equal => return try win.isEnabledOnscreenCached(el) and try win.editableCached(el),
             .stale => return false,
             .not_equal => {},
         }
+        try walk.advance();
     }
     return false;
 }
@@ -272,12 +215,13 @@ fn isExpectedDocChanged(
     known_doc: ?*win.Element,
     expected_doc: *win.Element,
     obs: ?*RequestObservation,
+    exec: protocol.ExecutionToken,
 ) !bool {
     if (obs) |cache| if (cache.matchesExpectedCached(expected_doc, known_doc)) return false;
     if (known_doc) |current_doc| {
         return try core.sameOrStale(expected_doc, current_doc) != .equal;
     }
-    var current_doc = try uia_chrome.documentOfWithCache(core, window, element);
+    var current_doc = try uia_chrome.documentOfWithCache(core, window, element, exec);
     defer current_doc.deinit();
     const doc = current_doc.get() orelse return false;
     return try core.sameOrStale(expected_doc, doc) != .equal;
@@ -289,9 +233,10 @@ fn resolveElementDocumentCached(
     element: *win.Element,
     known_doc: ?*win.Element,
     obs: ?*RequestObservation,
+    exec: protocol.ExecutionToken,
 ) !win.ComPtr(win.Element) {
     if (known_doc) |kd| return win.ComPtr(win.Element).initRetained(kd);
-    switch (try uia_chrome.documentOfDetailed(core, window, element)) {
+    switch (try uia_chrome.documentOfDetailed(core, window, element, exec)) {
         .document => |owned_doc| {
             if (obs) |cache| {
                 if (owned_doc.get()) |doc_el| cache.setFocusedDoc(.{ .in_document = win.ComPtr(win.Element).initRetained(doc_el) });
@@ -317,9 +262,10 @@ fn completeCachedMatch(
     expected_document: ?*win.Element,
     known_doc: ?*win.Element,
     obs: ?*RequestObservation,
+    exec: protocol.ExecutionToken,
 ) !FocusedInputResult {
     if (expected_document) |expected_doc| {
-        var resolved = try resolveElementDocumentCached(core, window, host_el, known_doc, obs);
+        var resolved = try resolveElementDocumentCached(core, window, host_el, known_doc, obs, exec);
         defer resolved.deinit();
         const doc = resolved.get() orelse return .wrong_input;
         const already_matched = obs != null and obs.?.matchesExpectedCached(expected_doc, doc);
@@ -328,15 +274,12 @@ fn completeCachedMatch(
         return .{ .matched = .{
             .kind = kind,
             .element = win.ComPtr(win.Element).initRetained(host_el),
-            .document = resolved.move(),
         } };
     }
     if (known_doc == null and !try window.belongs(host_el)) return .wrong_input;
-    const resolved_doc = if (known_doc) |kd| win.ComPtr(win.Element).initRetained(kd) else win.ComPtr(win.Element){};
     return .{ .matched = .{
         .kind = kind,
         .element = win.ComPtr(win.Element).initRetained(host_el),
-        .document = resolved_doc,
     } };
 }
 
@@ -347,6 +290,7 @@ pub fn focusedInputObserved(
     cached_input: ?CachedInput,
     expected_document: ?*win.Element,
     obs: ?*RequestObservation,
+    exec: protocol.ExecutionToken,
     backing_allocator: std.mem.Allocator,
     stale_cache_evicted: ?*bool,
 ) !FocusedInputResult {
@@ -364,52 +308,82 @@ pub fn focusedInputObserved(
     }
     if (expected != null and !window.isForeground()) return .wrong_input;
 
+    var stack = std.heap.stackFallback(4096, backing_allocator);
+    var arena = std.heap.ArenaAllocator.init(stack.get());
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Single `.input`-cached host ascent checks `expected`, `cached_input` fast-path, and
+    // candidate host matching in one pass so a cache miss never repeats parent COM calls.
     var matched_expected_el: win.ComPtr(win.Element) = .{};
     defer matched_expected_el.deinit();
     var expected_stale = false;
-    if (expected != null or cached_input != null) {
-        var ascent = HostAscent.init(core, window, el, .focus_edit);
-        defer ascent.deinit();
-        while (try ascent.next()) |node| {
-            const depth = ascent.depth - 1;
-            if (expected) |exp| {
+    var live_cached = cached_input;
+    var candidate_host: win.ComPtr(win.Element) = .{};
+    defer candidate_host.deinit();
+    var candidate_hints: youtube.CandidateHints = undefined;
+    var candidate_id: []const u8 = "";
+    var candidate_decided = false;
+
+    var walk = try AncestorWalker.initHostBounded(core, window, .input, el, max_editable_host_ascent, exec);
+    defer walk.deinit();
+    while (walk.node()) |node| {
+        if (expected) |exp| {
+            if (matched_expected_el.get() == null and !expected_stale) {
                 switch (try core.sameOrStale(exp, node)) {
                     .equal => matched_expected_el.resetRetained(node),
-                    .stale => {
-                        expected_stale = true;
-                        break;
-                    },
+                    .stale => expected_stale = true,
                     .not_equal => {},
                 }
             }
-            if (cached_input) |cached| {
-                if (expected == null or matched_expected_el.get() == node) {
-                    const cached_res: uia_core.SameResult = if (matched_expected_el.get() != null and expected.? == cached.element)
-                        .equal
-                    else
-                        try core.sameOrStale(cached.element, node);
-                    if (cached_res == .stale) {
-                        if (stale_cache_evicted) |evicted| evicted.* = true;
-                        break;
-                    }
-                    if (cached_res == .equal and
-                        try win.isEnabledOnscreenCached(node) and
-                        try win.editableCached(node))
-                    {
-                        return completeCachedMatch(core, window, node, cached.kind, expected_document, known_doc, obs);
-                    }
+        }
+        if (live_cached) |cached| {
+            if (expected == null or matched_expected_el.get() == node) {
+                const cached_res: uia_core.SameResult = if (matched_expected_el.get() != null and expected.? == cached.element)
+                    .equal
+                else
+                    try core.sameOrStale(cached.element, node);
+                if (cached_res == .stale) {
+                    if (stale_cache_evicted) |evicted| evicted.* = true;
+                    live_cached = null;
+                } else if (cached_res == .equal and
+                    try win.isEnabledOnscreenCached(node) and
+                    try win.editableCached(node))
+                {
+                    return completeCachedMatch(core, window, node, cached.kind, expected_document, known_doc, obs, exec);
                 }
             }
-            if (cached_input == null or matched_expected_el.get() != null) break;
-            if (depth == 0 and !try win.isEnabledOnscreenCached(el)) break;
         }
+        if (!candidate_decided) {
+            switch (try probeCandidateHost(node, allocator)) {
+                // Fail closed immediately on rejected fields (search/address bar) without continuing
+                // ancestor ascent or matching an enclosing cached host.
+                .rejected => return .wrong_input,
+                .matched => |m| {
+                    candidate_host.resetRetained(node);
+                    candidate_hints = m.hints;
+                    candidate_id = m.id;
+                    candidate_decided = true;
+                },
+                .none => {},
+            }
+        }
+        const expected_done = expected == null or matched_expected_el.get() != null or expected_stale;
+        const cache_done = live_cached == null or
+            (expected == null and candidate_host.get() != null) or
+            (expected != null and matched_expected_el.get() != null);
+        if (candidate_decided and expected_done and cache_done) break;
+        try walk.advance();
     }
 
     // Falling through to DOM ancestry inspection incurs cross-process COM round-trips,
     // so mark the cached focus sample stale for side-effect commit reconfirmation.
     if (obs) |cache| cache.markFocusStaleForCommit();
     const need_doc = expected_document != null and known_doc == null;
-    var inspected = try inspectInput(core, el, window, need_doc, known_doc != null, backing_allocator);
+    var inspected: InspectedInput = if (candidate_host.get()) |host|
+        try inspectMatchedElement(core, host, window, allocator, candidate_hints, candidate_id, need_doc, known_doc != null, exec)
+    else
+        .{};
     defer inspected.deinit();
     if (known_doc == null) {
         if (inspected.document.get()) |doc_el| {
@@ -419,20 +393,17 @@ pub fn focusedInputObserved(
     }
     const kind = inspected.kind orelse {
         if (expected_document) |expected_doc| {
-            if (try isExpectedDocChanged(core, window, el, known_doc, expected_doc, obs)) return .document_changed;
+            if (try isExpectedDocChanged(core, window, el, known_doc, expected_doc, obs, exec)) return .document_changed;
         }
         return .wrong_input;
     };
     const host_el = inspected.host.get() orelse el;
-    if (expected) |exp| {
-        const exp_ok = if (matched_expected_el.get()) |matched|
-            (matched == host_el or try core.sameOrStale(matched, host_el) == .equal)
-        else
-            (!expected_stale and try core.sameOrStale(exp, host_el) == .equal);
+    if (expected != null) {
+        const exp_ok = matched_expected_el.get() == host_el;
         if (!exp_ok) {
             if (expected_document) |expected_doc| {
                 const doc_probe = inspected.document.get() orelse known_doc;
-                if (try isExpectedDocChanged(core, window, el, doc_probe, expected_doc, null)) return .document_changed;
+                if (try isExpectedDocChanged(core, window, el, doc_probe, expected_doc, null, exec)) return .document_changed;
             }
             return .wrong_input;
         }
@@ -451,5 +422,5 @@ pub fn focusedInputObserved(
         if (obs) |cache| cache.recordExpectedMatch(expected_doc, doc);
     }
     var normalized_host = if (inspected.host.get() != null) inspected.host.move() else element.move();
-    return .{ .matched = .{ .kind = kind, .element = normalized_host.move(), .document = resolved_doc.move() } };
+    return .{ .matched = .{ .kind = kind, .element = normalized_host.move() } };
 }

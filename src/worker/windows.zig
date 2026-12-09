@@ -205,10 +205,6 @@ pub const Variant = struct {
         return .{ .raw = .{ .vt = sdk.VT_BOOL, .data = .{ .boolVal = if (value) sdk.VARIANT_TRUE else sdk.VARIANT_FALSE } } };
     }
 
-    pub fn vt(self: Variant) u16 {
-        return self.raw.vt;
-    }
-
     pub fn boolVal(self: Variant) ?bool {
         if (self.raw.vt != sdk.VT_BOOL) return null;
         return self.raw.data.boolVal != sdk.VARIANT_FALSE;

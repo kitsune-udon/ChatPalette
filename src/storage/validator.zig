@@ -42,10 +42,11 @@ pub fn validateLibraryAndPrefs(allocator: Allocator, data: types.Data) !types.By
     var budget: types.ByteBudget = .{};
 
     for (data.profiles) |profile| {
-        if (!types.validIdentity(profile.id) or types.isReservedScope(profile.id)) return error.InvalidProfileId;
+        const id_bytes = domain.text.validIdentityBytes(profile.id) orelse return error.InvalidProfileId;
+        if (types.isReservedScope(profile.id)) return error.InvalidProfileId;
         if (profiles.fetchPutAssumeCapacity(profile.id, {}) != null) return error.InvalidProfileId;
 
-        try budget.addValidated(profile.id);
+        try budget.addKnownBytes(id_bytes);
         try budget.addText(profile.name, true);
         try budget.addText(profile.channel, false);
 
@@ -73,7 +74,7 @@ fn validateItems(
 ) !void {
     var slots: u8 = 0;
     for (list) |item| {
-        if (!types.validIdentity(item.id)) return error.InvalidItemId;
+        const id_bytes = domain.text.validIdentityBytes(item.id) orelse return error.InvalidItemId;
         if (seen_ids.fetchPutAssumeCapacity(item.id, {}) != null) return error.InvalidItemId;
 
         if (!domain.reaction.validSlot(item.slot)) return error.InvalidSlot;
@@ -83,7 +84,7 @@ fn validateItems(
             slots |= bit;
         }
 
-        try budget.addValidated(item.id);
+        try budget.addKnownBytes(id_bytes);
         try budget.addText(item.name, true);
         try budget.addText(item.text, true);
     }

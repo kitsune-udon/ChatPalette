@@ -133,9 +133,9 @@ test "handleDetectDone and finishShowAfterDetectWithStatus release queue.active 
         .db = undefined,
         .snapshot = undefined,
     };
-    defer app.queue.deinit(allocator);
+    defer app.queue.deinit();
 
-    try app.queue.enqueue(allocator, .{ .action = .palette, .window = 100 }, 0, null);
+    try app.queue.enqueue(.{ .action = .palette, .window = 100 }, 0, null);
     const ticket1 = app.queue.nextTicket() orelse return error.TestUnexpectedResult;
     try t.expect(app.queue.active);
 
@@ -151,7 +151,7 @@ test "handleDetectDone and finishShowAfterDetectWithStatus release queue.active 
     try t.expect(!app.queue.active);
 
     app.coordinator.setLifecycle(.running);
-    try app.queue.enqueue(allocator, .{ .action = .palette, .window = 100 }, 0, null);
+    try app.queue.enqueue(.{ .action = .palette, .window = 100 }, 0, null);
     const ticket2 = app.queue.nextTicket() orelse return error.TestUnexpectedResult;
     try t.expect(app.queue.active);
     app.coordinator.setLifecycle(.quitting);

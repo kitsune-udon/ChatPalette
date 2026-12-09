@@ -89,45 +89,46 @@ fn cleanupUnassigned(handle: win.HANDLE) !void {
     try win.WaitForSingleObject(handle, 5000);
 }
 
-fn openNullDevice(access: win.DWORD, open_err: anyerror) !win.HANDLE {
-    var attributes = win.SECURITY_ATTRIBUTES{
-        .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
+fn openNullDevice(access: abi.DWORD, open_err: anyerror) !win.HANDLE {
+    var attributes = abi.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(abi.SECURITY_ATTRIBUTES),
         .lpSecurityDescriptor = null,
-        .bInheritHandle = win.TRUE,
+        .bInheritHandle = abi.TRUE,
     };
-    const handle = win.kernel32.CreateFileW(
+    const handle = abi.CreateFileW(
         std.unicode.utf8ToUtf16LeStringLiteral("NUL"),
         access,
-        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE,
+        abi.FILE_SHARE_READ | abi.FILE_SHARE_WRITE,
         &attributes,
-        win.OPEN_EXISTING,
+        abi.OPEN_EXISTING,
         0,
         null,
     );
-    if (handle == win.INVALID_HANDLE_VALUE) return open_err;
-    return handle;
+    if (handle == abi.INVALID_HANDLE_VALUE or handle == null) return open_err;
+    return @ptrCast(handle.?);
 }
 
 fn nullInput() !win.HANDLE {
-    return openNullDevice(win.GENERIC_READ, error.CouldNotOpenNullInput);
+    return openNullDevice(abi.GENERIC_READ, error.CouldNotOpenNullInput);
 }
 
 fn nullOutput() !win.HANDLE {
-    return openNullDevice(win.GENERIC_WRITE, error.CouldNotOpenNullOutput);
+    return openNullDevice(abi.GENERIC_WRITE, error.CouldNotOpenNullOutput);
 }
 
-/// Creates an inheritable temporary file in `%TEMP%` with `FILE_FLAG_DELETE_ON_CLOSE` so the OS
-/// removes it automatically once the last handle closes (zero thread spawn, zero disk leaks).
+/// Creates an inheritable temporary file in `%TEMP%` (falling back to `%TMP%`) with
+/// `FILE_FLAG_DELETE_ON_CLOSE` so the OS removes it automatically once the last handle closes.
 fn createDeleteOnCloseTemp(allocator: std.mem.Allocator, prefix: []const u8) !win.HANDLE {
-    const temp_dir = try std.process.getEnvVarOwned(allocator, "TEMP");
+    const temp_dir = std.process.getEnvVarOwned(allocator, "TEMP") catch
+        try std.process.getEnvVarOwned(allocator, "TMP");
     defer allocator.free(temp_dir);
     var nonce: [8]u8 = undefined;
-    var attributes = win.SECURITY_ATTRIBUTES{
-        .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
+    var attributes = abi.SECURITY_ATTRIBUTES{
+        .nLength = @sizeOf(abi.SECURITY_ATTRIBUTES),
         .lpSecurityDescriptor = null,
-        .bInheritHandle = win.TRUE,
+        .bInheritHandle = abi.TRUE,
     };
-    const flags: win.DWORD = win.FILE_ATTRIBUTE_TEMPORARY | win.FILE_FLAG_DELETE_ON_CLOSE;
+    const flags: abi.DWORD = abi.FILE_ATTRIBUTE_TEMPORARY | abi.FILE_FLAG_DELETE_ON_CLOSE;
     for (0..16) |_| {
         std.crypto.random.bytes(&nonce);
         const name = try std.fmt.allocPrint(allocator, "{s}-{x}.tmp", .{ prefix, &nonce });
@@ -136,17 +137,17 @@ fn createDeleteOnCloseTemp(allocator: std.mem.Allocator, prefix: []const u8) !wi
         defer allocator.free(full);
         const full_w = try files.toExtendedWinPathW(allocator, full);
         defer allocator.free(full_w);
-        const handle = win.kernel32.CreateFileW(
+        const handle = abi.CreateFileW(
             full_w.ptr,
-            win.GENERIC_READ | win.GENERIC_WRITE,
-            win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+            abi.GENERIC_READ | abi.GENERIC_WRITE,
+            abi.FILE_SHARE_READ | abi.FILE_SHARE_WRITE | abi.FILE_SHARE_DELETE,
             &attributes,
-            win.CREATE_NEW,
+            abi.CREATE_NEW,
             flags,
             null,
         );
-        if (handle != win.INVALID_HANDLE_VALUE) return handle;
-        if (win.GetLastError() != .FILE_EXISTS) return error.CouldNotCreateTempCapture;
+        if (handle != abi.INVALID_HANDLE_VALUE and handle != null) return @ptrCast(handle.?);
+        if (abi.GetLastError() != abi.ERROR_FILE_EXISTS) return error.CouldNotCreateTempCapture;
     }
     return error.CouldNotCreateTempCapture;
 }
@@ -342,15 +343,21 @@ pub const Child = struct {
         errdefer if (job) |j| win.CloseHandle(j);
 
         const info = try spawnSuspended(allocator, opts.exe, opts.argv, opts.cwd, opts.visible, opts.inherit_handles, opts.startup);
-        const h_thread = info.hThread orelse return opts.resume_err;
-        const h_process = info.hProcess orelse return opts.assign_err;
+        const h_thread = info.hThread orelse {
+            if (info.hProcess) |hp| {
+                cleanupUnassigned(hp) catch |err| std.debug.print("警告: 未割当子プロセスの終了に失敗 ({s})\n", .{@errorName(err)});
+                win.CloseHandle(hp);
+            }
+            return opts.resume_err;
+        };
         defer win.CloseHandle(h_thread);
+        const h_process = info.hProcess orelse return opts.assign_err;
         var assigned = false;
         errdefer {
             if (assigned) {
-                stopJob(job.?) catch {};
+                stopJob(job.?) catch |err| std.debug.print("警告: 起動失敗後の Job 停止に失敗 ({s})\n", .{@errorName(err)});
             } else {
-                cleanupUnassigned(h_process) catch {};
+                cleanupUnassigned(h_process) catch |err| std.debug.print("警告: 起動失敗後の子プロセス終了に失敗 ({s})\n", .{@errorName(err)});
             }
             win.CloseHandle(h_process);
         }
@@ -424,7 +431,7 @@ pub const Child = struct {
         };
         exited = !timed_out;
         var exit_code: u32 = 124;
-        if (exited and win.kernel32.GetExitCodeProcess(self.handle, &exit_code) == 0)
+        if (exited and abi.GetExitCodeProcess(@ptrCast(self.handle), &exit_code) == 0)
             return error.CouldNotReadTestExitCode;
         stop_attempted = true;
         self.finishCleanup(exited) catch |failure| {

@@ -76,7 +76,7 @@ $zipSha = (& "$bin\chatpalette-tools.exe" verify $zip $manifest).Trim()
 
 | 生成物 | 内容 |
 |---|---|
-| `SOURCE-SHA256SUMS` | `build.zig`、任意の `build.zig.zon`、`src/`・`tools/`・`tests/desktop/`・`tests/integration/` の `.zig`、`src/`・`tools/` の `.rc`/`.manifest`、同梱文書、および `extra_source_files`（`docs/developer/architecture.md`・`toolchain.json`）のハッシュ |
+| `SOURCE-SHA256SUMS` | `build.zig`、任意の `build.zig.zon`、`src/`・`tools/`・`tests/desktop/`・`tests/integration/` の `.zig`、`src/`・`tools/` の `.rc`/`.manifest`、同梱文書、および `extra_source_files`（`docs/developer/architecture.md`・`docs/developer/ui_design.md`・`toolchain.json`）のハッシュ |
 | `ChatPalette-<版>.zip` | `ChatPalette.exe`、`README.md`、`VERSION`、`CHANGELOG.md`、`LICENSE`、`docs/user/` の利用ガイド、`SHA256SUMS` |
 | `SHA256SUMS` | ZIP に収めた EXE と文書のハッシュ。`chatpalette-tools.exe verify` が中身を照合して ZIP 全体の SHA-256 を出力 |
 

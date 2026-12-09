@@ -491,18 +491,19 @@ pub const WindowShell = struct {
         close_on_escape: bool,
         on_resize: ?*const fn (*anyopaque) void,
     ) bool {
-        if (message.message == win.WM_MOUSEWHEEL and
-            hwnd != null and hwnd == root and win.IsWindowVisible(hwnd) != 0 and
-            (!require_enabled or win.IsWindowEnabled(hwnd) != 0) and
-            (message.hwnd == hwnd or win.IsChild(hwnd, message.hwnd) != 0) and
-            !childHandlesOwnWheel(hwnd, message.hwnd))
-        {
-            if (self.viewport.wheel(hwnd, message.wParam, self.dpi)) {
+        if (hwnd == null or hwnd != root or win.IsWindowVisible(hwnd) == 0 or
+            (require_enabled and win.IsWindowEnabled(hwnd) == 0)) return false;
+        if (message.message == win.WM_MOUSEWHEEL) {
+            if ((message.hwnd == hwnd or win.IsChild(hwnd, message.hwnd) != 0) and
+                !childHandlesOwnWheel(hwnd, message.hwnd) and
+                self.viewport.wheel(hwnd, message.wParam, self.dpi))
+            {
                 if (on_resize) |cb| cb(ctx);
                 return true;
             }
+            return false;
         }
-        return windows.filterDialogMessageForRoot(hwnd, root, message, require_enabled, &self.viewport, viewport_mod.Viewport.revealFocusErased, ctx, close_on_escape, on_resize);
+        return windows.filterDialogMessageForRoot(hwnd, root, message, false, &self.viewport, viewport_mod.Viewport.revealFocusErased, ctx, close_on_escape, on_resize);
     }
 
     pub fn placeRect(self: *WindowShell, hwnd: win.HWND, rect: layout_ui.Rect) void {

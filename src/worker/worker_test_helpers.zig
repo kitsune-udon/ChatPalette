@@ -36,12 +36,13 @@ pub fn testMoveFocus(
     return input_ops.moveFocus(.{
         .client = &worker.client,
         .sessions = &worker.sessions,
-    }, allocator, .{
+    }, .{
         .window = window,
         .video = video,
         .page = bound,
         .fg_loss_state = .wrong_window,
         .obs = obs,
+        .scratch = allocator,
     }, null, reply);
 }
 
@@ -54,12 +55,13 @@ pub fn testHover(worker: *Worker, window: *uia_core.Window, video: uia_core.Vide
         .client = &worker.client,
         .sessions = &worker.sessions,
         .registry = &worker.registry,
-    }, std.heap.c_allocator, .{
+    }, .{
         .window = window,
         .video = video,
         .page = bound,
         .fg_loss_state = .wrong_window,
         .obs = obs,
+        .scratch = std.heap.c_allocator,
     }, reply);
 }
 
@@ -83,13 +85,14 @@ pub fn testReact(
         .client = &worker.client,
         .sessions = &worker.sessions,
         .registry = &worker.registry,
-    }, allocator, .{
+    }, .{
         .window = window,
         .video = video,
         .page = bound,
         .fg_loss_state = .wrong_window,
         .obs = obs,
-    }, reaction_num, null, reply);
+        .scratch = allocator,
+    }, reaction_num, reply);
 }
 
 pub fn putTestWindow(client: *uia_core.UiaCore, window: uia_core.Window) *uia_core.Window {

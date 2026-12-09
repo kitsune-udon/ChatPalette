@@ -33,7 +33,7 @@ test "a launch recall preserves active work and explicit close still drains it" 
         .db = undefined,
         .snapshot = undefined,
     };
-    defer app.queue.deinit(allocator);
+    defer app.queue.deinit();
     try app.keyboard.initSharedState();
     defer app.keyboard.deinitSharedState();
     const epoch0 = app.keyboard.cancelEpoch();
@@ -59,11 +59,11 @@ test "a launch recall preserves active work and explicit close still drains it" 
     try t.expect(!app.isQuitting() and !app.coordinator.isRestarting());
     try t.expectEqual(epoch0, app.keyboard.cancelEpoch());
 
-    try app.queue.enqueue(allocator, .{ .action = .reaction, .window = 1 }, 0, null);
+    try app.queue.enqueue(.{ .action = .reaction, .window = 1 }, 0, null);
     const generation = app.queue.generation;
     _ = main.handleHostMessage(&app, null, win.WM_COMMAND, main.menu_restart, 0);
     try t.expect(!app.isQuitting() and !app.coordinator.isRestarting());
-    try t.expectEqual(@as(usize, 1), app.queue.pending.items.len);
+    try t.expectEqual(@as(usize, 1), app.queue.pendingLen());
     try t.expectEqual(generation, app.queue.generation);
     try t.expectEqual(@as(?win.WPARAM, null), testTakeQuitMessage(&app));
 
@@ -74,12 +74,12 @@ test "a launch recall preserves active work and explicit close still drains it" 
     try t.expect(!app.isQuitting() and !app.coordinator.isRestarting());
     try t.expectEqual(@as(win.HWND, @ptrFromInt(1)), app.target);
     try t.expectEqual(generation, app.queue.generation);
-    try t.expectEqual(@as(usize, 1), app.queue.pending.items.len);
+    try t.expectEqual(@as(usize, 1), app.queue.pendingLen());
     try t.expectEqual(epoch0, app.keyboard.cancelEpoch());
 
     _ = main.handleHostMessage(&app, null, win.WM_CLOSE, 0, 0);
     try t.expect(app.isQuitting() and !app.coordinator.isRestarting());
-    try t.expectEqual(@as(usize, 0), app.queue.pending.items.len);
+    try t.expectEqual(@as(usize, 0), app.queue.pendingLen());
     try t.expect(app.keyboard.cancelEpoch().? > epoch0.?);
     try t.expectEqual(@as(?win.WPARAM, null), testTakeQuitMessage(&app));
     if (app.active_job) |*job| {
@@ -272,13 +272,13 @@ test "V33 17C: WH_KEYBOARD_LL HostEvent deferral and superseded worker exit noti
     defer {
         app.keyboard.deinitSharedState();
         app.events.deinit();
-        app.queue.deinit(allocator);
+        app.queue.deinit();
     }
     try main.attachHost(&app);
 
     // 1. WH_KEYBOARD_LL `.stop` immediately bumps cancel_epoch & posts `.stop_reaction` lock-free;
     //    `drainHostEvents` runs `app_reactions.stop` as the single handler cancelling the queue.
-    try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 0x500 }, 0, null);
+    try app.queue.enqueue(.{ .action = .chat_focus, .window = 0x500 }, 0, null);
     const epoch0 = app.keyboard.cancelEpoch();
     app.active_job = .{
         .request_id = 11,
@@ -309,10 +309,10 @@ test "V33 17C: WH_KEYBOARD_LL HostEvent deferral and superseded worker exit noti
     app.ui.palette.library.dialog.setOpeningForTest(false);
 
     // 3. `validateCompletedReply` on superseded shortcut job with worker exit failure records `stop_failure`.
-    try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 0x500 }, 0, null);
+    try app.queue.enqueue(.{ .action = .chat_focus, .window = 0x500 }, 0, null);
     const ticket = app.queue.nextTicket() orelse return error.ExpectedQueueTicket;
     const old_gen = ticket.command.generation;
-    try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 0x501 }, 0, null);
+    try app.queue.enqueue(.{ .action = .chat_focus, .window = 0x501 }, 0, null);
     try t.expect(app_state.shortcutSuperseded(&app, old_gen));
     var superseded_job: app_state.ActiveJob = .{
         .request_id = 12,
@@ -359,7 +359,6 @@ test "V40 24A regressions: Palette.markSearchDirty, quit cancels read-only worke
                 .origin = null,
             } },
         };
-        try t.expect(h.app.active_job.?.state.isReadOnlyForQuit());
         main.quit(&h.app, false);
         try t.expect(h.app.isQuitting());
         // Clean up posted WM_QUIT if any.
@@ -399,14 +398,19 @@ test "V43 27A: ProgressUpdate slot reuse, ParentLockedLifecycle recovery transit
     // 1. ReactionState stores ProgressUpdate inline without heap pool churn.
     var rs: app_state.ReactionState = .{};
     defer rs.deinit(null);
-    rs.setPendingProgress(.{ .len = 0, .phase = .running, .revision = 1 });
-    const taken1 = rs.takePendingProgress() orelse return error.ExpectedPendingProgress;
+    rs.revision = 1;
+    rs.setPendingProgress("step 1", .running);
+    var taken1: app_state.ProgressUpdate = .{ .len = 0, .phase = .running, .revision = 0 };
+    try t.expect(rs.takePendingProgressInto(&taken1));
     try t.expectEqual(@as(u64, 1), taken1.revision);
-    try t.expect(rs.pending_progress == null);
-    rs.setPendingProgress(.{ .len = 0, .phase = .finished, .revision = 2 });
-    try t.expectEqual(@as(u64, 2), rs.pending_progress.?.revision);
-    rs.pending_progress = null;
-    try t.expect(rs.pending_progress == null);
+    try t.expectEqualStrings("step 1", taken1.text[0..taken1.len]);
+    try t.expect(!rs.has_pending_progress);
+    rs.revision = 2;
+    rs.setPendingProgress("done", .finished);
+    try t.expect(rs.has_pending_progress);
+    try t.expectEqual(@as(u64, 2), rs.pending_progress_slot.revision);
+    rs.has_pending_progress = false;
+    try t.expect(!rs.has_pending_progress);
 
     // 2. ParentLockedLifecycle generation advances on every beginOpen and markClosed.
     var dlg: modal_shell.ParentLockedLifecycle = .{};

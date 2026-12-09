@@ -1031,9 +1031,10 @@ fn onMessage(palette: *Palette, hwnd: win.HWND, message: win.UINT, wparam: win.W
                 },
                 .save_defaults => if (code == win.BN_CLICKED) palette.reactionCommand(true),
                 .load_defaults => if (code == win.BN_CLICKED) palette.loadReactionDefaults(palette.currentPrefs()),
-                .save_keys => if (code == win.BN_CLICKED) {
-                    const fb = palette.shortcuts_tab.saveKeys(hwnd, palette.shell.host_port);
-                    palette.applyShortcutFeedback(fb);
+                .save_keys => if (code == win.BN_CLICKED and palette.commandsAvailable()) {
+                    if (palette.shortcuts_tab.saveKeys(palette.shell.host_port)) |fb| {
+                        palette.applyShortcutFeedback(fb);
+                    }
                 },
                 .reset_keys => if (code == win.BN_CLICKED) {
                     const fb = palette.shortcuts_tab.resetToDefaults();

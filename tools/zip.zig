@@ -175,8 +175,7 @@ fn expectedEntries(allocator: std.mem.Allocator, manifest: []const u8) !std.Stri
     var lines = std.mem.splitSequence(u8, manifest[0 .. manifest.len - 2], "\r\n");
     while (lines.next()) |line| {
         if (line.len < 67 or !std.mem.eql(u8, line[64..66], "  ")) return error.InvalidManifest;
-        var digest: files.Digest = undefined;
-        _ = try std.fmt.hexToBytes(&digest, line[0..64]);
+        const digest = files.parseHexDigest(line[0..64]) catch return error.InvalidManifest;
         try addCheck(allocator, &expected, &seen_ci, line[66..], digest);
     }
     try addCheck(allocator, &expected, &seen_ci, manifest_name, files.digest(manifest));
@@ -222,7 +221,7 @@ fn readExact(file: std.fs.File, dest: []u8) !void {
 pub fn verify(allocator: std.mem.Allocator, file: std.fs.File, manifest: []const u8) !files.Digest {
     var expected = try expectedEntries(allocator, manifest);
     defer expected.deinit(allocator);
-    var buffer: [16 * 1024]u8 = undefined;
+    var buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(&buffer);
     const archive_size = try reader.getSize();
     if (archive_size < @sizeOf(zip.EndRecord)) return error.UnexpectedArchiveData;
@@ -309,7 +308,7 @@ pub fn verify(allocator: std.mem.Allocator, file: std.fs.File, manifest: []const
 
 /// Read a single stored entry directly from the ZIP archive before extraction.
 fn readStoredEntry(allocator: std.mem.Allocator, file: std.fs.File, target_name: []const u8, max_bytes: usize) ![]u8 {
-    var buffer: [16 * 1024]u8 = undefined;
+    var buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(&buffer);
     const archive_size = try reader.getSize();
     if (archive_size < @sizeOf(zip.EndRecord)) return error.UnexpectedArchiveData;
@@ -341,6 +340,16 @@ fn readStoredEntry(allocator: std.mem.Allocator, file: std.fs.File, target_name:
     return error.MissingEntry;
 }
 
+/// Rewinds `archive` to byte 0, extracts all entries into `dest`, and verifies the resulting
+/// directory tree against `manifest`.
+pub fn extractVerified(allocator: std.mem.Allocator, archive: std.fs.File, dest: std.fs.Dir, manifest: []const u8) !void {
+    try archive.seekTo(0);
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = archive.reader(&buffer);
+    try std.zip.extract(dest, &reader, .{});
+    try verifyTree(allocator, dest, manifest);
+}
+
 /// Verify the archive manifest and every stored entry BEFORE extracting anything to `dest`,
 /// then extract and confirm the on-disk tree matches the verified manifest.
 pub fn verifyAndExtract(
@@ -358,11 +367,7 @@ pub fn verifyAndExtract(
     }
     const observed_archive = try verify(allocator, archive, manifest);
     if (!std.mem.eql(u8, &observed_archive, &expected_archive_sha256)) return error.ArchiveDigestMismatch;
-    try archive.seekTo(0);
-    var buffer: [16 * 1024]u8 = undefined;
-    var reader = archive.reader(&buffer);
-    try std.zip.extract(dest, &reader, .{});
-    try verifyTree(allocator, dest, manifest);
+    try extractVerified(allocator, archive, dest, manifest);
     return observed_archive;
 }
 

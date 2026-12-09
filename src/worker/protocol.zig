@@ -190,6 +190,11 @@ pub fn checkDeadline(deadline: u64) error{ResolveDeadlineExceeded}!void {
     if (nowMs() >= deadline) return error.ResolveDeadlineExceeded;
 }
 
+pub const AbortReason = enum {
+    cancelled,
+    deadline_exceeded,
+};
+
 pub const ExecutionToken = struct {
     deadline: ?u64 = null,
     shared: ?*SharedState = null,
@@ -205,20 +210,29 @@ pub const ExecutionToken = struct {
         return false;
     }
 
-    pub fn isAborted(self: ExecutionToken) bool {
-        return self.isCancelled() or self.isTimedOut();
+    pub fn abortReason(self: ExecutionToken) ?AbortReason {
+        if (self.isCancelled()) return .cancelled;
+        if (self.isTimedOut()) return .deadline_exceeded;
+        return null;
     }
 
-    pub fn isAbortedThrottled(self: ExecutionToken, iter_idx: usize) bool {
-        if (self.isCancelled()) return true;
-        if ((iter_idx & 31) != 0) return false;
-        return self.isTimedOut();
+    pub fn checkAbort(self: ExecutionToken) error{ WorkerRequestCancelled, ResolveDeadlineExceeded }!void {
+        const reason = self.abortReason() orelse return;
+        return switch (reason) {
+            .cancelled => error.WorkerRequestCancelled,
+            .deadline_exceeded => error.ResolveDeadlineExceeded,
+        };
+    }
+
+    pub fn isAborted(self: ExecutionToken) bool {
+        return self.abortReason() != null;
     }
 
     pub fn status(self: ExecutionToken) WaitBudget.SleepStatus {
-        if (self.isCancelled()) return .cancelled;
-        if (self.isTimedOut()) return .timed_out;
-        return .continued;
+        return switch (self.abortReason() orelse return .continued) {
+            .cancelled => .cancelled,
+            .deadline_exceeded => .deadline_exceeded,
+        };
     }
 };
 
@@ -231,7 +245,7 @@ pub const WaitBudget = struct {
     poll_ms: u64 = cold_document_poll_ms,
     timer: ?std.time.Timer = null,
 
-    pub const SleepStatus = enum { continued, timed_out, cancelled };
+    pub const SleepStatus = enum { continued, budget_exhausted, deadline_exceeded, cancelled };
 
     pub fn fromToken(tok: ExecutionToken, max_wait_ms: u64, poll_ms: u64) WaitBudget {
         return .{ .exec = tok, .max_wait_ms = max_wait_ms, .poll_ms = poll_ms };
@@ -248,18 +262,19 @@ pub const WaitBudget = struct {
     pub fn sleepNext(self: *WaitBudget) SleepStatus {
         const tok = self.exec;
         if (tok.isCancelled()) return .cancelled;
-        if (self.max_wait_ms == 0) return .timed_out;
-        if (self.timer == null) self.timer = std.time.Timer.start() catch return .timed_out;
+        if (tok.isTimedOut()) return .deadline_exceeded;
+        if (self.max_wait_ms == 0) return .budget_exhausted;
+        if (self.timer == null) self.timer = std.time.Timer.start() catch return .budget_exhausted;
         const elapsed_ns = self.timer.?.read();
         const limit_ns = self.max_wait_ms *| std.time.ns_per_ms;
-        if (elapsed_ns >= limit_ns) return .timed_out;
+        if (elapsed_ns >= limit_ns) return .budget_exhausted;
         var remaining_ms = std.math.divCeil(u64, limit_ns - elapsed_ns, std.time.ns_per_ms) catch 1;
         if (tok.deadline) |deadline| {
             const now = nowMs();
-            if (now >= deadline) return .timed_out;
+            if (now >= deadline) return .deadline_exceeded;
             remaining_ms = @min(remaining_ms, deadline - now);
         }
-        if (remaining_ms == 0) return .timed_out;
+        if (remaining_ms == 0) return .budget_exhausted;
         const step_ms = @max(@as(u64, 1), @min(self.poll_ms, remaining_ms));
         if (tok.shared) |s| {
             _ = s.waitForAbort(tok.cancel_epoch, step_ms);
@@ -302,6 +317,19 @@ pub const State = enum {
     }
 };
 
+pub fn isTransportError(err: anyerror) bool {
+    return switch (err) {
+        error.HttpOpenFailed,
+        error.HttpSetupFailed,
+        error.HttpConnectionFailed,
+        error.HttpRequestFailed,
+        error.HttpResponseFailed,
+        error.HttpReadFailed,
+        => true,
+        else => false,
+    };
+}
+
 pub const ResolveFailureKind = enum {
     deadline,
     network,
@@ -309,15 +337,9 @@ pub const ResolveFailureKind = enum {
     automation,
 
     pub fn fromError(err: anyerror) ?ResolveFailureKind {
+        if (isTransportError(err)) return .network;
         return switch (err) {
             error.ResolveDeadlineExceeded => .deadline,
-            error.HttpOpenFailed,
-            error.HttpSetupFailed,
-            error.HttpConnectionFailed,
-            error.HttpRequestFailed,
-            error.HttpResponseFailed,
-            error.HttpReadFailed,
-            => .network,
             error.MetadataTooLarge,
             error.MetadataUnavailable,
             error.MissingAuthor,
@@ -334,6 +356,8 @@ pub const ResolveFailureKind = enum {
             error.AccessDenied,
             error.AutomationDisconnected,
             error.WindowUnavailable,
+            error.InvalidElementText,
+            error.InvalidAutomationIdentity,
             => .automation,
             else => null,
         };
@@ -451,10 +475,6 @@ pub const OwnedRequest = struct {
         };
     }
 
-    pub fn mode(self: *const OwnedRequest) Mode {
-        return self.req.mode();
-    }
-
     pub fn deinit(self: *OwnedRequest) void {
         if (self.text_owned) |b| self.allocator.free(b);
         if (self.channel_owned) |b| self.allocator.free(b);
@@ -555,10 +575,6 @@ pub const Reply = struct {
 
     pub fn isState(self: *const Reply, expected: State) bool {
         return self.state == expected;
-    }
-
-    pub fn window(self: *const Reply) usize {
-        return self.window_num;
     }
 
     pub fn videoId(self: *const Reply) ?VideoId {

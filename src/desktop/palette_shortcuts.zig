@@ -343,7 +343,7 @@ pub const ShortcutTab = struct {
         return true;
     }
 
-    pub fn saveKeys(self: *ShortcutTab, parent: win.HWND, host_port: ?host_bridge.HostPort) StatusFeedback {
+    pub fn saveKeys(self: *ShortcutTab, host_port: ?host_bridge.HostPort) ?StatusFeedback {
         if (self.busy or !self.isReady()) return self.last_feedback;
         const baseline = self.baseline orelse return self.last_feedback;
         self.busy = true;
@@ -365,9 +365,9 @@ pub const ShortcutTab = struct {
             return self.last_feedback;
         };
         const port = host_port orelse return self.last_feedback;
-        if (!port.query(.{ .shortcut_save = .{ .dialog = parent, .keys = pending.keys } })) {
-            self.last_feedback = .{ .alert = "キー設定を保存できませんでした。" };
-            return self.last_feedback;
+        if (!port.query(.{ .shortcut_save = .{ .keys = pending.keys } })) {
+            // Host already published the specific storage/policy error alert on the palette.
+            return null;
         }
         if (!self.isReady()) return self.last_feedback;
         if (self.baseline) |old| old.deinit();

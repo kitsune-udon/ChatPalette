@@ -207,36 +207,35 @@ pub fn activateWindow(hwnd: api.HWND) bool {
     return api.GetForegroundWindow() == hwnd;
 }
 
-/// Transfers foreground activation from up to two owned windows (`from_a`, `from_b`) to `target`
-/// BEFORE hiding them, preventing Windows from auto-assigning foreground to an unrelated Z-order
+/// Transfers foreground activation from an owned window (`from`) to `target`
+/// BEFORE hiding it, preventing Windows from auto-assigning foreground to an unrelated Z-order
 /// neighbor. Uses non-blocking `ShowWindowAsync` and `MsgWaitForMultipleObjectsEx` + `PM_NOREMOVE`
 /// so `WH_KEYBOARD_LL` on the GUI thread is never stalled toward `LowLevelHooksTimeout`.
-pub fn handoffForegroundFromPair(
-    from_a: api.HWND,
-    from_b: api.HWND,
+pub fn handoffForeground(
+    from: api.HWND,
     target: api.HWND,
     max_wait_ms: u64,
     foreground_reader: *const fn () callconv(.winapi) api.HWND,
 ) bool {
     if (target == null or api.IsWindow(target) == 0) {
-        if (from_a != null) _ = api.ShowWindow(from_a, api.SW_HIDE);
-        if (from_b != null) _ = api.ShowWindow(from_b, api.SW_HIDE);
+        if (from != null) _ = api.ShowWindow(from, api.SW_HIDE);
         return false;
     }
-    if (api.IsIconic(target) != 0) _ = api.ShowWindowAsync(target, api.SW_RESTORE);
+    const was_iconic = api.IsIconic(target) != 0;
+    if (was_iconic) _ = api.ShowWindowAsync(target, api.SW_RESTORE);
     var target_pid: api.DWORD = 0;
     if (api.GetWindowThreadProcessId(target, &target_pid) != 0 and target_pid != 0) {
         allowProcessForeground(target_pid);
     }
-    // Grant foreground to `target` WHILE owned windows still hold foreground rights.
+    // Grant foreground to `target` WHILE owned window still holds foreground rights.
     _ = api.BringWindowToTop(target);
     _ = api.SetForegroundWindow(target);
-    if (from_a != null) _ = api.ShowWindow(from_a, api.SW_HIDE);
-    if (from_b != null) _ = api.ShowWindow(from_b, api.SW_HIDE);
+    if (from != null) _ = api.ShowWindow(from, api.SW_HIDE);
     if (foreground_reader() == target) return true;
     if (max_wait_ms == 0) return false;
     const started = api.GetTickCount64();
     var retried = false;
+    var restored_retried = !was_iconic;
     // Clear any pre-existing unread queue status from ShowWindow(SW_HIDE) so MsgWaitForMultipleObjectsEx
     // actually blocks up to `wait_step` instead of spinning at 100% CPU with MWMO_INPUTAVAILABLE + PM_NOREMOVE.
     var peeked: api.MSG = undefined;
@@ -250,7 +249,12 @@ pub fn handoffForegroundFromPair(
         // Service low-level hooks without re-entrantly dispatching arbitrary queued window messages.
         _ = api.PeekMessageW(&peeked, null, 0, 0, api.PM_NOREMOVE);
         if (foreground_reader() == target) return true;
-        if (!retried) {
+        if (!restored_retried and api.IsIconic(target) == 0) {
+            restored_retried = true;
+            _ = api.BringWindowToTop(target);
+            _ = api.SetForegroundWindow(target);
+            if (foreground_reader() == target) return true;
+        } else if (!retried and restored_retried) {
             retried = true;
             _ = api.SetForegroundWindow(target);
             if (foreground_reader() == target) return true;
@@ -725,7 +729,7 @@ pub const GuiFont = struct {
     };
 
     const SharedCache = struct {
-        mutex: std.Thread.Mutex = .{},
+        mutex: core.sync.OrderedMutex(0) = .{},
         entries: [8]CacheEntry = [_]CacheEntry{.{}} ** 8,
         count: usize = 0,
 

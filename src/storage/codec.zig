@@ -58,8 +58,7 @@ fn extractRawNumber(tok: std.json.Token, wrong_type_err: anyerror) ![]const u8 {
 
 const Scanner = struct {
     scratch: Allocator,
-    slice_arena: Allocator,
-    string_arena: Allocator,
+    lib_arena: Allocator,
     meta_arena: Allocator,
     reader: std.json.Scanner,
     total_items: usize = 0,
@@ -92,7 +91,7 @@ const Scanner = struct {
     }
 
     fn nextLibString(self: *Scanner, max_len: usize, shape_err: anyerror, len_err: anyerror) ![]const u8 {
-        return self.nextStringWith(self.string_arena, .alloc_always, max_len, shape_err, len_err);
+        return self.nextStringWith(self.lib_arena, .alloc_always, max_len, shape_err, len_err);
     }
 
     fn nextMetaString(self: *Scanner, max_len: usize, shape_err: anyerror, len_err: anyerror) ![]const u8 {
@@ -168,10 +167,10 @@ pub fn parseBytes(allocator: Allocator, raw_bytes: []const u8) !types.Snapshot {
         raw_bytes;
     if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
 
-    const slab = try types.LibrarySlab.createFresh(allocator);
+    const slab = try types.ArenaSlab.create(allocator);
     errdefer slab.release();
-    var meta = std.heap.ArenaAllocator.init(allocator);
-    errdefer meta.deinit();
+    const meta = try types.ArenaSlab.create(allocator);
+    errdefer meta.release();
 
     var scratch_arena = std.heap.ArenaAllocator.init(allocator);
     defer scratch_arena.deinit();
@@ -179,9 +178,8 @@ pub fn parseBytes(allocator: Allocator, raw_bytes: []const u8) !types.Snapshot {
 
     var s: Scanner = .{
         .scratch = scratch,
-        .slice_arena = slab.arena.allocator(),
-        .string_arena = slab.strings.arena.allocator(),
-        .meta_arena = meta.allocator(),
+        .lib_arena = slab.arena.allocator(),
+        .meta_arena = meta.arena.allocator(),
         .reader = std.json.Scanner.initCompleteInput(scratch, input),
     };
     defer s.reader.deinit();
@@ -246,7 +244,7 @@ fn parseProfiles(s: *Scanner) ![]const types.Profile {
         try fields.requireAll(error.InvalidJsonShape);
         try list.append(s.scratch, .{ .id = id, .name = name, .channel = channel, .items = items });
     }
-    return try s.slice_arena.dupe(types.Profile, list.items);
+    return try s.lib_arena.dupe(types.Profile, list.items);
 }
 
 fn parseItems(s: *Scanner) ![]const types.Item {
@@ -272,7 +270,7 @@ fn parseItems(s: *Scanner) ![]const types.Item {
         s.total_items += 1;
         try list.append(s.scratch, item);
     }
-    return try s.slice_arena.dupe(types.Item, list.items);
+    return try s.lib_arena.dupe(types.Item, list.items);
 }
 
 fn parsePreferences(s: *Scanner) !types.Preferences {
@@ -421,7 +419,7 @@ pub fn verifyFileStamp(path: []const u8, expected: DiskStamp) !void {
     }
 }
 
-pub fn readFileWithHash(allocator: Allocator, path: []const u8) !LoadedFile {
+fn readFileInternal(allocator: Allocator, path: []const u8, comptime compute_hash: bool) !(if (compute_hash) LoadedFile else types.Snapshot) {
     const file = try std.fs.cwd().openFile(path, .{});
     defer file.close();
     const size = try file.getEndPos();
@@ -431,36 +429,25 @@ pub fn readFileWithHash(allocator: Allocator, path: []const u8) !LoadedFile {
         else => return err,
     };
     defer allocator.free(raw);
-    const stamp: DiskStamp = .{ .hash = hashBytes(raw), .size = raw.len };
     const snap = try parseBytes(allocator, raw);
-    return .{ .snapshot = snap, .stamp = stamp };
+    if (compute_hash) {
+        return .{ .snapshot = snap, .stamp = .{ .hash = hashBytes(raw), .size = raw.len } };
+    }
+    return snap;
+}
+
+pub fn readFileWithHash(allocator: Allocator, path: []const u8) !LoadedFile {
+    return readFileInternal(allocator, path, true);
 }
 
 pub fn readFile(allocator: Allocator, path: []const u8) !types.Snapshot {
-    return (try readFileWithHash(allocator, path)).snapshot;
+    return readFileInternal(allocator, path, false);
 }
 
-fn keyLit(comptime KeyEnum: type, comptime key: KeyEnum) *const [3 + @tagName(key).len :0]u8 {
-    return "\"" ++ @tagName(key) ++ "\":";
-}
+const keyLit = schema.keyLit;
 
-/// Writes a canonical fixed-schema registration JSON object to `w` using `json2_schema`.
-pub fn writeRegistrationJson(w: *std.Io.Writer, reg: types.Registration) !void {
-    try w.writeAll("{" ++ keyLit(RegKey, .browser));
-    try writeJsonString(w, reg.browser);
-    try w.writeAll("," ++ keyLit(RegKey, .tokens) ++ "[");
-    for (reg.tokens, 0..) |tok, i| {
-        if (i != 0) try w.writeByte(',');
-        try w.writeAll("{" ++ keyLit(TokenKey, .name));
-        try writeJsonString(w, tok.name);
-        try w.writeAll("," ++ keyLit(TokenKey, .id));
-        try writeJsonString(w, tok.id);
-        try w.writeAll("," ++ keyLit(TokenKey, .class));
-        try writeJsonString(w, tok.class);
-        try w.print("," ++ keyLit(TokenKey, .type) ++ "{d}}}", .{tok.type});
-    }
-    try w.writeAll("]}");
-}
+/// Canonical fixed-schema registration JSON writer owned by `domain.reaction`.
+pub const writeRegistrationJson = domain.reaction.writeRegistrationJson;
 
 /// Streams JSON2 encoding of `data` to any `std.Io.Writer` driven strictly from `domain.json2_schema`.
 fn writeJson(w: *std.Io.Writer, data: types.Data) !void {
@@ -587,6 +574,7 @@ const HashingFileWriter = struct {
     }
 
     fn writeChunk(self: *HashingFileWriter, chunk: []const u8) !void {
+        if (chunk.len > types.max_file_bytes -| self.written_bytes) return error.InvalidJsonSize;
         self.hasher.update(chunk);
         try self.file.writeAll(chunk);
         self.written_bytes += chunk.len;
@@ -606,7 +594,15 @@ pub const FileLock = struct {
     handle: win_core.HANDLE,
 
     pub fn acquire(allocator: Allocator, path: []const u8) !FileLock {
-        try ensureParentDir(path);
+        return acquireWithOptions(allocator, path, true);
+    }
+
+    pub fn acquireExisting(allocator: Allocator, path: []const u8) !FileLock {
+        return acquireWithOptions(allocator, path, false);
+    }
+
+    fn acquireWithOptions(allocator: Allocator, path: []const u8, create_parent: bool) !FileLock {
+        if (create_parent) try ensureParentDir(path);
         const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{path});
         defer allocator.free(lock_path);
         const lock_w = try win_core.toExtendedWinPathW(allocator, lock_path);
@@ -684,10 +680,13 @@ fn moveFileAtomic(allocator: Allocator, src_path: []const u8, dest_path: []const
             win_core.ERROR_ALREADY_EXISTS, win_core.ERROR_FILE_EXISTS => return error.PathAlreadyExists,
             win_core.ERROR_FILE_NOT_FOUND, win_core.ERROR_PATH_NOT_FOUND => return error.FileNotFound,
             win_core.ERROR_DISK_FULL => return error.NoSpaceLeft,
-            win_core.ERROR_SHARING_VIOLATION, win_core.ERROR_LOCK_VIOLATION, win_core.ERROR_ACCESS_DENIED => {
-                if (attempt >= 4) {
-                    return if (err == win_core.ERROR_ACCESS_DENIED) error.AccessDenied else error.FileBusy;
-                }
+            win_core.ERROR_ACCESS_DENIED => {
+                if (attempt >= 2) return error.AccessDenied;
+                std.Thread.sleep(delay_ms * std.time.ns_per_ms);
+                delay_ms *= 2;
+            },
+            win_core.ERROR_SHARING_VIOLATION, win_core.ERROR_LOCK_VIOLATION => {
+                if (attempt >= 4) return error.FileBusy;
                 std.Thread.sleep(delay_ms * std.time.ns_per_ms);
                 delay_ms *= 2;
             },
@@ -736,10 +735,19 @@ const AtomicTempFile = struct {
             f.close();
             self.file = null;
         }
-        if (!self.committed) std.fs.cwd().deleteFile(self.tmp_path) catch {};
+        if (!self.committed) deleteFileBestEffort(self.allocator, self.tmp_path);
         self.allocator.free(self.tmp_path);
     }
 };
+
+pub fn deleteFileBestEffort(allocator: Allocator, path: []const u8) void {
+    const path_w = win_core.toExtendedWinPathW(allocator, path) catch {
+        std.fs.cwd().deleteFile(path) catch {};
+        return;
+    };
+    defer allocator.free(path_w);
+    _ = win_core.DeleteFileW(path_w.ptr);
+}
 
 /// Streams `data` directly to a sibling temp file while computing SHA-256 + byte length in a single
 /// 64 KiB buffered pass, syncs to disk, atomically moves into `path`, and returns the `DiskStamp`.
@@ -750,13 +758,18 @@ pub fn writeAtomicJson(allocator: Allocator, path: []const u8, data: types.Data,
     var writer = HashingFileWriter.init(tmp.file.?, &io_buf);
     writeJson(&writer.interface, data) catch |err| return writer.io_err orelse err;
     writer.interface.flush() catch |err| return writer.io_err orelse err;
+    if (writer.written_bytes == 0 or writer.written_bytes > types.max_file_bytes) return error.InvalidJsonSize;
     const stamp: DiskStamp = .{ .hash = writer.hasher.finalResult(), .size = writer.written_bytes };
     try tmp.publish(path, replace_existing);
     return stamp;
 }
 
-/// Streams raw bytes from `src_path` to a sibling temp file next to `dest_path`, computing SHA-256 + byte
-/// length in one 64 KiB pass, checking `expected_stamp` if supplied, and atomically publishing exclusively.
+const single_pass_copy_limit: usize = 4 * 1024 * 1024;
+
+/// Streams raw bytes from `src_path` to a sibling temp file next to `dest_path`, verifying
+/// `expected_stamp` BEFORE creating destination directories or temp files so `DatabaseChanged`
+/// leaves zero filesystem side effects. Uses a single read + single SHA-256 pass for typical
+/// settings files (`<= 4 MiB`) and falls back to bounded 64 KiB streaming for larger files.
 pub fn copyFileAtomicExclusive(allocator: Allocator, src_path: []const u8, dest_path: []const u8, expected_stamp: ?DiskStamp) !DiskStamp {
     const src = std.fs.cwd().openFile(src_path, .{}) catch |err| {
         if (expected_stamp != null and err == error.FileNotFound) return error.DatabaseChanged;
@@ -766,6 +779,27 @@ pub fn copyFileAtomicExclusive(allocator: Allocator, src_path: []const u8, dest_
     if (expected_stamp) |expected| {
         const size = try src.getEndPos();
         if (size != expected.size) return error.DatabaseChanged;
+        if (size <= single_pass_copy_limit) {
+            const buf = try allocator.alloc(u8, @intCast(size));
+            defer allocator.free(buf);
+            const got = try src.readAll(buf);
+            if (got != buf.len) return error.DatabaseChanged;
+            const digest = hashBytes(buf);
+            if (!std.mem.eql(u8, &expected.hash, &digest)) return error.DatabaseChanged;
+            var tmp = try AtomicTempFile.create(allocator, dest_path);
+            defer tmp.deinit();
+            try tmp.file.?.writeAll(buf);
+            try tmp.publish(dest_path, false);
+            return .{ .hash = digest, .size = size };
+        }
+        const verified = streamHashAndOptionalCopy(src, null) catch |err| {
+            if (err == error.InvalidJsonSize) return error.DatabaseChanged;
+            return err;
+        };
+        if (verified.size != expected.size or !std.mem.eql(u8, &expected.hash, &verified.hash)) {
+            return error.DatabaseChanged;
+        }
+        try src.seekTo(0);
     }
     var tmp = try AtomicTempFile.create(allocator, dest_path);
     defer tmp.deinit();

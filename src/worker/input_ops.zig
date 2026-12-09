@@ -23,6 +23,7 @@ pub const ChatSearch = union(enum) {
     missing,
     ambiguous,
     cancelled,
+    deadline_exceeded,
     target: win.ComPtr(win.Element),
 };
 
@@ -34,12 +35,18 @@ pub fn findChatInCachedWithToken(
     exec_token: protocol.ExecutionToken,
     backing_allocator: std.mem.Allocator,
 ) !ChatSearch {
-    if (exec_token.isAborted()) return .cancelled;
+    if (exec_token.abortReason()) |reason| return switch (reason) {
+        .cancelled => .cancelled,
+        .deadline_exceeded => .deadline_exceeded,
+    };
     var root_scope = try core.resolveRoot(page, window.hwnd);
     defer root_scope.deinit();
     const condition = try core.conditionFor(.chat);
     const cache = try core.cacheFor(.input);
-    if (exec_token.isAborted()) return .cancelled;
+    if (exec_token.abortReason()) |reason| return switch (reason) {
+        .cancelled => .cancelled,
+        .deadline_exceeded => .deadline_exceeded,
+    };
     var iter = try uia_core.ElementArrayIter.init(root_scope.element, sdk.TreeScope_Descendants, condition, cache);
     defer iter.deinit();
     var found: win.ComPtr(win.Element) = .{};
@@ -49,10 +56,11 @@ pub fn findChatInCachedWithToken(
     defer arena.deinit();
     const temp = arena.allocator();
     var live_cached_chat = cached_chat;
-    var iter_idx: usize = 0;
     while (true) {
-        if (exec_token.isAbortedThrottled(iter_idx)) return .cancelled;
-        iter_idx += 1;
+        if (exec_token.abortReason()) |reason| return switch (reason) {
+            .cancelled => .cancelled,
+            .deadline_exceeded => .deadline_exceeded,
+        };
         var candidate_ptr = (try iter.next()) orelse break;
         defer candidate_ptr.deinit();
         _ = arena.reset(.retain_capacity);
@@ -81,11 +89,11 @@ pub fn findChatInCachedWithToken(
         }
         if (!is_chat) {
             if (decision.direct_kind == .chat) {
-                var doc = uia_chrome.documentOfWithCache(core, window, candidate) catch |err| if (win.isTransientElementError(err)) continue else return err;
+                var doc = uia_chrome.documentOfWithCache(core, window, candidate, exec_token) catch |err| if (win.isTransientElementError(err)) continue else return err;
                 defer doc.deinit();
                 is_chat = doc.get() != null;
             } else {
-                var resolved = uia_input.resolveInputAncestry(core, candidate, window, temp, decision, id, false, page != null) catch |err| if (win.isTransientElementError(err)) continue else return err;
+                var resolved = uia_input.resolveInputAncestry(core, candidate, window, temp, decision, id, false, page != null, exec_token) catch |err| if (win.isTransientElementError(err)) continue else return err;
                 defer resolved.deinit();
                 is_chat = resolved.kind == .chat;
             }
@@ -112,7 +120,6 @@ fn confirmFocusedTarget(
 ) !?protocol.State {
     const latest = try probe.readVideo(window) orelse return .changed;
     if (!eq(u8, &latest, &video)) return .changed;
-    if (!window.isForeground()) return fg_loss_state;
     if (exec_token.isCancelled()) return .cancelled;
     if (!window.isForeground()) return fg_loss_state;
     return null;
@@ -121,23 +128,32 @@ fn confirmFocusedTarget(
 const RealFocusProbe = struct {
     core: *uia_core.UiaCore,
     allocator: std.mem.Allocator,
+    exec: protocol.ExecutionToken = .{},
 
-    fn focusedInputScoped(self: *const RealFocusProbe, window: *uia_core.Window, expected: ?*win.Element, expected_doc: ?*win.Element) !uia_input.FocusedInputResult {
-        const cached: ?uia_input.CachedInput = if (expected) |exp| .{ .element = exp, .kind = .chat } else null;
-        return uia_input.focusedInputObserved(self.core, window, expected, cached, expected_doc, null, self.allocator, null);
+    /// Semantic chat-focus probe after `SetFocus(target)`: uses `target` as a fast-path cached hint
+    /// (`expected = null`) so if Chromium/Edge recreates the `#input` AXObject on focus, any editable
+    /// `.chat` input inside `expected_doc` is still accepted fail-closed.
+    fn focusedInputScoped(self: *const RealFocusProbe, window: *uia_core.Window, target_hint: ?*win.Element, expected_doc: ?*win.Element) !uia_input.FocusedInputResult {
+        const cached: ?uia_input.CachedInput = if (target_hint) |hint| .{ .element = hint, .kind = .chat } else null;
+        return uia_input.focusedInputObserved(self.core, window, null, cached, expected_doc, null, self.exec, self.allocator, null);
     }
 
     fn readVideo(self: *const RealFocusProbe, window: *uia_core.Window) !?uia_core.Video {
-        return uia_chrome.readVideoObserved(self.core, window, null, self.allocator);
+        return uia_chrome.readVideoObservedWithToken(self.core, window, null, self.exec, self.allocator);
     }
 
     fn documentActiveStateObserved(self: *const RealFocusProbe, window: *uia_core.Window, expected: *win.Element) !uia_chrome.DocumentActiveState {
-        return uia_chrome.documentActiveStateObserved(self.core, window, expected, null);
+        return uia_chrome.documentActiveStateObserved(self.core, window, expected, null, self.exec);
     }
 };
 
-const focus_wait_ms: u64 = 350;
+const focus_wait_ms: u64 = 600;
 const focus_poll_ms: u64 = 25;
+
+pub const WaitFocusOutcome = union(enum) {
+    focused: win.ComPtr(win.Element),
+    failed: protocol.State,
+};
 
 pub fn waitChatFocusIn(
     core: *uia_core.UiaCore,
@@ -147,9 +163,17 @@ pub fn waitChatFocusIn(
     video: uia_core.Video,
     page: ?*win.Element,
     exec_token: protocol.ExecutionToken,
-) !protocol.State {
-    var probe: RealFocusProbe = .{ .core = core, .allocator = allocator };
-    return waitChatFocusImpl(&probe, window, target, video, page, exec_token, focus_wait_ms, focus_poll_ms);
+) !WaitFocusOutcome {
+    var probe: RealFocusProbe = .{ .core = core, .allocator = allocator, .exec = exec_token };
+    var live_element: win.ComPtr(win.Element) = .{};
+    errdefer live_element.deinit();
+    const state = try waitChatFocusImpl(&probe, window, target, video, page, exec_token, focus_wait_ms, focus_poll_ms, &live_element);
+    if (state == .focused) {
+        if (live_element.get() != null) return .{ .focused = live_element.move() };
+        return .{ .focused = win.ComPtr(win.Element).initRetained(target) };
+    }
+    live_element.deinit();
+    return .{ .failed = state };
 }
 
 fn waitChatFocusImpl(
@@ -161,6 +185,7 @@ fn waitChatFocusImpl(
     exec_token: protocol.ExecutionToken,
     timeout_ms: u64,
     poll_ms: u64,
+    matched_out: anytype,
 ) !protocol.State {
     var budget = protocol.WaitBudget.fromToken(exec_token, timeout_ms, poll_ms);
     try budget.start();
@@ -168,14 +193,16 @@ fn waitChatFocusImpl(
         switch (budget.checkBeforeStep()) {
             .continued => {},
             .cancelled => return .cancelled,
-            .timed_out => break,
+            .deadline_exceeded => return error.ResolveDeadlineExceeded,
+            .budget_exhausted => break,
         }
         if (!window.isForeground()) return .wrong_window;
         const outcome = client.focusedInputScoped(window, target, page) catch |err| switch (err) {
-            error.ElementNotAvailable => {
+            error.ElementNotAvailable, error.InvalidElementText => {
                 switch (budget.sleepNext()) {
                     .continued => continue,
-                    .timed_out => break,
+                    .budget_exhausted => break,
+                    .deadline_exceeded => return error.ResolveDeadlineExceeded,
                     .cancelled => return .cancelled,
                 }
             },
@@ -187,12 +214,15 @@ fn waitChatFocusImpl(
                 defer if (@hasDecl(@TypeOf(owned_focused), "deinit")) owned_focused.deinit();
                 if (owned_focused.kind == .chat) {
                     const confirm_outcome = confirmFocusedTarget(client, window, video, exec_token, .wrong_window) catch |err| switch (err) {
-                        error.ElementNotAvailable => .focus_failed,
+                        error.ElementNotAvailable, error.InvalidElementText => .focus_failed,
                         else => return err,
                     };
                     if (confirm_outcome) |failure| {
                         if (failure != .focus_failed) return failure;
                     } else {
+                        if (@TypeOf(matched_out) != @TypeOf(null)) {
+                            matched_out.* = owned_focused.element.move();
+                        }
                         return .focused;
                     }
                 }
@@ -202,11 +232,13 @@ fn waitChatFocusImpl(
         }
         switch (budget.sleepNext()) {
             .continued => {},
-            .timed_out => break,
+            .budget_exhausted => break,
+            .deadline_exceeded => return error.ResolveDeadlineExceeded,
             .cancelled => return .cancelled,
         }
     }
-    if (budget.checkBeforeStep() == .cancelled) return .cancelled;
+    if (exec_token.isCancelled()) return .cancelled;
+    if (exec_token.isTimedOut()) return error.ResolveDeadlineExceeded;
     if (!window.isForeground()) return .wrong_window;
     const latest = try client.readVideo(window) orelse return .changed;
     if (!window.isForeground()) return .wrong_window;
@@ -231,12 +263,14 @@ fn confirmFocusedStillValid(
     fg_loss_state: protocol.State,
     reply: *Reply,
 ) !bool {
-    if (!try ctx.recheck(rt.client, .{ .video = true, .foreground = true, .fresh = true, .fg_loss_state = fg_loss_state }, reply)) return false;
-    if (!try uia_input.stillFocused(rt.client, ctx.window, element)) {
-        reply.state = lost_focus_state;
-        return false;
+    const focus_fresh = ctx.obs.isFocusFreshForCommit();
+    if (!focus_fresh) {
+        if (!try uia_input.stillFocused(rt.client, ctx.window, element, ctx.exec)) {
+            reply.state = lost_focus_state;
+            return false;
+        }
     }
-    return ctx.recheck(rt.client, .{ .foreground = true, .fg_loss_state = fg_loss_state }, reply);
+    return ctx.recheck(rt.client, .{ .video = true, .foreground = true, .fresh = !focus_fresh, .fg_loss_state = fg_loss_state }, reply);
 }
 
 fn recordVerifiedInput(
@@ -259,7 +293,6 @@ fn recordVerifiedInput(
 
 pub fn verifyContext(
     rt: Runtime,
-    allocator: std.mem.Allocator,
     ctx: RequestContext,
     expected_input: ?*win.Element,
     require_chat: bool,
@@ -274,7 +307,7 @@ pub fn verifyContext(
     const page_token = ctx.page.token;
     const cached_input = rt.sessions.cachedInput(ctx.window.hwnd, page_token, ctx.video, if (require_chat) .chat else null);
     var stale_cache = false;
-    const observed = try uia_input.focusedInputObserved(rt.client, ctx.window, expected_input, cached_input, page, ctx.obs, allocator, &stale_cache);
+    const observed = try uia_input.focusedInputObserved(rt.client, ctx.window, expected_input, cached_input, page, ctx.obs, ctx.exec, ctx.scratch, &stale_cache);
     if (stale_cache) rt.sessions.evictInput(ctx.window.hwnd, page_token, if (require_chat) .chat else null);
     var focused = switch (observed) {
         .wrong_input => {
@@ -294,7 +327,7 @@ pub fn verifyContext(
     }
     const focus_fresh = ctx.obs.isFocusFreshForCommit();
     if (!focus_fresh) {
-        if (!try uia_input.stillFocused(rt.client, ctx.window, focused.element.get().?)) {
+        if (!try uia_input.stillFocused(rt.client, ctx.window, focused.element.get().?, ctx.exec)) {
             reply.state = .wrong_input;
             return null;
         }
@@ -321,7 +354,6 @@ fn sendAuthorizedBatch(
 ) !void {
     reply.state = .unavailable;
     reply.clearPayload();
-    defer ctx.obs.reset();
     batch.sendNotifying(@ptrFromInt(hwnd), ctx.exec, reply, markSendUnknown) catch |failure| switch (failure) {
         error.InputCancelled => {
             reply.state = .cancelled;
@@ -331,6 +363,10 @@ fn sendAuthorizedBatch(
             reply.state = foreground_loss_state;
             return;
         },
+        error.SendInputFailed => {
+            reply.state = .unavailable;
+            return;
+        },
         else => return failure,
     };
     reply.state = committed_state;
@@ -338,7 +374,6 @@ fn sendAuthorizedBatch(
 
 pub fn verifyAndCommit(
     rt: Runtime,
-    allocator: std.mem.Allocator,
     ctx: RequestContext,
     effect: keyboard.Effect,
     committed_state: protocol.State,
@@ -362,14 +397,13 @@ pub fn verifyAndCommit(
         reply.state = .changed;
         return;
     }
-    if ((try verifyContext(rt, allocator, ctx, expected_input, require_chat, verified_out, reply)) == null)
+    if ((try verifyContext(rt, ctx, expected_input, require_chat, verified_out, reply)) == null)
         return;
     try sendAuthorizedBatch(ctx.window.hwnd, batch, ctx, committed_state, .wrong_input, reply);
 }
 
 pub fn acquireChatFocus(
     rt: Runtime,
-    allocator: std.mem.Allocator,
     ctx: RequestContext,
     already_lost_state: protocol.State,
     mark_unknown_on_setfocus: bool,
@@ -381,7 +415,7 @@ pub fn acquireChatFocus(
     if (ctx.window.isForeground()) {
         const cached = rt.sessions.cachedInput(ctx.window.hwnd, page_token, ctx.video, .chat);
         var stale_cache = false;
-        const observed = try uia_input.focusedInputObserved(rt.client, ctx.window, null, cached, page, ctx.obs, allocator, &stale_cache);
+        const observed = try uia_input.focusedInputObserved(rt.client, ctx.window, null, cached, page, ctx.obs, ctx.exec, ctx.scratch, &stale_cache);
         if (stale_cache) rt.sessions.evictChat(ctx.window.hwnd, page_token);
         switch (observed) {
             .document_changed => {
@@ -402,7 +436,7 @@ pub fn acquireChatFocus(
             .wrong_input => {},
         }
     }
-    var target_ptr = switch (try findChatInCachedWithToken(rt.client, ctx.window, page, rt.sessions.cachedChat(ctx.window.hwnd, page_token, ctx.video), ctx.exec, allocator)) {
+    var target_ptr = switch (try findChatInCachedWithToken(rt.client, ctx.window, page, rt.sessions.cachedChat(ctx.window.hwnd, page_token, ctx.video), ctx.exec, ctx.scratch)) {
         .missing => {
             rt.sessions.evictChat(ctx.window.hwnd, page_token);
             reply.state = .chat_missing;
@@ -417,6 +451,7 @@ pub fn acquireChatFocus(
             reply.state = .cancelled;
             return null;
         },
+        .deadline_exceeded => return error.ResolveDeadlineExceeded,
         .target => |element| element,
     };
     errdefer target_ptr.deinit();
@@ -433,20 +468,23 @@ pub fn acquireChatFocus(
     }
     if (mark_unknown_on_setfocus) reply.state = .unknown;
     try win.check(win.call("SetFocus", target, .{}));
-    ctx.obs.reset();
-    const focus_state = try waitChatFocusIn(rt.client, allocator, ctx.window, target, ctx.video, page, ctx.exec);
-    if (focus_state != .focused) {
-        target_ptr.deinit();
-        reply.state = focus_state;
-        return null;
-    }
-    recordVerifiedInput(rt, ctx.window, ctx.video, page, page_token, verified_out, target, .chat);
-    return target_ptr.move();
+    ctx.obs.resetForRecheck();
+    var focused_el = switch (try waitChatFocusIn(rt.client, ctx.scratch, ctx.window, target, ctx.video, page, ctx.exec)) {
+        .focused => |el| el,
+        .failed => |st| {
+            target_ptr.deinit();
+            reply.state = st;
+            return null;
+        },
+    };
+    target_ptr.deinit();
+    errdefer focused_el.deinit();
+    recordVerifiedInput(rt, ctx.window, ctx.video, page, page_token, verified_out, focused_el.get().?, .chat);
+    return focused_el.move();
 }
 
 pub fn chatFocusAndClear(
     rt: Runtime,
-    allocator: std.mem.Allocator,
     ctx: RequestContext,
     verified_out: ?*session.VerifiedInput,
     reply: *Reply,
@@ -456,19 +494,18 @@ pub fn chatFocusAndClear(
         return;
     }
     const batch = try keyboard.Batch.prepare(.clear);
-    var focused = (try acquireChatFocus(rt, allocator, ctx, .wrong_input, false, verified_out, reply)) orelse return;
+    var focused = (try acquireChatFocus(rt, ctx, .wrong_input, false, verified_out, reply)) orelse return;
     defer focused.deinit();
     try sendAuthorizedBatch(ctx.window.hwnd, batch, ctx, .cleared, .wrong_window, reply);
 }
 
 pub fn moveFocus(
     rt: Runtime,
-    allocator: std.mem.Allocator,
     ctx: RequestContext,
     verified_out: ?*session.VerifiedInput,
     reply: *Reply,
 ) !void {
-    var target = (try acquireChatFocus(rt, allocator, ctx, .focus_failed, true, verified_out, reply)) orelse return;
+    var target = (try acquireChatFocus(rt, ctx, .focus_failed, true, verified_out, reply)) orelse return;
     defer target.deinit();
     var bytes: [16]u8 = undefined;
     std.crypto.random.bytes(&bytes);
@@ -506,33 +543,33 @@ test "waitChatFocus keeps waiting across mismatched focus, transient null focus,
         transient_unavailable_until: usize = 0,
         video: uia_core.Video = "ZigTest0001".*,
 
-        fn focusedInputScoped(self: *@This(), _: *const MockWindow, expected: ?usize, _: ?usize) !Outcome {
+        fn focusedInputScoped(self: *@This(), _: *const MockWindow, expected: ?usize, _: ?usize) error{ ElementNotAvailable, InvalidElementText }!Outcome {
             self.polls += 1;
             if (self.polls <= self.transient_unavailable_until) return error.ElementNotAvailable;
             if (self.polls < self.switch_at) return .wrong_input;
             if (expected != null and expected.? != 2) return .wrong_input;
             return .{ .matched = .{ .kind = .chat, .element = 2 } };
         }
-        fn readVideo(self: *@This(), _: *const MockWindow) !?uia_core.Video {
+        fn readVideo(self: *@This(), _: *const MockWindow) error{ ElementNotAvailable, InvalidElementText }!?uia_core.Video {
             return self.video;
         }
     };
     const fg_window: MockWindow = .{ .fg = true };
     var transitions: Mock = .{ .switch_at = 3 };
-    try std.testing.expectEqual(protocol.State.focused, try waitChatFocusImpl(&transitions, &fg_window, @as(usize, 2), transitions.video, null, .{}, 100, 1));
+    try std.testing.expectEqual(protocol.State.focused, try waitChatFocusImpl(&transitions, &fg_window, @as(usize, 2), transitions.video, null, .{}, 100, 1, null));
     try std.testing.expectEqual(@as(usize, 3), transitions.polls);
 
     var transient: Mock = .{ .switch_at = 3, .transient_unavailable_until = 2 };
-    try std.testing.expectEqual(protocol.State.focused, try waitChatFocusImpl(&transient, &fg_window, @as(usize, 2), transient.video, null, .{}, 100, 1));
+    try std.testing.expectEqual(protocol.State.focused, try waitChatFocusImpl(&transient, &fg_window, @as(usize, 2), transient.video, null, .{}, 100, 1, null));
     try std.testing.expectEqual(@as(usize, 3), transient.polls);
 
     var stuck: Mock = .{ .switch_at = 1000 };
-    try std.testing.expectEqual(protocol.State.focus_failed, try waitChatFocusImpl(&stuck, &fg_window, @as(usize, 2), stuck.video, null, .{}, 15, 2));
+    try std.testing.expectEqual(protocol.State.focus_failed, try waitChatFocusImpl(&stuck, &fg_window, @as(usize, 2), stuck.video, null, .{}, 15, 2, null));
     try std.testing.expect(stuck.polls >= 2);
 
     const bg_window: MockWindow = .{ .fg = false };
     var background: Mock = .{ .switch_at = 1 };
-    try std.testing.expectEqual(protocol.State.wrong_window, try waitChatFocusImpl(&background, &bg_window, @as(usize, 2), background.video, null, .{}, 100, 1));
+    try std.testing.expectEqual(protocol.State.wrong_window, try waitChatFocusImpl(&background, &bg_window, @as(usize, 2), background.video, null, .{}, 100, 1, null));
     try std.testing.expectEqual(@as(usize, 0), background.polls);
 
     var shared: protocol.SharedState = .{};
@@ -542,6 +579,6 @@ test "waitChatFocus keeps waiting across mismatched focus, transient null focus,
     try std.testing.expectEqual(protocol.State.cancelled, try waitChatFocusImpl(&epoch_wait, &fg_window, @as(usize, 2), epoch_wait.video, null, .{
         .shared = &shared,
         .cancel_epoch = epoch,
-    }, 500, 25));
+    }, 500, 25, null));
     try std.testing.expectEqual(@as(usize, 0), epoch_wait.polls);
 }

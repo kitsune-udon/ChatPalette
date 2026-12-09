@@ -26,7 +26,7 @@ const AppTestHarness = test_support.AppTestHarness;
 const FakeForeground = test_support.FakeForeground;
 const createDummyWindow = test_support.createDummyWindow;
 
-test "desktop: DPI converts 96-unit layout, creates GDI GuiFont, and handoffForegroundFromPair verifies live HWND" {
+test "desktop: DPI converts 96-unit layout, creates GDI GuiFont, and handoffForeground verifies live HWND" {
     const cases = [_]struct { dpi: u32, extent: i32, step: i32, font_height: i32 }{
         .{ .dpi = 96, .extent = 360, .step = 24, .font_height = -13 },
         .{ .dpi = 120, .extent = 450, .step = 30, .font_height = -17 },
@@ -64,14 +64,14 @@ test "desktop: DPI converts 96-unit layout, creates GDI GuiFont, and handoffFore
             return current;
         }
     };
-    try t.expect(!windows.handoffForegroundFromPair(null, null, null, 20, FakeFg.read));
-    try t.expect(!windows.handoffForegroundFromPair(null, null, @ptrFromInt(0x1234), 20, FakeFg.read));
+    try t.expect(!windows.handoffForeground(null, null, 20, FakeFg.read));
+    try t.expect(!windows.handoffForeground(null, @ptrFromInt(0x1234), 20, FakeFg.read));
     const target = win.CreateWindowExW(0, windows.wide("STATIC"), windows.wide("fg"), 0, 0, 0, 1, 1, null, null, win.GetModuleHandleW(null), null) orelse
         return error.CreateTestWindow;
     defer _ = win.DestroyWindow(target);
     FakeFg.current = target;
     defer FakeFg.current = null;
-    try t.expect(windows.handoffForegroundFromPair(null, null, target, 20, FakeFg.read));
+    try t.expect(windows.handoffForeground(null, target, 20, FakeFg.read));
 }
 
 test "desktop: handleRoleCtlColor styles muted, alert, field, and dynamic alert entries on a GDI DC" {
@@ -226,7 +226,7 @@ test "desktop: detectProfile schedules queued drain, preserves ticket on start f
             .origin = host,
         } },
     };
-    try h.app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 1 }, 0, null);
+    try h.app.queue.enqueue(.{ .action = .chat_focus, .window = 1 }, 0, null);
     var detect_done: transport.AsyncClient.Completed = .{
         .request_id = 5,
         .outcome = .{ .failed = error.WorkerTimeout },
@@ -279,7 +279,7 @@ test "desktop: V36 20D handlePaletteHotkey recalls active modal without queuing 
     defer fg.end();
 
     {
-        const guard = h.app.enterModal(.file_picker, host);
+        const guard = h.app.enterModal(.modal_dialog, host);
         defer guard.end();
         FakeForeground.current = host;
         _ = main.handleHostMessage(&h.app, host, win.WM_HOTKEY, input.PaletteHotkey.id, 0);
@@ -371,7 +371,7 @@ test "desktop: V38/V48 reaction timers resume after popup/modal blocks and detac
     h.app.reactions.timer.cancel(host);
     try t.expect(!h.app.reactions.timer.isArmed());
 
-    app_state.reconcileRuntimeState(&h.app, false);
+    main.reconcileRuntimeState(&h.app, false);
     try t.expect(h.app.reactions.timer.isArmed());
     h.app.reactions.timer.cancel(host);
 

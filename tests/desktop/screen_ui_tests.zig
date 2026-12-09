@@ -199,6 +199,6 @@ test "desktop: high-resolution reaction timer wakes waitable handle near target 
     try t.expectEqual(@as(?Timer.Kind, .send), timer.consumeWaitable(handle));
     try t.expect(timer.waitHandle() == null);
     try t.expect(timer.armed == null);
-    try t.expect(timer.matches(armed_id) == null);
+    try t.expect(timer.consumeMessage(handle, armed_id) == null);
     try t.expect(elapsed_ms >= 15 and elapsed_ms < 1000);
 }

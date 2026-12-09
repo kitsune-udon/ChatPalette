@@ -38,7 +38,7 @@ const Report = struct {
 const isInsideDirectory = sandbox_guest.isSameOrChildPath;
 
 fn executableVersion(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(alloc, path);
+    const wide = try files.toExtendedWinPathW(alloc, path);
     defer alloc.free(wide);
     var unused: u32 = 0;
     const needed = abi.GetFileVersionInfoSizeW(wide, &unused);
@@ -78,9 +78,13 @@ pub fn host(allocator: std.mem.Allocator, app: []const u8, fixture: []const u8, 
     var runtime_dir = try cwd.openDir(runtime, .{ .no_follow = true });
     runtime_dir.close();
 
-    const prepared = try files.prepareNewOutputPath(alloc, output);
-    const parent = try cwd.realpathAlloc(alloc, prepared.parent);
-    const destination = try std.fs.path.join(alloc, &.{ parent, std.fs.path.basename(prepared.absolute) });
+    // Validate the resolved output path BEFORE creating parent directories so an output
+    // targeting inside the browser installation never creates stray directories there.
+    const resolved_out = try files.resolveNewOutputPath(alloc, output);
+    if (try isInsideDirectory(alloc, browser_root, resolved_out.absolute)) return error.SandboxBrowserOutputInsideRuntime;
+    try cwd.makePath(resolved_out.parent);
+    const parent = try cwd.realpathAlloc(alloc, resolved_out.parent);
+    const destination = try std.fs.path.join(alloc, &.{ parent, std.fs.path.basename(resolved_out.absolute) });
     if (try isInsideDirectory(alloc, browser_root, destination)) return error.SandboxBrowserOutputInsideRuntime;
 
     // Seal the browser executable and versioned runtime DLL in place and mount `browser_root` directly

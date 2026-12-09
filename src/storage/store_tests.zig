@@ -352,7 +352,7 @@ test "V54 M4: Single LibraryArena structurally shares library slices across pref
     const store = &opened.store;
     const snap = &opened.snapshot;
 
-    _ = try store.applyItem(snap, "", .{ .add = .{ .name = "共有", .text = "body", .slot = 1 } });
+    const id1 = try store.applyItem(snap, "", .{ .add = .{ .name = "共有", .text = "body", .slot = 1 } });
     const shared_ptr = snap.data.shared_items.ptr;
     const items_rev_0 = snap.items_rev;
     const profiles_rev_0 = snap.profiles_rev;
@@ -380,15 +380,57 @@ test "V54 M4: Single LibraryArena structurally shares library slices across pref
     try t.expectEqual(@as(u8, 3), snap.data.preferences.reaction_kind);
     try t.expectEqual(@as(usize, 1), snap.data.registrations.len);
 
-    // V55 M4: Structure-only mutations (`up`, `assignSlots`) share `StringSlab` pointers in O(1) without copying strings.
-    const text0_ptr = snap.data.shared_items[0].text.ptr;
-    const text1_ptr = snap.data.shared_items[1].text.ptr;
+    // 2-slab model: library mutations (`up`, `assignSlots`) rebuild `library_slab` cleanly while
+    // structurally sharing `meta_slab` in O(1).
+    const meta_before = snap.meta_slab;
     _ = try store.applyItem(snap, "", .{ .up = id2.slice() });
-    try t.expectEqual(text1_ptr, snap.data.shared_items[0].text.ptr);
-    try t.expectEqual(text0_ptr, snap.data.shared_items[1].text.ptr);
+    try t.expectEqualStrings(id2.slice(), snap.data.shared_items[0].id);
+    try t.expectEqualStrings(id1.slice(), snap.data.shared_items[1].id);
+    try t.expectEqual(meta_before, snap.meta_slab);
     try t.expect(try store.assignSlots(snap, "", id2.slice(), null));
-    try t.expectEqual(text1_ptr, snap.data.shared_items[0].text.ptr);
-    try t.expectEqual(text0_ptr, snap.data.shared_items[1].text.ptr);
+    try t.expectEqual(@as(u8, 1), snap.data.shared_items[0].slot);
+    try t.expectEqual(@as(u8, 0), snap.data.shared_items[1].slot);
+    try t.expectEqual(meta_before, snap.meta_slab);
+
+    // Snapshot.clone rejects invalid IDs cleanly instead of panicking, and replaceFromBackupImport validates input.
+    try t.expectError(error.InvalidProfileId, storage.Snapshot.clone(t.allocator, .{
+        .profiles = &.{.{ .id = "bad\nid", .name = "A", .channel = "", .items = &.{} }},
+    }));
+    var invalid_snap = try storage.Snapshot.clone(t.allocator, .{
+        .profiles = &.{.{ .id = "p1", .name = "A", .channel = "not-a-channel", .items = &.{} }},
+    });
+    defer invalid_snap.deinit();
+    const bad_backup = try dir.join(&.{"bad-backup.json"});
+    defer t.allocator.free(bad_backup);
+    try t.expectError(error.InvalidChannel, store.replaceFromBackupImport(&invalid_snap, bad_backup));
+
+    // exportJson must not recreate deleted parent directory or `.lock` when reporting DatabaseChanged.
+    const nested_dir = try dir.join(&.{"gone-dir"});
+    defer t.allocator.free(nested_dir);
+    const nested_path = try dir.join(&.{ "gone-dir", "settings.json" });
+    defer t.allocator.free(nested_path);
+    var opened2 = try storage.Store.openAndLoad(t.allocator, nested_path);
+    defer opened2.store.close();
+    defer opened2.snapshot.deinit();
+    try std.fs.cwd().deleteTree(nested_dir);
+    const export_dest = try dir.join(&.{"export-should-not-exist.json"});
+    defer t.allocator.free(export_dest);
+    try t.expectError(error.DatabaseChanged, opened2.store.exportJson(export_dest));
+    try t.expectError(error.FileNotFound, std.fs.cwd().access(nested_dir, .{}));
+    try t.expectError(error.FileNotFound, std.fs.cwd().access(export_dest, .{}));
+
+    // Save and backup-import paths must also reject externally deleted `data/` without recreating it or `.lock`.
+    var next_prefs = opened2.snapshot.data.preferences;
+    next_prefs.auto_mode = !next_prefs.auto_mode;
+    try t.expectError(error.DatabaseChanged, opened2.store.savePreferencesForSnapshot(&opened2.snapshot, next_prefs));
+    try t.expectError(error.FileNotFound, std.fs.cwd().access(nested_dir, .{}));
+    var valid_import = try storage.Snapshot.clone(t.allocator, .{});
+    defer valid_import.deinit();
+    const import_backup = try dir.join(&.{"import-backup-should-not-exist.json"});
+    defer t.allocator.free(import_backup);
+    try t.expectError(error.DatabaseChanged, opened2.store.replaceFromBackupImport(&valid_import, import_backup));
+    try t.expectError(error.FileNotFound, std.fs.cwd().access(nested_dir, .{}));
+    try t.expectError(error.FileNotFound, std.fs.cwd().access(import_backup, .{}));
 }
 
 test "V54 M4: ID validation, LockFileEx mutual exclusion, and normalized toExtendedWinPathW" {
@@ -479,4 +521,36 @@ test "V55 M1: exportJson normalizes missing backing file to DatabaseChanged and 
     try dir.tmp.dir.deleteFile("settings.json");
     try t.expectError(error.DatabaseChanged, opened.store.exportJson(nested_out));
     try t.expectError(error.FileNotFound, dir.tmp.dir.openDir("never_created", .{}));
+}
+
+test "Unicode-whitespace-only text is rejected uniformly (Option A) and empty Snapshot LibraryLease matches itself" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.join(&.{"settings.json"});
+    defer t.allocator.free(path);
+
+    var empty = storage.Snapshot.init();
+    defer empty.deinit();
+    const empty_lease = empty.acquireLease();
+    defer empty_lease.release();
+    try t.expect(empty_lease.matches(&empty));
+
+    var opened = try storage.Store.openAndLoad(t.allocator, path);
+    defer opened.store.close();
+    defer opened.snapshot.deinit();
+
+    // Full-width space only is rejected on both item and profile creation, while embedded full-width space is allowed.
+    try t.expectError(error.InvalidText, opened.store.applyItem(&opened.snapshot, "", .{
+        .add = .{ .name = "　", .text = "ok" },
+    }));
+    try t.expectError(error.InvalidText, opened.store.applyItem(&opened.snapshot, "", .{
+        .add = .{ .name = "ok", .text = "　\u{00a0} " },
+    }));
+    try t.expectError(error.InvalidText, opened.store.applyProfile(&opened.snapshot, .{
+        .add = .{ .name = "　", .channel = "" },
+    }));
+    _ = try opened.store.applyItem(&opened.snapshot, "", .{
+        .add = .{ .name = "あ　い", .text = "う　え" },
+    });
+    try t.expectEqual(@as(usize, 1), opened.snapshot.data.shared_items.len);
 }

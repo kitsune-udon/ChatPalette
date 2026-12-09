@@ -107,10 +107,10 @@ test "focused input publishes only the verified element and rejects failed ances
     var window = provider.window();
     const verifyFocused = struct {
         fn run(c: *uia_core.UiaCore, w: *uia_core.Window) !?uia_input.FocusedInput {
-            return switch (try uia_input.focusedInputObserved(c, w, null, null, null, null, std.heap.c_allocator, null)) {
+            return switch (try uia_input.focusedInputObserved(c, w, null, null, null, null, .{}, std.heap.c_allocator, null)) {
                 .matched => |found| blk: {
                     var owned = found;
-                    if (try uia_input.stillFocused(c, w, owned.element.get().?)) break :blk owned;
+                    if (try uia_input.stillFocused(c, w, owned.element.get().?, .{})) break :blk owned;
                     owned.deinit();
                     break :blk null;
                 },
@@ -163,13 +163,13 @@ test "scoped chat_focus validation stays within single cached focus COM round-tr
         .page = .{ .document = &outer_doc.element, .token = saved.token, .token_resolved = true, .saved_video = saved.video },
         .fg_loss_state = .wrong_window,
         .obs = &obs1,
+        .scratch = std.testing.allocator,
     };
-    const chat_opts: Worker.PageResolveOptions = .{
+    const chat_opts: main.OpSpec = .{
         .fg_loss_state = .wrong_window,
-        .check_existing_active = true,
         .reconfirm_new_video = false,
     };
-    try std.testing.expect(try worker.validateResolvedPage(std.testing.allocator, ctx, video, chat_opts, &reply));
+    try std.testing.expect(try worker.validateResolvedPage(ctx, video, chat_opts, &reply));
     try std.testing.expectEqual(@as(usize, 0), provider.state.get_focused_calls);
     try std.testing.expectEqual(@as(usize, 1), provider.state.get_focused_cached_calls);
     try std.testing.expectEqual(@as(usize, 0), provider.state.compare_calls);
@@ -183,7 +183,7 @@ test "scoped chat_focus validation stays within single cached focus COM round-tr
     defer obs2.deinit();
     var fallback_ctx = ctx;
     fallback_ctx.obs = &obs2;
-    try std.testing.expect(try worker.validateResolvedPage(std.testing.allocator, fallback_ctx, video, chat_opts, &fallback_reply));
+    try std.testing.expect(try worker.validateResolvedPage(fallback_ctx, video, chat_opts, &fallback_reply));
     try std.testing.expectEqual(@as(usize, 0), provider.state.get_focused_calls);
     try std.testing.expectEqual(@as(usize, 1), provider.state.get_focused_cached_calls);
     try std.testing.expectEqual(@as(usize, 0), provider.state.compare_calls);
@@ -465,7 +465,7 @@ test "V30-14B regressions: focusedInputObserved expected_document enforcement, f
     defer obs_mismatch.deinit();
     try t.expectEqual(
         uia_input.FocusedInputResult.document_changed,
-        try uia_input.focusedInputObserved(&client, &window, null, null, &doc_b.element, &obs_mismatch, t.allocator, null),
+        try uia_input.focusedInputObserved(&client, &window, null, null, &doc_b.element, &obs_mismatch, .{}, t.allocator, null),
     );
     obs_mismatch.deinit();
 
@@ -490,7 +490,7 @@ test "V30-14B regressions: focusedInputObserved expected_document enforcement, f
     defer sessions.deinit();
     const vid_a: uia_core.Video = "ZigTest0001".*;
     const vid_b: uia_core.Video = "ZigTest0002".*;
-    const tok_a = try sessions.insertPageSession(window.hwnd, &doc_a.element, vid_a, null);
+    const tok_a = sessions.insertPageSession(window.hwnd, &doc_a.element, vid_a);
     sessions.storeInput(provider.hwnd, tok_a, vid_a, &chat_a.element, .chat);
     sessions.setFocus(.{
         .hwnd = provider.hwnd,
@@ -554,7 +554,7 @@ test "V34 18B: comment input_cache O(1) hit, reaction_send_cached LegacyIAccessi
 
     // 1. First verifyContext on a YouTube comment box populates unified PageSession `.comment`,
     //    and `cachedChat` returns null so chat operations never confuse comment for chat.
-    const tok = try worker.sessions.insertPageSession(win_ref.hwnd, &doc.element, vid, null);
+    const tok = worker.sessions.insertPageSession(win_ref.hwnd, &doc.element, vid);
     provider.setFocusObservations(&comment_input, &comment_input);
     var first_obs: uia_chrome.RequestObservation = .{ .prefer_full_focused = true };
     defer first_obs.deinit();
@@ -565,11 +565,12 @@ test "V34 18B: comment input_cache O(1) hit, reaction_send_cached LegacyIAccessi
         .page = .{ .document = &doc.element, .token = tok, .token_resolved = true, .saved_video = vid },
         .fg_loss_state = .wrong_input,
         .obs = &first_obs,
+        .scratch = t.allocator,
     };
     const first_kind = try input_ops.verifyContext(.{
         .client = &worker.client,
         .sessions = &worker.sessions,
-    }, t.allocator, first_ctx, null, false, null, &first_reply);
+    }, first_ctx, null, false, null, &first_reply);
     try t.expectEqual(framing.State.ok, first_reply.state);
     try t.expectEqual(@as(?domain.youtube.InputKind, .comment), first_kind);
     const cached = worker.sessions.cachedInput(provider.hwnd, tok, vid, null) orelse return error.ExpectedCachedComment;
@@ -589,11 +590,12 @@ test "V34 18B: comment input_cache O(1) hit, reaction_send_cached LegacyIAccessi
         .page = .{ .document = &doc.element, .token = tok, .token_resolved = true, .saved_video = vid },
         .fg_loss_state = .wrong_input,
         .obs = &second_obs,
+        .scratch = t.allocator,
     };
     const second_kind = try input_ops.verifyContext(.{
         .client = &worker.client,
         .sessions = &worker.sessions,
-    }, t.allocator, second_ctx, null, false, null, &second_reply);
+    }, second_ctx, null, false, null, &second_reply);
     try t.expectEqual(framing.State.ok, second_reply.state);
     try t.expectEqual(@as(?domain.youtube.InputKind, .comment), second_kind);
 
@@ -677,30 +679,30 @@ test "V35 19C: focused_only waits on transient top-level focus and inspectInput 
     provider.setFocusObservations(&span_child, &span_child);
     var obs_child: uia_chrome.RequestObservation = .{};
     defer obs_child.deinit();
-    var child_res = try uia_input.focusedInputObserved(&client, &window, &chat_input.element, null, &doc.element, &obs_child, t.allocator, null);
+    var child_res = try uia_input.focusedInputObserved(&client, &window, &chat_input.element, null, &doc.element, &obs_child, .{}, t.allocator, null);
     try t.expect(child_res == .matched);
     defer if (child_res == .matched) child_res.matched.deinit();
     try t.expectEqual(domain.youtube.InputKind.chat, child_res.matched.kind);
     try t.expectEqual(&chat_input.element, child_res.matched.element.get().?);
-    try t.expect(try uia_input.stillFocused(&client, &window, &chat_input.element));
+    try t.expect(try uia_input.stillFocused(&client, &window, &chat_input.element, .{}));
 
     // If the editable `#input` host becomes read-only, `stillFocused` fails closed for the child too.
     chat_input.editable = false;
-    try t.expect(!try uia_input.stillFocused(&client, &window, &chat_input.element));
+    try t.expect(!try uia_input.stillFocused(&client, &window, &chat_input.element, .{}));
     chat_input.editable = true;
 
     // 4. Child inside a rejected `#search` box is fail-closed.
     provider.setFocusObservations(&search_child, &search_child);
     var obs_search: uia_chrome.RequestObservation = .{};
     defer obs_search.deinit();
-    const search_res = try uia_input.focusedInputObserved(&client, &window, null, null, &doc.element, &obs_search, t.allocator, null);
+    const search_res = try uia_input.focusedInputObserved(&client, &window, null, null, &doc.element, &obs_search, .{}, t.allocator, null);
     try t.expect(search_res == .wrong_input);
 
     // 5. Child nested deeper than `max_editable_host_ascent` (5 levels below `#input`) is rejected.
     provider.setFocusObservations(&d5_too_deep, &d5_too_deep);
     var obs_deep: uia_chrome.RequestObservation = .{};
     defer obs_deep.deinit();
-    const deep_res = try uia_input.focusedInputObserved(&client, &window, null, null, &doc.element, &obs_deep, t.allocator, null);
+    const deep_res = try uia_input.focusedInputObserved(&client, &window, null, null, &doc.element, &obs_deep, .{}, t.allocator, null);
     try t.expect(deep_res == .wrong_input);
 
     // 6. V36 20B-1: Child HWND `Pane` (`Chrome_RenderWidgetHostHWND`) is treated as transient focus host

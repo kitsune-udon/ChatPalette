@@ -12,7 +12,6 @@ pub const Item = types.Item;
 pub const OwnedId = types.OwnedId;
 pub const findItemId = types.findItemId;
 pub const findItemSlot = types.findItemSlot;
-pub const itemsEqlShallow = types.itemsEqlShallow;
 pub const Profile = types.Profile;
 pub const Preferences = types.Preferences;
 pub const Registration = types.Registration;
@@ -135,10 +134,6 @@ pub const Store = struct {
 
         var selected_idx: ?usize = null;
         var next_budget = snapshot.budget;
-        const reuse_strings = switch (cmd) {
-            .up, .down, .move => true,
-            else => false,
-        };
         switch (cmd) {
             .add => |values| {
                 if (snapshot.data.totalItems() >= types.max_items) return error.TooManyItems;
@@ -227,10 +222,7 @@ pub const Store = struct {
         defer lock.release();
         const next_version = self.next_version + 1;
         const next_profiles = if (profiles_mut) |p| p else snapshot.data.profiles;
-        var next_snap = if (reuse_strings)
-            try snapshot.withLibraryReuseStrings(self.allocator, next_profiles, shared, next_version)
-        else
-            try snapshot.withLibrary(self.allocator, next_profiles, shared, null, next_budget, next_version, false);
+        var next_snap = try snapshot.withLibrary(self.allocator, next_profiles, shared, null, next_budget, next_version, false);
         errdefer next_snap.deinit();
         try self.writeAndSwapLocked(snapshot, &next_snap, next_version);
         const out_idx = selected_idx orelse return .{};
@@ -276,11 +268,14 @@ pub const Store = struct {
         const lock = try self.acquireCheckedLock();
         defer lock.release();
         const next_version = self.next_version + 1;
-        var next_snap = try snapshot.withLibraryReuseStrings(
+        var next_snap = try snapshot.withLibrary(
             self.allocator,
             if (profiles_mut) |p| p else snapshot.data.profiles,
             shared,
+            null,
+            snapshot.budget,
             next_version,
+            false,
         );
         errdefer next_snap.deinit();
         try self.writeAndSwapLocked(snapshot, &next_snap, next_version);
@@ -371,21 +366,23 @@ pub const Store = struct {
         defer scratch.deinit();
         const tmp = scratch.allocator();
 
+        var budget: domain.reaction.BudgetTracker = .{};
+        defer budget.deinit(tmp);
+        try budget.add(tmp, parsed.browser, parsed_size);
+
         var regs: std.ArrayList(Registration) = .empty;
         try regs.ensureTotalCapacity(tmp, snapshot.data.registrations.len + 1);
-        var total_bytes: usize = parsed_size;
         var replaced = false;
         for (snapshot.data.registrations) |existing| {
             if (std.mem.eql(u8, existing.browser, parsed.browser)) {
                 regs.appendAssumeCapacity(parsed);
                 replaced = true;
             } else {
-                total_bytes += domain.reaction.encodedRegistrationSize(existing);
+                try budget.add(tmp, existing.browser, domain.reaction.encodedRegistrationSize(existing));
                 regs.appendAssumeCapacity(existing);
             }
         }
         if (!replaced) regs.appendAssumeCapacity(parsed);
-        if (total_bytes > domain.reaction.max_registrations_bytes) return error.RegistrationsTooLarge;
 
         const lock = try self.acquireCheckedLock();
         defer lock.release();
@@ -396,33 +393,56 @@ pub const Store = struct {
         self.registration_revision +%= 1;
     }
 
-    /// Exports the verified on-disk settings JSON as exact raw bytes in a single 64 KiB streaming pass
-    /// without redundant parse + re-encode.
+    /// Exports the verified on-disk settings JSON as exact raw bytes without creating missing
+    /// parent directories or lock files when the backing directory was externally removed.
     pub fn exportJson(self: *Store, dest_path: []const u8) !void {
         if (!self.usable) return error.StoreClosed;
-        const lock = try codec.FileLock.acquire(self.allocator, self.path);
+        const lock = codec.FileLock.acquireExisting(self.allocator, self.path) catch |err| switch (err) {
+            error.FileNotFound => return error.DatabaseChanged,
+            else => return err,
+        };
         defer lock.release();
         _ = try codec.copyFileAtomicExclusive(self.allocator, self.path, dest_path, self.last_disk);
     }
 
     pub fn replaceFromBackupImport(self: *Store, imported: *Snapshot, backup_path: []const u8) !Snapshot {
         if (!self.usable) return error.StoreClosed;
-        const lock = try codec.FileLock.acquire(self.allocator, self.path);
+        var val_scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer val_scratch.deinit();
+        const validated_budget = try validator.validate(val_scratch.allocator(), imported.data);
+
+        const lock = try self.acquireExistingOrNewLock();
         defer lock.release();
 
         // Stream-copy existing settings to backup while verifying exact on-disk SHA-256 under the lock.
         _ = try codec.copyFileAtomicExclusive(self.allocator, self.path, backup_path, self.last_disk);
+        errdefer codec.deleteFileBestEffort(self.allocator, backup_path);
 
+        // Commit on disk BEFORE mutating `imported` so failure leaves caller's snapshot intact
+        // and cleans up the orphaned backup.
+        try self.writeJsonAndTrack(imported.data);
         const next_version = self.next_version + 1;
-        var out = Snapshot.init();
+        self.next_version = next_version;
+        imported.budget = validated_budget;
         imported.setUniformVersion(next_version);
-        try self.writeAndSwapLocked(&out, imported, next_version);
+        const out = imported.*;
+        imported.* = .{};
         self.registration_revision +%= 1;
         return out;
     }
 
+    fn acquireExistingOrNewLock(self: *const Store) !codec.FileLock {
+        if (self.last_disk != null) {
+            return codec.FileLock.acquireExisting(self.allocator, self.path) catch |err| switch (err) {
+                error.FileNotFound => return error.DatabaseChanged,
+                else => return err,
+            };
+        }
+        return codec.FileLock.acquire(self.allocator, self.path);
+    }
+
     fn acquireCheckedLock(self: *const Store) !codec.FileLock {
-        const lock = try codec.FileLock.acquire(self.allocator, self.path);
+        const lock = try self.acquireExistingOrNewLock();
         errdefer lock.release();
         try self.checkDiskUnchanged();
         return lock;
@@ -480,13 +500,11 @@ fn generateId(allocator: Allocator, data: Data, for_profile: bool) ![]const u8 {
     while (true) {
         std.crypto.random.bytes(&random);
         const encoded = std.fmt.bytesToHex(random, .lower);
-        const candidate = try allocator.dupe(u8, &encoded);
         const exists = if (for_profile)
-            data.findProfile(candidate) != null
+            data.findProfile(&encoded) != null
         else
-            itemIdExists(data, candidate);
-        if (!exists) return candidate;
-        allocator.free(candidate);
+            itemIdExists(data, &encoded);
+        if (!exists) return allocator.dupe(u8, &encoded);
     }
 }
 

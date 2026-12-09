@@ -166,12 +166,13 @@ pub const Hook = struct {
     }
 
     pub fn reconcilePhysicalModifiers(self: *Hook) void {
-        if (!self.tracks_physical_modifiers or self.isInputSending()) return;
+        if (!self.tracks_physical_modifiers) return;
         self.tracker.reconcileReleased(struct {
             fn isDown(vk: u8) bool {
                 return down(vk);
             }
         }.isDown);
+        if (self.isInputSending()) return;
         const reconciled = keys.maskFromAsyncKeyState();
         if (reconciled != self.physical_modifiers) {
             self.physical_modifiers = reconciled;
@@ -190,9 +191,12 @@ pub const Hook = struct {
 
     pub fn resyncPhysicalModifiers(self: *Hook) void {
         self.tracker.clearCaptured();
-        if (!self.tracks_physical_modifiers) return;
-        self.physical_modifiers = keys.maskFromAsyncKeyState();
-        if (self.shared_state) |handle| handle.state.writeModifiers(self.physical_modifiers);
+        if (!self.tracks_physical_modifiers or self.isInputSending()) return;
+        const next = keys.maskFromAsyncKeyState();
+        if (next != self.physical_modifiers) {
+            self.physical_modifiers = next;
+            if (self.shared_state) |handle| handle.state.writeModifiers(next);
+        }
     }
 
     fn initAuxiliaryTracking(self: *Hook) !void {
@@ -212,7 +216,7 @@ pub const Hook = struct {
                 foregroundEventCallback,
                 0,
                 0,
-                win.WINEVENT_OUTOFCONTEXT | win.WINEVENT_SKIPOWNPROCESS,
+                win.WINEVENT_OUTOFCONTEXT,
             );
         }
         if (win.GetForegroundWindow()) |fg| _ = browser(fg);
@@ -297,12 +301,12 @@ fn keyboardEvent(code: c_int, message: win.WPARAM, data: win.LPARAM) callconv(.w
                 const released = message == win.WM_KEYUP or message == win.WM_SYSKEYUP;
                 const mod_bit = keys.modifierBitForVk(vk);
                 if (mod_bit != 0) {
-                    if (released) {
-                        hook.physical_modifiers &= ~mod_bit;
-                    } else {
-                        hook.physical_modifiers |= mod_bit;
+                    const prev = hook.physical_modifiers;
+                    const next = if (released) prev & ~mod_bit else prev | mod_bit;
+                    if (next != prev) {
+                        hook.physical_modifiers = next;
+                        if (hook.shared_state) |handle| handle.state.writeModifiers(next);
                     }
-                    if (hook.shared_state) |handle| handle.state.writeModifiers(hook.physical_modifiers);
                     return win.CallNextHookEx(null, code, message, data);
                 }
                 if (!released) {
@@ -310,18 +314,22 @@ fn keyboardEvent(code: c_int, message: win.WPARAM, data: win.LPARAM) callconv(.w
                     if (!hook.tracker.isBoundVk(vk)) return win.CallNextHookEx(null, code, message, data);
                     // Domain invariant: every bound shortcut except Esc requires Ctrl.
                     // `reconcileReleasedModifiers` only clears stuck bits, so skip its `GetAsyncKeyState`
-                    // syscalls when physical Ctrl is already 0 during normal typing.
+                    // syscalls when physical Ctrl is already 0 during normal typing or on bare Esc.
                     if (vk != win.VK_ESCAPE and hook.tracks_physical_modifiers and
                         (hook.physical_modifiers & (keys.mod_bit_lcontrol | keys.mod_bit_rcontrol)) == 0)
                     {
                         return win.CallNextHookEx(null, code, message, data);
                     }
-                    // Self-heal any missed modifier key-ups (UAC / Win+L) before matching while no SendInput runs.
-                    hook.reconcileReleasedModifiers();
-                    const mask = if (hook.tracks_physical_modifiers)
-                        shortcutMaskFromPhysical(hook.physical_modifiers)
-                    else
-                        modifierMask(down(core.VK_CONTROL));
+                    const mask = if (vk == win.VK_ESCAPE and hook.tracks_physical_modifiers and hook.physical_modifiers == 0)
+                        @as(u8, 0)
+                    else blk_mask: {
+                        // Self-heal any missed modifier key-ups (UAC / Win+L) before matching while no SendInput runs.
+                        hook.reconcileReleasedModifiers();
+                        break :blk_mask if (hook.tracks_physical_modifiers)
+                            shortcutMaskFromPhysical(hook.physical_modifiers)
+                        else
+                            modifierMask(down(core.VK_CONTROL));
+                    };
                     const ctrl_down = (mask & shortcuts.ctrl) != 0;
                     if (vk != win.VK_ESCAPE and !ctrl_down) return win.CallNextHookEx(null, code, message, data);
                     const matched_action: shortcuts.Action = for (hook.tracker.bindings, 0..) |binding, i| {
@@ -357,7 +365,7 @@ const BrowserCacheEntry = struct {
     result: ?[]const u8 = null,
 };
 
-pub const browser_cache_slots: usize = 8;
+pub const browser_cache_slots: usize = 16;
 
 const BrowserLruCache = struct {
     const capacity = browser_cache_slots;
@@ -424,26 +432,26 @@ pub fn browser(window: win.HWND) ?[]const u8 {
 test "browser LRU cache promotes hits, evicts oldest on overflow, and invalidates PID changes" {
     const t = std.testing;
     var cache: BrowserLruCache = .{};
-    for (1..9) |i| {
+    for (1..browser_cache_slots + 1) |i| {
         const hwnd: win.HWND = @ptrFromInt(i * 16);
         cache.put(hwnd, @intCast(100 + i), if (i % 2 == 0) "brave" else null);
     }
-    try t.expectEqual(@as(usize, 8), cache.count);
+    try t.expectEqual(browser_cache_slots, cache.count);
     // Touch slot 1 (oldest) so slot 2 becomes LRU.
     const h1: win.HWND = @ptrFromInt(16);
     const h2: win.HWND = @ptrFromInt(32);
     try t.expectEqual(@as(?[]const u8, null), cache.lookup(h1, 101).?);
-    // Inserting a 9th window evicts h2 (LRU) while keeping promoted h1.
-    const h9: win.HWND = @ptrFromInt(144);
-    cache.put(h9, 109, "chrome");
+    // Inserting one more window evicts h2 (LRU) while keeping promoted h1.
+    const h_extra: win.HWND = @ptrFromInt((browser_cache_slots + 1) * 16);
+    cache.put(h_extra, @intCast(100 + browser_cache_slots + 1), "chrome");
     try t.expect(cache.lookup(h2, 102) == null);
     try t.expect(cache.lookup(h1, 101) != null);
-    try t.expectEqualStrings("chrome", cache.lookup(h9, 109).?.?);
+    try t.expectEqualStrings("chrome", cache.lookup(h_extra, @intCast(100 + browser_cache_slots + 1)).?.?);
     // PID mismatch misses and replacement overwrites old entry for same HWND.
-    try t.expect(cache.lookup(h9, 999) == null);
-    cache.put(h9, 999, "firefox");
-    try t.expectEqualStrings("firefox", cache.lookup(h9, 999).?.?);
-    try t.expectEqual(@as(usize, 8), cache.count);
+    try t.expect(cache.lookup(h_extra, 999) == null);
+    cache.put(h_extra, 999, "firefox");
+    try t.expectEqualStrings("firefox", cache.lookup(h_extra, 999).?.?);
+    try t.expectEqual(browser_cache_slots, cache.count);
 }
 
 test "V35 19A/19B: PaletteHotkey modifier mapping, suspend/resume, and physical modifier bitmask conversion" {

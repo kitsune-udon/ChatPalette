@@ -43,7 +43,21 @@ const CollectionFailure = struct {
     cause: []const u8,
     operation: ?CollectionOperation = null,
 };
-const CollectionFailures = std.ArrayList(CollectionFailure);
+const CollectionFailures = struct {
+    items: [16]CollectionFailure = undefined,
+    len: usize = 0,
+
+    fn append(self: *CollectionFailures, entry: CollectionFailure) void {
+        if (self.len < self.items.len) {
+            self.items[self.len] = entry;
+            self.len += 1;
+        }
+    }
+
+    fn slice(self: *const CollectionFailures) []const CollectionFailure {
+        return self.items[0..self.len];
+    }
+};
 
 const Report = struct {
     passed: bool = false,
@@ -159,17 +173,17 @@ fn requirePassed(report: Report, pins: Pins) !void {
     _ = try digestArgument(&(report.executable_sha256 orelse return error.SandboxPackageTestsFailed));
 }
 
-fn noteCollectionFailure(alloc: Allocator, failures: *CollectionFailures, member: []const u8, operation: CollectionOperation, err: anyerror) void {
-    failures.append(alloc, .{ .member = member, .operation = operation, .cause = @errorName(err) }) catch {};
+fn noteCollectionFailure(failures: *CollectionFailures, member: []const u8, operation: CollectionOperation, err: anyerror) void {
+    failures.append(.{ .member = member, .operation = operation, .cause = @errorName(err) });
 }
 
 fn collectFile(alloc: Allocator, source: std.fs.Dir, output: std.fs.Dir, name: []const u8, member: []const u8, failures: *CollectionFailures) ?[]const u8 {
     const text = source.readFileAlloc(alloc, name, max_report_bytes) catch |err| {
-        noteCollectionFailure(alloc, failures, member, .read_file, err);
+        noteCollectionFailure(failures, member, .read_file, err);
         return null;
     };
     files.writeNew(output, name, text) catch |err| {
-        noteCollectionFailure(alloc, failures, member, .write_file, err);
+        noteCollectionFailure(failures, member, .write_file, err);
         return null;
     };
     return text;
@@ -181,7 +195,6 @@ const Evidence = struct {
 };
 
 fn openCollectionPair(
-    alloc: Allocator,
     src_parent: std.fs.Dir,
     src_name: []const u8,
     dst_parent: std.fs.Dir,
@@ -191,28 +204,30 @@ fn openCollectionPair(
     failures: *CollectionFailures,
 ) ?struct { src: std.fs.Dir, dst: std.fs.Dir } {
     var src = src_parent.openDir(src_name, .{ .no_follow = true }) catch |err| {
-        if (err != error.FileNotFound or expect_source) noteCollectionFailure(alloc, failures, member, .open_source, err);
+        if (err != error.FileNotFound or expect_source) noteCollectionFailure(failures, member, .open_source, err);
         return null;
     };
-    errdefer src.close();
+    var keep_src = false;
+    defer if (!keep_src) src.close();
     dst_parent.makeDir(dst_name) catch |err| {
-        noteCollectionFailure(alloc, failures, member, .create_destination, err);
+        noteCollectionFailure(failures, member, .create_destination, err);
         return null;
     };
     const dst = dst_parent.openDir(dst_name, .{ .no_follow = true }) catch |err| {
-        noteCollectionFailure(alloc, failures, member, .open_destination, err);
+        noteCollectionFailure(failures, member, .open_destination, err);
         return null;
     };
+    keep_src = true;
     return .{ .src = src, .dst = dst };
 }
 
 fn harvest(alloc: Allocator, work_path: []const u8, output: std.fs.Dir, expect_output: bool, failures: *CollectionFailures) Evidence {
     var evidence: Evidence = .{};
-    var root = openCollectionPair(alloc, std.fs.cwd(), work_path, output, "clean-install", "clean-install", expect_output, failures) orelse return evidence;
+    var root = openCollectionPair(std.fs.cwd(), work_path, output, "clean-install", "clean-install", expect_output, failures) orelse return evidence;
     defer root.src.close();
     defer root.dst.close();
     evidence.install = collectFile(alloc, root.src, root.dst, "result.json", "clean-install/result.json", failures);
-    var sub = openCollectionPair(alloc, root.src, "scenario", root.dst, "scenario", "clean-install/scenario", true, failures) orelse return evidence;
+    var sub = openCollectionPair(root.src, "scenario", root.dst, "scenario", "clean-install/scenario", true, failures) orelse return evidence;
     defer sub.src.close();
     defer sub.dst.close();
     evidence.scenario = collectFile(alloc, sub.src, sub.dst, "result.json", "clean-install/scenario/result.json", failures);
@@ -239,7 +254,7 @@ fn rememberChild(report: *Report, observed: process.Observation) void {
 
 fn runGuest(alloc: Allocator, mapped_input: []const u8, mapped_output: []const u8, output: std.fs.Dir, report: *Report) !void {
     report.failure_stage = .prepare;
-    var failures: CollectionFailures = .empty;
+    var failures: CollectionFailures = .{};
     const input_path = try std.fs.cwd().realpathAlloc(alloc, mapped_input);
     const loaded_manifest = try sandbox_guest.readSealedGuestPins(Pins, alloc, input_path, manifest_name, 4096);
     defer loaded_manifest.sealed.close();
@@ -278,7 +293,7 @@ fn runGuest(alloc: Allocator, mapped_input: []const u8, mapped_output: []const u
     const observed = process.observe(alloc, &.{ core.runner.path, core.app.path, &pins.archive_sha256, install_output }, work_path, output, guest_timeout_ms, .canonical);
     rememberChild(report, observed);
     const evidence = harvest(alloc, install_output, output, report.failure == null, &failures);
-    report.collection_failures = failures.items;
+    report.collection_failures = try alloc.dupe(CollectionFailure, failures.slice());
     if (evidence.install) |text| report.clean_install_report_sha256 = files.hex(files.digest(text));
     if (evidence.scenario) |text| report.scenario_report_sha256 = files.hex(files.digest(text));
     if (report.failure != null) return;
@@ -461,13 +476,13 @@ test "package collection records every failed member and still recovers later fi
         .result = .{ .exit_code = 17, .timed_out = false, .elapsed_ms = 12, .stderr_bytes = 0 },
         .cleanup_failure = error.CouldNotTerminateTestJob,
     });
-    var failures = try CollectionFailures.initCapacity(alloc, 2 + scenario_logs.len);
+    var failures: CollectionFailures = .{};
     const evidence = harvest(alloc, path, published, false, &failures);
     try std.testing.expectEqual(@as(?FailureStage, .execute), report.failure_stage);
     try std.testing.expectEqualStrings("SandboxPackageHarnessFailed", report.failure.?);
     try std.testing.expectEqualStrings("CouldNotTerminateTestJob", report.cleanup_failure.?);
-    try std.testing.expectEqual(@as(usize, 2), failures.items.len);
-    for (failures.items, [_][]const u8{ "clean-install/scenario/stdout.txt", "clean-install/scenario/stderr.txt" }) |failure, member| {
+    try std.testing.expectEqual(@as(usize, 2), failures.slice().len);
+    for (failures.slice(), [_][]const u8{ "clean-install/scenario/stdout.txt", "clean-install/scenario/stderr.txt" }) |failure, member| {
         try std.testing.expectEqualStrings(member, failure.member);
         try std.testing.expectEqualStrings("FileTooBig", failure.cause);
         try std.testing.expectEqual(@as(?CollectionOperation, .read_file), failure.operation);
@@ -476,4 +491,39 @@ test "package collection records every failed member and still recovers later fi
     try std.testing.expect(!report.passed);
     try std.testing.expectEqualStrings("install report", evidence.install.?);
     try std.testing.expectEqualStrings("scenario report", evidence.scenario.?);
+
+    // Regression: openCollectionPair closes `src` when destination creation collides (no handle leak).
+    var collision_failures: CollectionFailures = .{};
+    try std.testing.expect(openCollectionPair(std.fs.cwd(), path, published, "clean-install", "clean-install", true, &collision_failures) == null);
+    try std.testing.expectEqual(@as(usize, 1), collision_failures.slice().len);
+    try std.testing.expectEqual(@as(?CollectionOperation, .create_destination), collision_failures.slice()[0].operation);
+}
+
+test "package collection failures survive past stack frame and serialize cleanly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.makeDir("published");
+    var published = try temporary.dir.openDir("published", .{});
+    defer published.close();
+    const missing = try temporary.dir.realpathAlloc(alloc, ".");
+    const missing_src = try std.fs.path.join(alloc, &.{ missing, "missing-clean-install" });
+
+    var report: Report = .{};
+    const Helper = struct {
+        fn collectInto(a: Allocator, src: []const u8, dst: std.fs.Dir, out: *Report) !void {
+            var local_failures: CollectionFailures = .{};
+            _ = harvest(a, src, dst, true, &local_failures);
+            out.collection_failures = try a.dupe(CollectionFailure, local_failures.slice());
+        }
+    };
+    try Helper.collectInto(alloc, missing_src, published, &report);
+    // Clobber stack before serializing to catch any dangling slice into `Helper.collectInto`.
+    var stack_clobber: [1024]u8 = @splat(0xAA);
+    std.mem.doNotOptimizeAway(&stack_clobber);
+    const json = try std.json.Stringify.valueAlloc(alloc, report, .{});
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"member\":\"clean-install\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"cause\":\"FileNotFound\"") != null);
 }

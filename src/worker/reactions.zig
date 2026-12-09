@@ -1,6 +1,7 @@
 //! Worker reaction registry, button-group lookup, and point-targeted registration capture.
 const std = @import("std");
 const builtin = @import("builtin");
+const spec_constants = @import("spec_constants");
 const domain = @import("domain");
 const reaction_domain = domain.reaction;
 const protocol = @import("protocol.zig");
@@ -140,8 +141,6 @@ pub const Registry = struct {
     }
 
     /// Resolves and caches reaction buttons inside the unified `PageSession` when `page_token` is present.
-    /// When `page_token == null` (e.g. 1-RTT `reaction_send(bind)`), searches under `page_doc` and returns
-    /// the freshly-found group in `Lookup.group` so `commitPageBinding` attaches it to the new `PageSession`.
     /// When `target_index` is specified (`reaction_send`), validates/refreshes only that single target element on cache hit.
     pub fn findWithToken(
         self: *Registry,
@@ -156,7 +155,7 @@ pub const Registry = struct {
         target_index: ?usize,
         exec_token: protocol.ExecutionToken,
     ) !Lookup {
-        if (exec_token.isAborted()) return error.InputCancelled;
+        try exec_token.checkAbort();
         const check_belongs = page_doc == null;
         const cache = try core.cacheFor(if (target_index != null) .reaction_send else .reaction);
 
@@ -202,7 +201,7 @@ pub const Registry = struct {
         cache: *sdk.IUIAutomationCacheRequest,
         exec_token: protocol.ExecutionToken,
     ) !Lookup {
-        if (exec_token.isAborted()) return error.InputCancelled;
+        try exec_token.checkAbort();
         var resolved = try self.getCondition(core, profile);
         defer resolved.deinit();
         const found = try lookup(allocator, core, resolved.condition, cache, window, profile.tokens, page_doc, exec_token);
@@ -220,8 +219,8 @@ pub const Registry = struct {
             }
             if (target_index) |index| {
                 const target_clone = owned_group[index].clone();
-                // Return the full group in `group` so caller (`reaction_send(bind)`) can attach it to the new `PageSession`.
-                return .{ .group = owned_group, .target_element = target_clone, .cached = false };
+                deinitGroup(&owned_group);
+                return .{ .target_element = target_clone, .cached = false };
             }
             return .{ .group = owned_group, .cached = false };
         }
@@ -237,18 +236,9 @@ pub fn windowBrowserName(allocator: std.mem.Allocator, window: *uia_core.Window)
     const pid = win.windowProcessId(window.hwnd);
     if (pid == 0) return error.WindowUnavailable;
     if (window.cachedBrowser(pid)) |cached| return cached;
-    var buf: [64]u8 = undefined;
+    var buf: [spec_constants.max_browser_name_bytes]u8 = undefined;
     const resolved = try win.queryProcessBrowserBuf(allocator, pid, &buf);
     return window.storeBrowser(pid, resolved);
-}
-
-pub fn readToken(allocator: std.mem.Allocator, element: *win.Element) !Token {
-    return .{
-        .name = try win.string(allocator, "get_CachedName", element),
-        .id = try win.string(allocator, "get_CachedAutomationId", element),
-        .class = try win.string(allocator, "get_CachedClassName", element),
-        .type = try win.get(i32, "get_CachedControlType", element, .{}),
-    };
 }
 
 /// Short-circuiting token comparison: checks cheap ControlType first, then decodes BSTRs
@@ -355,7 +345,7 @@ fn buildTokensCondition(core: *uia_core.UiaCore, tokens: [token_count]Token) !wi
 }
 
 fn lookup(allocator: std.mem.Allocator, core: *uia_core.UiaCore, condition: *win.Condition, cache: *sdk.IUIAutomationCacheRequest, window: *uia_core.Window, tokens: [token_count]Token, page: ?*win.Element, exec_token: protocol.ExecutionToken) !?Group {
-    if (exec_token.isAborted()) return error.InputCancelled;
+    try exec_token.checkAbort();
     var root_scope = try core.resolveRoot(page, window.hwnd);
     defer root_scope.deinit();
     var iter = try uia_core.ElementArrayIter.init(root_scope.element, sdk.TreeScope_Descendants, condition, cache);
@@ -371,12 +361,10 @@ fn lookup(allocator: std.mem.Allocator, core: *uia_core.UiaCore, condition: *win
     defer row_arena.deinit();
     const row_temp = row_arena.allocator();
     var identities = [_]std.ArrayList([]const i32){.empty} ** token_count;
-    var iter_idx: usize = 0;
     while (try iter.next()) |owned_el| {
         var element_ptr = owned_el;
         defer element_ptr.deinit();
-        if (exec_token.isAbortedThrottled(iter_idx)) return error.InputCancelled;
-        iter_idx += 1;
+        try exec_token.checkAbort();
         _ = row_arena.reset(.retain_capacity);
         const element = element_ptr.get().?;
         // Check cheap cached booleans, ControlType, and Name before decoding AutomationId/ClassName BSTRs.
@@ -441,20 +429,9 @@ fn lookup(allocator: std.mem.Allocator, core: *uia_core.UiaCore, condition: *win
 
 pub const CaptureRecord = struct { token: Token, element: win.ComPtr(win.Element) };
 
-fn checkCaptureExec(exec: protocol.ExecutionToken) error{ CaptureCancelled, CaptureTimedOut }!void {
-    return switch (exec.status()) {
-        .continued => {},
-        .cancelled => error.CaptureCancelled,
-        .timed_out => error.CaptureTimedOut,
-    };
-}
-
-fn imageBelongsToButton(core: *uia_core.UiaCore, image: *win.Element, button: *win.Element) !bool {
+fn imageBelongsToButton(core: *uia_core.UiaCore, image: *win.Element, button: *win.Element, exec: protocol.ExecutionToken) !bool {
     const cache = try core.cacheFor(.nav);
-    var first_parent = try win.objectOrNull(win.Element, "GetParentElementBuildCache", core.raw.get().?, .{ image, cache });
-    defer first_parent.deinit();
-    const start = first_parent.get() orelse return false;
-    var walk = uia_core.AncestorWalker.init(core.raw.get().?, cache, start, 7);
+    var walk = try uia_core.AncestorWalker.initParent(core.raw.get().?, cache, image, 7, exec);
     defer walk.deinit();
     while (walk.node()) |element| {
         if (try core.sameOrStale(element, button) == .equal) return true;
@@ -464,7 +441,7 @@ fn imageBelongsToButton(core: *uia_core.UiaCore, image: *win.Element, button: *w
     return false;
 }
 
-pub fn matchingButton(core: *uia_core.UiaCore, candidates: []const CaptureRecord, first: usize, second: usize, reaction_kind: usize) !?usize {
+fn matchingButton(core: *uia_core.UiaCore, candidates: []const CaptureRecord, first: usize, second: usize, reaction_kind: usize, exec: protocol.ExecutionToken) !?usize {
     const button, const image = if (candidates[first].token.type == sdk.UIA_ButtonControlTypeId)
         .{ first, second }
     else
@@ -476,7 +453,7 @@ pub fn matchingButton(core: *uia_core.UiaCore, candidates: []const CaptureRecord
             return null;
     }
     // Some providers expose an invokable image with the same label inside its button.
-    const belongs = imageBelongsToButton(core, candidates[image].element.get().?, candidates[button].element.get().?) catch |err| {
+    const belongs = imageBelongsToButton(core, candidates[image].element.get().?, candidates[button].element.get().?, exec) catch |err| {
         if (!win.isTransientElementError(err)) return err;
         return null;
     };
@@ -494,23 +471,39 @@ pub fn captureWithResources(
     page: ?*win.Element,
     exec: protocol.ExecutionToken,
 ) !?[token_count]Token {
-    try checkCaptureExec(exec);
+    try exec.checkAbort();
     const nav_cache = try core.cacheFor(.nav);
-    var current = try win.objectOrNull(win.Element, "ElementFromPointBuildCache", core.automation.get().?, .{ point, nav_cache });
+    var current = win.objectOrNull(win.Element, "ElementFromPointBuildCache", core.automation.get().?, .{ point, nav_cache }) catch |err| {
+        if (win.isTransientElementError(err)) return null;
+        return err;
+    };
     defer current.deinit();
     if (current.get() == null) return error.WrongWindow;
     if (page) |doc| {
-        if (!try uia_chrome.inDocumentCached(core, window, current.get().?, doc)) return error.WrongWindow;
-    } else if (!try window.belongs(current.get().?)) {
-        return error.WrongWindow;
+        const in_doc = uia_chrome.inDocumentCached(core, window, current.get().?, doc, exec) catch |err| {
+            if (win.isTransientElementError(err)) return null;
+            return err;
+        };
+        if (!in_doc) return error.WrongWindow;
+    } else {
+        const belongs = window.belongs(current.get().?) catch |err| {
+            if (win.isTransientElementError(err)) return null;
+            return err;
+        };
+        if (!belongs) return error.WrongWindow;
     }
-    var tier_arena = std.heap.ArenaAllocator.init(allocator);
+    var tier_stack = std.heap.stackFallback(2048, allocator);
+    var tier_arena = std.heap.ArenaAllocator.init(tier_stack.get());
     defer tier_arena.deinit();
-    var walk = uia_core.AncestorWalker.init(core.control.get().?, nav_cache, current.get().?, 7);
+    var row_stack = std.heap.stackFallback(1024, allocator);
+    var row_arena = std.heap.ArenaAllocator.init(row_stack.get());
+    defer row_arena.deinit();
+    const row_temp = row_arena.allocator();
+    var walk = uia_core.AncestorWalker.init(core.control.get().?, nav_cache, current.get().?, 7, exec);
     defer walk.deinit();
     while (walk.node()) |element| {
         const depth = walk.depth;
-        try checkCaptureExec(exec);
+        try exec.checkAbort();
         _ = tier_arena.reset(.retain_capacity);
         const tier_temp = tier_arena.allocator();
         const at_doc_boundary = if (page) |doc| blk_doc: {
@@ -522,11 +515,20 @@ pub fn captureWithResources(
             break :blk_doc ctrl_type == sdk.UIA_DocumentControlTypeId and
                 try core.sameOrStale(element, doc) == .equal;
         } else blk_win: {
-            if (depth > 0 and !try window.belongs(element)) break;
+            if (depth > 0) {
+                const belongs = window.belongs(element) catch |err| {
+                    if (win.isTransientElementError(err)) break;
+                    return err;
+                };
+                if (!belongs) break;
+            }
             break :blk_win false;
         };
         const scope: sdk.TreeScope = if (depth == 0) sdk.TreeScope_Subtree else sdk.TreeScope_Descendants;
-        var iter = try uia_core.ElementArrayIter.init(element, scope, condition, cache);
+        var iter = uia_core.ElementArrayIter.init(element, scope, condition, cache) catch |err| {
+            if (win.isTransientElementError(err)) break;
+            return err;
+        };
         defer iter.deinit();
         var candidates: [token_count * 2]CaptureRecord = undefined;
         var candidate_len: usize = 0;
@@ -535,19 +537,35 @@ pub fn captureWithResources(
         var selected: [token_count]usize = [_]usize{0} ** token_count;
         var tokens: [token_count]Token = undefined;
         var duplicates: [token_count]usize = undefined;
-        var iter_idx: usize = 0;
         while (try iter.next()) |owned_row| {
             var row_ptr = owned_row;
             defer row_ptr.deinit();
-            if (exec.isAbortedThrottled(iter_idx)) try checkCaptureExec(exec);
-            iter_idx += 1;
+            try exec.checkAbort();
+            _ = row_arena.reset(.retain_capacity);
             const row = row_ptr.get().?;
             const visible = win.isEnabledOnscreenCached(row) catch |err| if (win.isTransientElementError(err)) continue else return err;
             if (!visible) continue;
-            const token = readToken(tier_temp, row) catch |err| if (win.isTransientElementError(err)) continue else return err;
+            // Decode only Name and AutomationId into row-scoped scratch first; ClassName and
+            // ControlType are decoded and copied into `tier_temp` only for alias-matched candidates.
+            const row_name = win.string(row_temp, "get_CachedName", row) catch |err| if (win.isTransientElementError(err)) continue else return err;
+            const row_id = win.string(row_temp, "get_CachedAutomationId", row) catch |err| if (win.isTransientElementError(err)) continue else return err;
+            const probe_token: Token = .{ .name = row_name, .id = row_id, .class = "", .type = 0 };
+            var matched_mask: u8 = 0;
+            for (0..token_count) |n| {
+                if (aliasMatches(probe_token, n)) matched_mask |= @as(u8, 1) << @intCast(n);
+            }
+            if (matched_mask == 0) continue;
+            const row_class = win.string(row_temp, "get_CachedClassName", row) catch |err| if (win.isTransientElementError(err)) continue else return err;
+            const row_type = win.get(sdk.CONTROLTYPEID, "get_CachedControlType", row, .{}) catch |err| if (win.isTransientElementError(err)) continue else return err;
+            const token: Token = .{
+                .name = try tier_temp.dupe(u8, row_name),
+                .id = try tier_temp.dupe(u8, row_id),
+                .class = try tier_temp.dupe(u8, row_class),
+                .type = row_type,
+            };
             var candidate_index: ?usize = null;
             for (0..token_count) |n| {
-                if (!aliasMatches(token, n)) continue;
+                if ((matched_mask & (@as(u8, 1) << @intCast(n))) == 0) continue;
                 matches[n] += 1;
                 if (matches[n] <= 2) {
                     if (candidate_index == null) {
@@ -566,7 +584,7 @@ pub fn captureWithResources(
         }
         for (0..token_count) |n| {
             if (matches[n] != 2) continue;
-            const button_index = (try matchingButton(core, candidates[0..candidate_len], selected[n], duplicates[n], n)) orelse continue;
+            const button_index = (try matchingButton(core, candidates[0..candidate_len], selected[n], duplicates[n], n, exec)) orelse continue;
             matches[n] = 1;
             selected[n] = button_index;
             tokens[n] = candidates[button_index].token;
@@ -575,7 +593,10 @@ pub fn captureWithResources(
             return try reaction_domain.dupeTokens(allocator, tokens);
         }
         if (at_doc_boundary) break;
-        try walk.advance();
+        walk.advance() catch |err| {
+            if (win.isTransientElementError(err)) break;
+            return err;
+        };
     }
     return null;
 }
@@ -588,14 +609,14 @@ const Launcher = domain.youtube.Launcher;
 const Candidate = struct { kind: Launcher, panel_id: bool };
 const classifyLauncher = domain.youtube.classifyLauncher;
 
-fn launcherWithCache(core: *uia_core.UiaCore, window: *uia_core.Window, element: *win.Element, allocator: std.mem.Allocator, in_bound_page: bool) !?Candidate {
+fn launcherWithCache(core: *uia_core.UiaCore, window: *uia_core.Window, element: *win.Element, allocator: std.mem.Allocator, in_bound_page: bool, exec: protocol.ExecutionToken) !?Candidate {
     if (!try win.isEnabledOnscreenCached(element)) return null;
     const id = try win.string(allocator, "get_CachedAutomationId", element);
     const class = try win.string(allocator, "get_CachedClassName", element);
     const name = try win.string(allocator, "get_CachedName", element);
     const kind = classifyLauncher(id, class, name) orelse return null;
     const cache = try core.cacheFor(.ancestor);
-    var walk = uia_core.AncestorWalker.init(core.raw.get().?, cache, element, uia_core.max_dom_ancestor_depth);
+    var walk = uia_core.AncestorWalker.init(core.raw.get().?, cache, element, uia_core.max_dom_ancestor_depth, exec);
     defer walk.deinit();
     const target_hwnd: sdk.UIA_HWND = @ptrFromInt(window.hwnd);
     var contextual = false;
@@ -668,12 +689,12 @@ pub fn findLauncherInAllocWithToken(
     exec_token: protocol.ExecutionToken,
     backing_allocator: std.mem.Allocator,
 ) !win.ComPtr(win.Element) {
-    if (exec_token.isAborted()) return .{};
+    try exec_token.checkAbort();
     var root_scope = try core.resolveRoot(page, window.hwnd);
     defer root_scope.deinit();
     const condition = try core.conditionFor(.launcher);
-    const cache = try core.cacheFor(.reaction);
-    if (exec_token.isAborted()) return .{};
+    const cache = try core.cacheFor(.reaction_scan);
+    try exec_token.checkAbort();
     var iter = try uia_core.ElementArrayIter.init(root_scope.element, sdk.TreeScope_Descendants, condition, cache);
     defer iter.deinit();
     var buttons: Choice = .{};
@@ -686,15 +707,13 @@ pub fn findLauncherInAllocWithToken(
     var arena = std.heap.ArenaAllocator.init(stack.get());
     defer arena.deinit();
     const temp = arena.allocator();
-    var iter_idx: usize = 0;
     while (try iter.next()) |owned_el| {
         var element_ptr = owned_el;
         defer element_ptr.deinit();
-        if (exec_token.isAbortedThrottled(iter_idx)) return .{};
-        iter_idx += 1;
+        try exec_token.checkAbort();
         _ = arena.reset(.retain_capacity);
         const element = element_ptr.get().?;
-        const match = (launcherWithCache(core, window, element, temp, page != null) catch |err| if (win.isTransientElementError(err)) continue else return err) orelse continue;
+        const match = (launcherWithCache(core, window, element, temp, page != null, exec_token) catch |err| if (win.isTransientElementError(err)) continue else return err) orelse continue;
         if (match.kind == .collapsed) buttons.record(element);
         if (match.panel_id) panels.record(element);
         all.record(element);
@@ -704,7 +723,7 @@ pub fn findLauncherInAllocWithToken(
     return if (panel.get() != null) panel else all.result();
 }
 
-pub fn hoverPoint(core: *uia_core.UiaCore, target: *win.Element) !?win.Point {
+pub fn hoverPoint(core: *uia_core.UiaCore, target: *win.Element, exec: protocol.ExecutionToken) !?win.Point {
     var point: win.Point = undefined;
     var known: sdk.BOOL = sdk.FALSE;
     win.check(win.call("GetClickablePoint", target, .{ &point, &known })) catch |err| {
@@ -719,7 +738,7 @@ pub fn hoverPoint(core: *uia_core.UiaCore, target: *win.Element) !?win.Point {
     };
     defer hit.deinit();
     const hit_el = hit.get() orelse return null;
-    var walk = uia_core.AncestorWalker.init(core.raw.get().?, nav_cache, hit_el, 12);
+    var walk = uia_core.AncestorWalker.init(core.raw.get().?, nav_cache, hit_el, 12, exec);
     defer walk.deinit();
     while (walk.node()) |element| {
         const matched = (core.sameOrStale(target, element) catch |err| {
@@ -740,16 +759,16 @@ pub fn hoverPoint(core: *uia_core.UiaCore, target: *win.Element) !?win.Point {
     return null;
 }
 
-pub fn hover(rt: Runtime, allocator: std.mem.Allocator, ctx: RequestContext, reply: *Reply) !void {
+pub fn hover(rt: Runtime, ctx: RequestContext, reply: *Reply) !void {
     const page = ctx.page.document;
-    var target = try findLauncherInAllocWithToken(rt.client, ctx.window, page, ctx.exec, allocator);
+    var target = try findLauncherInAllocWithToken(rt.client, ctx.window, page, ctx.exec, ctx.scratch);
     defer target.deinit();
     const target_el = target.get() orelse {
         if (!try ctx.recheck(rt.client, .{ .foreground = true, .page = true, .fresh = true, .fg_loss_state = .wrong_window }, reply)) return;
         reply.state = .unsupported;
         return;
     };
-    const point = (try hoverPoint(rt.client, target_el)) orelse {
+    const point = (try hoverPoint(rt.client, target_el, ctx.exec)) orelse {
         if (!try ctx.recheck(rt.client, .{ .foreground = true, .page = true, .fresh = true, .fg_loss_state = .wrong_window }, reply)) return;
         reply.state = .unsupported;
         return;
@@ -757,7 +776,6 @@ pub fn hover(rt: Runtime, allocator: std.mem.Allocator, ctx: RequestContext, rep
     // Intentional TOCTOU recheck (`fresh = true`) after `findLauncherInAlloc` + `hoverPoint` before cursor side effect.
     if (!try ctx.recheck(rt.client, .{ .video = true, .page = true, .foreground = true, .fresh = true, .fg_loss_state = .wrong_window }, reply)) return;
     if (win.core.SetPhysicalCursorPos(point.x, point.y) != win.core.FALSE) {
-        ctx.obs.reset();
         reply.state = .hovered;
     } else {
         reply.state = .unavailable;
@@ -767,22 +785,16 @@ pub fn hover(rt: Runtime, allocator: std.mem.Allocator, ctx: RequestContext, rep
 pub fn captureReaction(
     rt: Runtime,
     out_alloc: std.mem.Allocator,
-    allocator: std.mem.Allocator,
     ctx: RequestContext,
     point: win.Point,
     reply: *Reply,
 ) !void {
     const page = ctx.page.document;
-    if (!try ctx.recheck(rt.client, .{ .page = true, .fg_loss_state = .wrong_window }, reply)) return;
     const capture_cond = try rt.client.conditionFor(.reaction_capture);
-    const capture_cache = try rt.client.cacheFor(.reaction);
-    const captured = captureWithResources(allocator, rt.client, capture_cond, capture_cache, ctx.window, point, page, ctx.exec) catch |err| switch (err) {
-        error.CaptureCancelled => {
+    const capture_cache = try rt.client.cacheFor(.reaction_scan);
+    const captured = captureWithResources(ctx.scratch, rt.client, capture_cond, capture_cache, ctx.window, point, page, ctx.exec) catch |err| switch (err) {
+        error.WorkerRequestCancelled => {
             reply.state = .cancelled;
-            return;
-        },
-        error.CaptureTimedOut => {
-            reply.state = .changed;
             return;
         },
         error.WrongWindow => {
@@ -793,12 +805,12 @@ pub fn captureReaction(
         },
         else => return err,
     };
-    defer if (captured) |tokens| domain.reaction.freeTokens(allocator, tokens);
+    defer if (captured) |tokens| domain.reaction.freeTokens(ctx.scratch, tokens);
     // Verify video & active page stability in a single fresh recheck so SPA navigation during
     // capture reports `.changed` rather than `.unsupported`.
     if (!try ctx.recheck(rt.client, .{ .video = true, .page = true, .fresh = true, .fg_loss_state = .wrong_window }, reply)) return;
     if (captured) |tokens| {
-        const browser = try windowBrowserName(allocator, ctx.window);
+        const browser = try windowBrowserName(ctx.scratch, ctx.window);
         try reply.setCaptured(out_alloc, browser, tokens);
         reply.state = .captured;
     } else {
@@ -808,10 +820,8 @@ pub fn captureReaction(
 
 pub fn react(
     rt: Runtime,
-    allocator: std.mem.Allocator,
     ctx: RequestContext,
     reaction_num: ?u8,
-    pending_reactions_out: ?*session.ReactionGroupSlot,
     reply: *Reply,
 ) !void {
     const page_doc = ctx.page.document;
@@ -821,18 +831,14 @@ pub fn react(
         if (num < 1 or num > protocol.max_reaction_index) return;
         break :blk @as(usize, num - 1);
     } else 0;
-    if (!try ctx.recheck(rt.client, .{ .foreground = true, .fg_loss_state = .wrong_window }, reply)) return;
-    const browser = try windowBrowserName(allocator, ctx.window);
-    const registration = rt.registry.registration(browser);
-    // Always verify active page before Registry.find so `reaction_send` on an inactive tab fails
-    // immediately with `.changed` instead of running a full DOM scan (uses `obs` cache with 0 extra RTT on hit).
-    if (!try ctx.recheck(rt.client, .{ .page = true, .fg_loss_state = .wrong_window }, reply)) return;
-    const reg = registration orelse {
+    if (!try ctx.recheck(rt.client, .{ .foreground = true, .page = true, .fg_loss_state = .wrong_window }, reply)) return;
+    const browser = try windowBrowserName(ctx.scratch, ctx.window);
+    const reg = rt.registry.registration(browser) orelse {
         reply.state = .not_registered;
         return;
     };
-    var found = rt.registry.findWithToken(allocator, rt.client, rt.sessions, ctx.window, ctx.video, reg, page_doc, page_token, if (send) index else null, ctx.exec) catch |err| switch (err) {
-        error.InputCancelled => {
+    var found = rt.registry.findWithToken(ctx.scratch, rt.client, rt.sessions, ctx.window, ctx.video, reg, page_doc, page_token, if (send) index else null, ctx.exec) catch |err| switch (err) {
+        error.WorkerRequestCancelled => {
             reply.state = .cancelled;
             return;
         },
@@ -859,26 +865,16 @@ pub fn react(
             return;
         }
     }
-    // After a cold DOM scan (`!found.cached`), reconfirm both video and active page fresh.
-    // On a cache-hit `reaction_send`, active page and video were just confirmed above before single-element
-    // `BuildUpdatedCache`, so reuse the request's observed video (reading live if unqueried) and check foreground.
+    // Always re-verify live video right before invoking (even on cache hit), and also reconfirm
+    // active page after a cold DOM scan.
     if (!found.cached) {
         if (!try ctx.recheck(rt.client, .{ .video = true, .page = true, .fresh = true, .fg_loss_state = .wrong_window }, reply)) return;
     } else if (send) {
-        if (!try ctx.recheck(rt.client, .{ .video = true, .foreground = true, .fg_loss_state = .wrong_window }, reply)) return;
-    }
-    // On 1-RTT `reaction_send(bind)` (no `page_token` yet), hand the freshly-found group to `commitPageBinding`
-    // so it is stored atomically into the newly-created `PageSession`.
-    if (page_token == null and found.group != null) {
-        if (pending_reactions_out) |slot| {
-            slot.set(browser, found.group.?);
-            found.group = null;
-        }
+        if (!try ctx.recheck(rt.client, .{ .video = true, .foreground = true, .fresh = true, .fg_loss_state = .wrong_window }, reply)) return;
     }
     if (pattern) |invoke| {
         reply.state = .unknown;
         try invoke.operate();
-        ctx.obs.reset();
         reply.state = .operated;
     } else reply.state = .ready;
 }
@@ -943,21 +939,21 @@ test "registration counts a reaction button and its image once but rejects other
         .{ .token = .{ .name = "Heart", .id = "", .class = "", .type = button.kind }, .element = win.ComPtr(win.Element).fromOwned(&button.element) },
         .{ .token = .{ .name = "Heart", .id = "", .class = "", .type = image.kind }, .element = win.ComPtr(win.Element).fromOwned(&image.element) },
     };
-    try std.testing.expectEqual(@as(?usize, 0), try matchingButton(&client, &candidates, 0, 1, 0));
-    try std.testing.expectEqual(@as(?usize, 0), try matchingButton(&client, &candidates, 1, 0, 0));
+    try std.testing.expectEqual(@as(?usize, 0), try matchingButton(&client, &candidates, 0, 1, 0, .{}));
+    try std.testing.expectEqual(@as(?usize, 0), try matchingButton(&client, &candidates, 1, 0, 0, .{}));
 
     candidates[1].token.name = "Heart Smile";
-    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0, .{})) == null);
     candidates[1].token.name = "Heart";
 
     image.parent = &other_button;
-    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0, .{})) == null);
     image.parent = &wrapper;
     wrapper.parent_fails = true;
-    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0, .{})) == null);
     candidates[1].element = win.ComPtr(win.Element).fromOwned(&other_button.element);
     candidates[1].token.type = other_button.kind;
-    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0)) == null);
+    try std.testing.expect((try matchingButton(&client, &candidates, 0, 1, 0, .{})) == null);
     for ([_]*provider.Node{ &menu, &button, &other_button, &wrapper, &image }) |node|
         try node.expectReleased();
 }

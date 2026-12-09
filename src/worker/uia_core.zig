@@ -2,6 +2,7 @@
 //! table, lazy UIA Conditions, Window LRU), Window/Address state, AncestorWalker, ElementArrayIter, and Chrome BFS.
 const std = @import("std");
 const builtin = @import("builtin");
+const spec_constants = @import("spec_constants");
 const domain = @import("domain");
 const protocol = @import("protocol.zig");
 const win = @import("windows.zig");
@@ -33,7 +34,9 @@ pub const CacheKind = enum {
     address_value,
     /// Lean DOM ancestor classification walk (no Name / RuntimeId).
     ancestor,
-    /// Read-only reaction / launcher inspection (`launcher`, `reaction_check`, `reaction_capture`).
+    /// Wide-scan reaction/launcher inspection without `RuntimeId` SAFEARRAY marshaling.
+    reaction_scan,
+    /// Matched reaction group lookup/validation (requires `RuntimeId` deduplication).
     reaction,
     /// Reaction invocation (`reaction_send` + cached button refresh with Invoke/LegacyIAccessible).
     reaction_send,
@@ -108,6 +111,17 @@ const cache_specs = std.EnumArray(CacheKind, CacheSpec).init(.{
             sdk.UIA_IsOffscreenPropertyId,
         },
     },
+    .reaction_scan = .{
+        .properties = &.{
+            sdk.UIA_NamePropertyId,
+            sdk.UIA_AutomationIdPropertyId,
+            sdk.UIA_ClassNamePropertyId,
+            sdk.UIA_ControlTypePropertyId,
+            sdk.UIA_NativeWindowHandlePropertyId,
+            sdk.UIA_IsOffscreenPropertyId,
+            sdk.UIA_IsEnabledPropertyId,
+        },
+    },
     .reaction = .{
         .properties = &.{
             sdk.UIA_NamePropertyId,
@@ -126,6 +140,7 @@ const cache_specs = std.EnumArray(CacheKind, CacheSpec).init(.{
             sdk.UIA_AutomationIdPropertyId,
             sdk.UIA_ClassNamePropertyId,
             sdk.UIA_ControlTypePropertyId,
+            sdk.UIA_RuntimeIdPropertyId,
             sdk.UIA_IsOffscreenPropertyId,
             sdk.UIA_IsEnabledPropertyId,
             sdk.UIA_LegacyIAccessibleRolePropertyId,
@@ -287,6 +302,17 @@ pub const UiaCore = struct {
         return slot.get().?;
     }
 
+    pub fn evictWindow(self: *UiaCore, hwnd: usize) void {
+        for (self.windows.slots, 0..) |slot, i| {
+            if (slot) |w| {
+                if (w.hwnd == hwnd) {
+                    self.windows.evictSlot(i);
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn isWindowAlive(self: *const UiaCore, hwnd: usize) bool {
         if (builtin.is_test) return self.window_alive_fn(hwnd);
         return win.isWindowAlive(hwnd);
@@ -370,7 +396,7 @@ pub const Window = struct {
     window_pid: u32 = 0,
     browser_pid: u32 = 0,
     browser_len: u8 = 0,
-    browser_buf: [64]u8 = undefined,
+    browser_buf: [spec_constants.max_browser_name_bytes]u8 = undefined,
     test_foreground: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {},
 
     pub fn deinit(self: *Window) void {
@@ -480,47 +506,7 @@ pub fn FixedLru(comptime T: type, comptime capacity: usize) type {
     };
 }
 
-const address_cache_max: usize = 16;
-
-pub const WindowLru = struct {
-    const Inner = FixedLru(Window, address_cache_max);
-    inner: Inner = .{},
-
-    pub fn slotsSlice(self: *WindowLru) *[address_cache_max]?Window {
-        return &self.inner.slots;
-    }
-
-    pub fn touch(self: *WindowLru, idx: usize) void {
-        self.inner.touch(idx);
-    }
-
-    pub fn evictSlot(self: *WindowLru, idx: usize) void {
-        self.inner.evictSlot(idx);
-    }
-
-    pub fn clear(self: *WindowLru) void {
-        self.inner.clear();
-    }
-
-    pub fn evict(self: *WindowLru, hwnd: usize) void {
-        for (self.inner.slots, 0..) |slot, i| {
-            if (slot) |w| {
-                if (w.hwnd == hwnd) {
-                    self.inner.evictSlot(i);
-                    return;
-                }
-            }
-        }
-    }
-
-    pub fn push(self: *WindowLru, item: Window) *Window {
-        return self.inner.push(item);
-    }
-
-    pub fn count(self: *const WindowLru) usize {
-        return self.inner.len;
-    }
-};
+pub const WindowLru = FixedLru(Window, spec_constants.address_cache_max);
 
 /// Cached-only ancestor walker over UIA trees. Callers supply an already-cached starting element.
 pub const AncestorWalker = struct {
@@ -530,13 +516,51 @@ pub const AncestorWalker = struct {
     depth: usize = 0,
     max_depth: usize,
     switched: bool = false,
+    exec: protocol.ExecutionToken = .{},
+    stop_hwnd: ?sdk.UIA_HWND = null,
+    stop_at_document: bool = false,
 
-    pub fn init(walker: *win.Walker, cache: *win.CacheRequest, start: *win.Element, max_depth: usize) AncestorWalker {
+    pub fn init(walker: *win.Walker, cache: *win.CacheRequest, start: *win.Element, max_depth: usize, exec: protocol.ExecutionToken) AncestorWalker {
         return .{
             .walker = walker,
             .cache = cache,
             .current = win.ComPtr(win.Element).initRetained(start),
             .max_depth = max_depth,
+            .exec = exec,
+        };
+    }
+
+    /// Starts walking from the first parent of `start` (skipping `start` itself).
+    pub fn initParent(walker: *win.Walker, cache: *win.CacheRequest, start: *win.Element, max_depth: usize, exec: protocol.ExecutionToken) !AncestorWalker {
+        try exec.checkAbort();
+        var parent = try objectOrNull(win.Element, "GetParentElementBuildCache", walker, .{ start, cache });
+        return .{
+            .walker = walker,
+            .cache = cache,
+            .current = parent.move(),
+            .max_depth = max_depth,
+            .exec = exec,
+        };
+    }
+
+    /// Walks from `start` up to `max_ascent` parents (inclusive of `start` at depth 0),
+    /// stopping before crossing a Document or `window.hwnd` boundary.
+    pub fn initHostBounded(
+        core: *UiaCore,
+        window: *const Window,
+        cache_kind: CacheKind,
+        start: *win.Element,
+        max_ascent: usize,
+        exec: protocol.ExecutionToken,
+    ) !AncestorWalker {
+        return .{
+            .walker = core.raw.get().?,
+            .cache = try core.cacheFor(cache_kind),
+            .current = win.ComPtr(win.Element).initRetained(start),
+            .max_depth = max_ascent + 1,
+            .exec = exec,
+            .stop_hwnd = @as(sdk.UIA_HWND, @ptrFromInt(window.hwnd)),
+            .stop_at_document = true,
         };
     }
 
@@ -566,8 +590,46 @@ pub const AncestorWalker = struct {
     }
 
     pub fn advance(self: *AncestorWalker) !void {
+        try self.exec.checkAbort();
         const el = self.current.get() orelse return;
+        if (self.depth + 1 >= self.max_depth) {
+            self.current.deinit();
+            self.depth += 1;
+            return;
+        }
+        // Check stop boundaries on the initial node before ascending so a focused Document
+        // or top-level window HWND never crosses out into browser chrome at depth 0.
+        // Nodes at depth >= 1 were already checked as `parent` before advancing.
+        if (self.depth == 0) {
+            if (self.stop_at_document and try win.get(i32, "get_CachedControlType", el, .{}) == document_control_type) {
+                self.current.deinit();
+                self.depth += 1;
+                return;
+            }
+            if (self.stop_hwnd) |hwnd| {
+                if (try win.get(sdk.UIA_HWND, "get_CachedNativeWindowHandle", el, .{}) == hwnd) {
+                    self.current.deinit();
+                    self.depth += 1;
+                    return;
+                }
+            }
+        }
         var next = try objectOrNull(win.Element, "GetParentElementBuildCache", self.walker, .{ el, self.cache });
+        defer next.deinit();
+        if (next.get()) |parent| {
+            if (self.stop_at_document and try win.get(i32, "get_CachedControlType", parent, .{}) == document_control_type) {
+                self.current.deinit();
+                self.depth += 1;
+                return;
+            }
+            if (self.stop_hwnd) |hwnd| {
+                if (try win.get(sdk.UIA_HWND, "get_CachedNativeWindowHandle", parent, .{}) == hwnd) {
+                    self.current.deinit();
+                    self.depth += 1;
+                    return;
+                }
+            }
+        }
         self.current.reset(next.take());
         self.depth += 1;
     }
@@ -696,8 +758,10 @@ pub fn walkChromeBfs(
     core: *UiaCore,
     root_element: *win.Element,
     cache: *win.CacheRequest,
+    exec: protocol.ExecutionToken,
     visitor: anytype,
 ) !ChromeBfsOutcome {
+    try exec.checkAbort();
     const automation = core.automation.get() orelse return .truncated_or_unsupported;
     if (root_element.lpVtbl.*.FindAllBuildCache == null or automation.lpVtbl.*.get_ControlViewCondition == null) {
         return .truncated_or_unsupported;
@@ -708,6 +772,7 @@ pub fn walkChromeBfs(
 
     var saw_any_child = false;
     while (bfs.pop()) |popped| {
+        try exec.checkAbort();
         var parent_entry = popped;
         defer parent_entry.element.deinit();
         const parent = parent_entry.element.get().?;
@@ -722,6 +787,7 @@ pub fn walkChromeBfs(
         defer iter.deinit();
 
         while (try iter.next()) |owned_child| {
+            try exec.checkAbort();
             saw_any_child = true;
             var child_ptr = owned_child;
             defer child_ptr.deinit();

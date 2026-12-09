@@ -76,10 +76,10 @@ test "V29-13C regressions: ScopeItems findSlot and modal/popup invariants" {
     // 2. App.isModal() == Snapshot.hasAnyModal() and popup_menu blocks palette reveal after insert.
     var app: App = .{ .db = undefined, .snapshot = undefined };
     {
-        const popup_guard = app.coordinator.app_scope.enter(.popup_menu);
+        const popup_guard = app.coordinator.enter(.popup_menu, null);
         defer popup_guard.end();
         try t.expect(!interaction.Policy.canRevealPaletteAfterInsert(app.interactionState()));
-        const mgr_guard = app.coordinator.editor_scope.enter(.confirm_box);
+        const mgr_guard = app.coordinator.enterEditor(.confirm_box, null);
         defer mgr_guard.end();
         const s = app.interactionState();
         try t.expect(s.hasPopupMenu());
@@ -131,19 +131,23 @@ test "V34 18A: EventQueue coalesced pending wakeup, InputPlan snapshot-version s
 test "V37 21A: resolveBlocker, Queue.hasQueuedReaction, zero-copy InputPlan, and modifier fast-path" {
 
     // 1. Canonical Policy.resolveBlocker ordering.
-    try t.expectEqual(@as(?interaction.Policy.Blocker, .quitting), interaction.Policy.resolveBlocker(.{ .lifecycle = .quitting, .app_scope = .{ .popup_menu_depth = 1, .modal_dialog_depth = 1 }, .editor_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
-    try t.expectEqual(@as(?interaction.Policy.Blocker, .popup_menu), interaction.Policy.resolveBlocker(.{ .app_scope = .{ .popup_menu_depth = 1, .modal_dialog_depth = 1 }, .editor_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
+    try t.expectEqual(@as(?interaction.Policy.Blocker, .quitting), interaction.Policy.resolveBlocker(.{ .lifecycle = .quitting, .popup_menu_open = true, .app_scope = interaction.LoopScope.fromKind(.modal_dialog), .editor_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
+    try t.expectEqual(@as(?interaction.Policy.Blocker, .popup_menu), interaction.Policy.resolveBlocker(.{ .popup_menu_open = true, .app_scope = interaction.LoopScope.fromKind(.modal_dialog), .editor_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
     try t.expectEqual(@as(?interaction.Policy.Blocker, .editor_blocking), interaction.Policy.resolveBlocker(.{ .editor_scope = interaction.LoopScope.fromKind(.modal_dialog), .app_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
     try t.expectEqual(@as(?interaction.Policy.Blocker, .app_modal), interaction.Policy.resolveBlocker(.{ .app_scope = interaction.LoopScope.fromKind(.modal_dialog) }));
     try t.expectEqual(@as(?interaction.Policy.Blocker, null), interaction.Policy.resolveBlocker(.{}));
+    // Post-delivery input ambiguity reports `.unknown` (never `.unavailable`).
+    const post_delivery = app_state.WorkerErrorInfo.inputOutcomeUnknown(.verify_and_insert);
+    try t.expectEqual(.unknown, post_delivery.reason());
+    try t.expect(post_delivery.may_have_arrived);
 
     // 2. O(1) Queue.hasQueuedReaction tracking across enqueue, next, and cancel.
     var queue: operations.Queue = .{};
-    defer queue.deinit(t.allocator);
+    defer queue.deinit();
     try t.expect(!queue.hasQueuedReaction());
-    try queue.enqueue(t.allocator, .{ .action = .shared1, .window = 10 }, 0, null);
+    try queue.enqueue(.{ .action = .shared1, .window = 10 }, 0, null);
     try t.expect(!queue.hasQueuedReaction());
-    try queue.enqueue(t.allocator, .{ .action = .reaction, .window = 10 }, 0, null);
+    try queue.enqueue(.{ .action = .reaction, .window = 10 }, 0, null);
     try t.expect(queue.hasQueuedReaction());
     try t.expectEqual(@as(u32, 1), queue.queued_reaction_count);
     const first = queue.next().?;
@@ -152,7 +156,7 @@ test "V37 21A: resolveBlocker, Queue.hasQueuedReaction, zero-copy InputPlan, and
     const second = queue.next().?;
     try t.expect(!queue.hasQueuedReaction());
     queue.finish(second, true);
-    try queue.enqueue(t.allocator, .{ .action = .reaction, .window = 10 }, 0, null);
+    try queue.enqueue(.{ .action = .reaction, .window = 10 }, 0, null);
     try t.expect(queue.hasQueuedReaction());
     queue.cancel();
     try t.expect(!queue.hasQueuedReaction());
@@ -189,10 +193,10 @@ test "V38 22A regressions: superseded commit_input non-pollution" {
     const fg = FakeForeground.bindApp(&h.app, win_b);
     defer fg.end();
 
-    try h.app.queue.enqueue(allocator, .{ .action = .chat_send, .window = @intFromPtr(win_a) }, 1, null);
+    try h.app.queue.enqueue(.{ .action = .chat_send, .window = @intFromPtr(win_a) }, 1, null);
     var ticket_a = h.app.queue.nextTicket().?;
     // User switches to Window B while Window A's commit_input is in flight.
-    try h.app.queue.enqueue(allocator, .{ .action = .chat_send, .window = @intFromPtr(win_b) }, 1, null);
+    try h.app.queue.enqueue(.{ .action = .chat_send, .window = @intFromPtr(win_b) }, 1, null);
     var job_a: app_state.ShortcutJob = .{
         .ticket = ticket_a.take(),
         .step = .{ .commit_input = .verify_and_enter },
@@ -209,7 +213,7 @@ test "V38 22A regressions: superseded commit_input non-pollution" {
     try t.expect(h.app.queue.video == null);
     try t.expect(h.app.queue.page == null);
     try t.expectEqual(@as(usize, @intFromPtr(win_b)), h.app.queue.target);
-    try t.expectEqual(@as(usize, 1), h.app.queue.pending.items.len);
+    try t.expectEqual(@as(usize, 1), h.app.queue.pendingLen());
     h.app.queue.cancel();
 }
 
@@ -328,14 +332,14 @@ test "drain cancels queued shortcuts while modal and startChannelLookup/VerifyFo
         .db = undefined,
         .snapshot = undefined,
     };
-    defer app.queue.deinit(allocator);
+    defer app.queue.deinit();
 
-    try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 100 }, 0, null);
+    try app.queue.enqueue(.{ .action = .chat_focus, .window = 100 }, 0, null);
     {
-        const guard = app.coordinator.app_scope.enter(.modal_dialog);
+        const guard = app.coordinator.enter(.modal_dialog, null);
         defer guard.end();
         main.drain(&app);
-        try t.expectEqual(@as(usize, 0), app.queue.pending.items.len);
+        try t.expectEqual(@as(usize, 0), app.queue.pendingLen());
     }
 
     app.coordinator.setLifecycle(.quitting);
@@ -356,16 +360,17 @@ test "submitVerifyAndInsert attaches InputLease to ActiveJob so cancelInput sign
             app.active_job = null;
         }
         app.async_worker.deinit();
-        app.queue.deinit(allocator);
+        app.queue.deinit();
     }
 
     const large_text = "x" ** (16 * 1024 + 64);
-    try app_input.submitVerifyAndInsert(
+    try app_input.submitVerifyAndInsertWithChannel(
         &app,
         0x1234,
         "dQw4w9WgXcQ".*,
         .bind,
         large_text,
+        "",
         .{ .shortcut = .{
             .ticket = .{ .queue = null, .command = .{ .event = .{ .action = .shared1, .window = 0x1234 }, .generation = @enumFromInt(1), .library = 0 } },
             .step = .{ .commit_input = .verify_and_insert },
@@ -381,13 +386,13 @@ test "submitVerifyAndInsert attaches InputLease to ActiveJob so cancelInput sign
 
 test "ShortcutJob.deinit releases command LibraryLease and queue.active when torn down without queue.finish" {
     var queue: operations.Queue = .{};
-    defer queue.deinit(t.allocator);
+    defer queue.deinit();
     {
         var snap = try storage.Snapshot.clone(t.allocator, .{
             .shared_items = &.{.{ .id = "s1", .name = "N", .text = "T", .slot = 1 }},
         });
         defer snap.deinit();
-        try queue.enqueueShortcut(t.allocator, &snap, 1, .{ .action = .shared1, .window = 0x100 }, null);
+        try queue.enqueueShortcut(&snap, 1, .{ .action = .shared1, .window = 0x100 }, null);
     }
     const ticket = queue.nextTicket() orelse return error.TestUnexpectedResult;
     try t.expect(ticket.command.slot != null and queue.active);
@@ -419,9 +424,9 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
         const fg = FakeForeground.bindApp(&h.app, browser_a);
         defer fg.end();
 
-        try h.app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = hwnd_a }, 0, null);
-        try h.app.queue.enqueue(allocator, .{ .action = .shared1, .window = hwnd_a }, 0, null);
-        try h.app.queue.enqueue(allocator, .{ .action = .chat_send, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .chat_focus, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .shared1, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .chat_send, .window = hwnd_a }, 0, null);
         var active_ticket = h.app.queue.nextTicket() orelse return error.TestUnexpectedResult;
         defer active_ticket.finish(false);
         const epoch_before = h.app.keyboard.cancelEpoch().?;
@@ -429,14 +434,14 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
         main.shortcut(&h.app, .{ .action = .stop, .window = hwnd_a });
         try t.expect(h.app.keyboard.cancelEpoch().? != epoch_before);
         main.drainHostEvents(&h.app);
-        try t.expectEqual(@as(usize, 0), h.app.queue.pending.items.len);
+        try t.expectEqual(@as(usize, 0), h.app.queue.pendingLen());
         try t.expect(!h.app.queue.accepts(active_ticket.command, hwnd_a));
 
         // Fresh shortcut after stop is accepted cleanly into the queue.
         active_ticket.finish(false);
-        try h.app.queue.enqueue(allocator, .{ .action = .shared2, .window = hwnd_a }, 0, null);
-        try t.expectEqual(@as(usize, 1), h.app.queue.pending.items.len);
-        try t.expectEqual(shortcuts.Action.shared2, h.app.queue.pending.items[0].event.action);
+        try h.app.queue.enqueue(.{ .action = .shared2, .window = hwnd_a }, 0, null);
+        try t.expectEqual(@as(usize, 1), h.app.queue.pendingLen());
+        try t.expectEqual(shortcuts.Action.shared2, h.app.queue.pendingAt(0).event.action);
     }
 
     // 2. changeVideo & 3. changeChat: video or chat input replacement mid-chat_focus
@@ -448,9 +453,9 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
         const fg = FakeForeground.bindApp(&h.app, browser_a);
         defer fg.end();
 
-        try h.app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = hwnd_a }, 0, null);
-        try h.app.queue.enqueue(allocator, .{ .action = .shared1, .window = hwnd_a }, 0, null);
-        try h.app.queue.enqueue(allocator, .{ .action = .chat_send, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .chat_focus, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .shared1, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .chat_send, .window = hwnd_a }, 0, null);
         const ticket = h.app.queue.nextTicket() orelse return error.TestUnexpectedResult;
         var job: app_state.ShortcutJob = .{ .ticket = ticket, .step = .page_focus };
         defer job.deinit();
@@ -460,7 +465,7 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
         app_input.handleShortcutDone(&h.app, &job, .{ .reply = &reply });
 
         try t.expect(!h.app.queue.active);
-        try t.expectEqual(@as(usize, 0), h.app.queue.pending.items.len);
+        try t.expectEqual(@as(usize, 0), h.app.queue.pendingLen());
         try t.expect(h.app.canEdit());
     }
 
@@ -473,8 +478,8 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
         const fg = FakeForeground.bindApp(&h.app, browser_b);
         defer fg.end();
 
-        try h.app.queue.enqueue(allocator, .{ .action = .shared1, .window = hwnd_a }, 0, null);
-        try h.app.queue.enqueue(allocator, .{ .action = .chat_send, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .shared1, .window = hwnd_a }, 0, null);
+        try h.app.queue.enqueue(.{ .action = .chat_send, .window = hwnd_a }, 0, null);
         const ticket = h.app.queue.nextTicket() orelse return error.TestUnexpectedResult;
         var job: app_state.ShortcutJob = .{ .ticket = ticket, .step = .{ .commit_input = .verify_and_insert } };
         defer job.deinit();
@@ -484,7 +489,7 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
         app_input.handleShortcutDone(&h.app, &job, .{ .reply = &reply });
 
         try t.expect(!h.app.queue.active);
-        try t.expectEqual(@as(usize, 0), h.app.queue.pending.items.len);
+        try t.expectEqual(@as(usize, 0), h.app.queue.pendingLen());
     }
 
     // 4b. changeWindow (held-W key ownership across window switch): W pressed in browser_a,
@@ -511,7 +516,7 @@ test "migrated browser_fixture races: stopKeys, changeVideo, changeChat, and cha
         defer h.deinit();
         const fg = FakeForeground.bindApp(&h.app, browser_b);
         defer fg.end();
-        try h.app.queue.enqueue(allocator, up_e.event.?, 0, null);
+        try h.app.queue.enqueue(up_e.event.?, 0, null);
         var ticket_e = h.app.queue.nextTicket() orelse return error.TestUnexpectedResult;
         defer ticket_e.finish(true);
         try t.expect(!h.app.queue.accepts(.{ .event = up_w.event.?, .generation = ticket_e.command.generation, .library = 0 }, hwnd_b));

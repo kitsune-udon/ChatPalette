@@ -153,7 +153,12 @@ pub const SlotSource = struct {
 };
 
 pub const Queue = struct {
-    pending: std.ArrayList(Command) = .empty,
+    pub const capacity: usize = 32;
+    const mask: usize = capacity - 1;
+
+    ring: [capacity]Command = undefined,
+    head: usize = 0,
+    len: usize = 0,
     queued_reaction_count: u32 = 0,
     generation: QueueGen = .initial,
     target: usize = 0,
@@ -161,25 +166,34 @@ pub const Queue = struct {
     page: ?PageToken = null,
     focus: FocusProof = .{},
     active: bool = false,
+    active_generation: QueueGen = .initial,
 
-    pub fn deinit(self: *Queue, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Queue) void {
         self.cancel();
-        self.pending.deinit(allocator);
+    }
+
+    pub fn pendingLen(self: Queue) usize {
+        return self.len;
+    }
+
+    pub fn pendingAt(self: Queue, idx: usize) Command {
+        std.debug.assert(idx < self.len);
+        return self.ring[(self.head + idx) & mask];
     }
 
     pub fn busy(self: Queue) bool {
-        return self.active or self.pending.items.len > 0;
+        return self.active or self.len > 0;
     }
 
     pub fn hasQueuedReaction(self: Queue) bool {
         return self.queued_reaction_count > 0;
     }
 
-    pub fn enqueue(self: *Queue, allocator: std.mem.Allocator, event: shortcuts.Event, library: u64, operation_video: ?VideoId) !void {
-        try self.enqueueWithSlot(allocator, event, library, operation_video, null);
+    pub fn enqueue(self: *Queue, event: shortcuts.Event, library: u64, operation_video: ?VideoId) !void {
+        try self.enqueueWithSlot(event, library, operation_video, null);
     }
 
-    pub fn enqueueShortcut(self: *Queue, allocator: std.mem.Allocator, snapshot: *model.Snapshot, library_revision: u64, event: shortcuts.Event, video: ?VideoId) !void {
+    pub fn enqueueShortcut(self: *Queue, snapshot: *model.Snapshot, library_revision: u64, event: shortcuts.Event, video: ?VideoId) !void {
         const scope: SlotSource.Scope = switch (event.action) {
             .shared1, .shared2 => .shared,
             .profile1, .profile2 => scope: {
@@ -188,29 +202,34 @@ pub const Queue = struct {
                 const selected = data.findProfile(data.preferences.input_profile_id);
                 break :scope .{ .manual = if (selected) |profile| profile.id else "" };
             },
-            else => return self.enqueue(allocator, event, library_revision, video),
+            else => return self.enqueue(event, library_revision, video),
         };
         const library = snapshot.acquireLease();
         errdefer library.release();
-        try self.enqueueWithSlot(allocator, event, library_revision, video, .{
+        try self.enqueueWithSlot(event, library_revision, video, .{
             .library = library,
             .scope = scope,
         });
     }
 
     /// On success the queue owns the slot source until the operation finishes or is discarded.
-    fn enqueueWithSlot(self: *Queue, allocator: std.mem.Allocator, event: shortcuts.Event, library: u64, operation_video: ?VideoId, source: ?SlotSource) !void {
+    fn enqueueWithSlot(self: *Queue, event: shortcuts.Event, library: u64, operation_video: ?VideoId, source: ?SlotSource) !void {
         if (self.target != 0 and self.target != event.window) self.cancel();
-        try self.pending.append(allocator, .{ .event = event, .generation = self.generation, .library = library, .slot = source });
+        if (self.len >= capacity) return error.QueueFull;
+        self.ring[(self.head + self.len) & mask] = .{ .event = event, .generation = self.generation, .library = library, .slot = source };
+        self.len += 1;
         if (event.action == .reaction) self.queued_reaction_count += 1;
         self.target = event.window;
         if (self.video == null) self.video = operation_video;
     }
 
     pub fn next(self: *Queue) ?Command {
-        if (self.active or self.pending.items.len == 0) return null;
+        if (self.active or self.len == 0) return null;
+        const command = self.ring[self.head];
+        self.head = (self.head + 1) & mask;
+        self.len -= 1;
         self.active = true;
-        const command = self.pending.orderedRemove(0);
+        self.active_generation = command.generation;
         if (command.event.action == .reaction and self.queued_reaction_count > 0) self.queued_reaction_count -= 1;
         return command;
     }
@@ -248,15 +267,20 @@ pub const Queue = struct {
 
     pub fn finish(self: *Queue, command: Command, succeeded: bool) void {
         command.release();
-        self.active = false;
+        if (self.active and self.active_generation == command.generation) {
+            self.active = false;
+        }
         if (command.generation != self.generation) return;
-        if (!succeeded or self.pending.items.len == 0) self.cancel();
+        if (!succeeded or self.len == 0) self.cancel();
     }
 
     pub fn cancel(self: *Queue) void {
         self.generation = self.generation.next();
-        for (self.pending.items) |command| command.release();
-        self.pending.clearRetainingCapacity();
+        for (0..self.len) |i| {
+            self.ring[(self.head + i) & mask].release();
+        }
+        self.head = 0;
+        self.len = 0;
         self.queued_reaction_count = 0;
         self.target = 0;
         self.video = null;
@@ -319,13 +343,13 @@ pub const QueueTicket = struct {
 test "QueueTicket RAII releases queue.active and LibraryLease on drop unless moved or finished" {
     const allocator = std.testing.allocator;
     var queue: Queue = .{};
-    defer queue.deinit(allocator);
+    defer queue.deinit();
     {
         var snap = try model.Snapshot.clone(allocator, .{
             .shared_items = &.{.{ .id = "q1", .name = "N", .text = "T", .slot = 1 }},
         });
         defer snap.deinit();
-        try queue.enqueueShortcut(allocator, &snap, 1, .{ .action = .shared1, .window = 10 }, null);
+        try queue.enqueueShortcut(&snap, 1, .{ .action = .shared1, .window = 10 }, null);
     }
     {
         var ticket = queue.nextTicket() orelse return error.TestUnexpectedResult;
@@ -342,21 +366,21 @@ test "QueueTicket RAII releases queue.active and LibraryLease on drop unless mov
 test "cancelling queued slots keeps only the running command's library alive" {
     const allocator = std.testing.allocator;
     var queue: Queue = .{};
-    defer queue.deinit(allocator);
+    defer queue.deinit();
     {
         var snapshot = try model.Snapshot.clone(allocator, .{
             .shared_items = &.{.{ .id = "admitted", .name = "item", .text = "original", .slot = 1 }},
         });
         defer snapshot.deinit();
         for (0..2) |_| {
-            try queue.enqueueShortcut(allocator, &snapshot, 1, .{ .action = .shared1, .window = 2 }, null);
+            try queue.enqueueShortcut(&snapshot, 1, .{ .action = .shared1, .window = 2 }, null);
         }
     }
 
     const running = queue.next() orelse return error.MissingSlotCommand;
     defer queue.finish(running, false);
-    try queue.enqueue(allocator, .{ .action = .chat_focus, .window = 3 }, 2, null);
-    try std.testing.expectEqual(@as(usize, 1), queue.pending.items.len);
+    try queue.enqueue(.{ .action = .chat_focus, .window = 3 }, 2, null);
+    try std.testing.expectEqual(@as(usize, 1), queue.pendingLen());
     try std.testing.expect(running.slot.?.scope == .shared);
     try std.testing.expectEqualStrings("original", running.slot.?.library.sharedItems()[0].text);
     try std.testing.expect(!queue.accepts(running, 2));
@@ -364,13 +388,13 @@ test "cancelling queued slots keeps only the running command's library alive" {
 
 test "queued input retains its tab proof and a new generation may bind another tab" {
     var queue: Queue = .{};
-    defer queue.deinit(std.testing.allocator);
+    defer queue.deinit();
     const first = pageToken("0123456789abcdef0123456789abcdef").?;
     const second = pageToken("abcdef0123456789abcdef0123456789").?;
     try std.testing.expect(pageToken("bind") == null);
     try std.testing.expect(pageToken("x123456789abcdef0123456789abcdef") == null);
-    try queue.enqueue(std.testing.allocator, .{ .action = .shared1, .window = 2 }, 1, null);
-    try queue.enqueue(std.testing.allocator, .{ .action = .chat_send, .window = 2 }, 1, null);
+    try queue.enqueue(.{ .action = .shared1, .window = 2 }, 1, null);
+    try queue.enqueue(.{ .action = .chat_send, .window = 2 }, 1, null);
     var running = queue.nextTicket().?;
     try std.testing.expect(running.bindPage(first));
     try std.testing.expect(!running.bindPage(second));
@@ -379,24 +403,23 @@ test "queued input retains its tab proof and a new generation may bind another t
     try std.testing.expectEqual(first, queue.page.?);
     stale.finish(false);
     try std.testing.expect(queue.page == null);
-    try queue.enqueue(std.testing.allocator, .{ .action = .chat_send, .window = 2 }, 1, null);
+    try queue.enqueue(.{ .action = .chat_send, .window = 2 }, 1, null);
     var next_ticket = queue.nextTicket().?;
     defer next_ticket.deinit();
     try std.testing.expect(next_ticket.bindPage(second));
 }
 
 test "a window change discards old page proofs and preserves the waiting successor" {
-    const allocator = std.testing.allocator;
     var queue: Queue = .{};
-    defer queue.deinit(allocator);
-    try queue.enqueue(allocator, .{ .action = .chat_clear, .window = 23 }, 1, null);
+    defer queue.deinit();
+    try queue.enqueue(.{ .action = .chat_clear, .window = 23 }, 1, null);
     var old = queue.nextTicket().?;
     try std.testing.expect(old.bindVideo("ZigTest0001".*));
     try std.testing.expect(old.bindPage(pageToken("0123456789abcdef0123456789abcdef").?));
     try std.testing.expect(queue.focus.save("a1b2c3"));
-    try queue.enqueue(allocator, .{ .action = .chat_focus, .window = 23 }, 1, null);
+    try queue.enqueue(.{ .action = .chat_focus, .window = 23 }, 1, null);
 
-    try queue.enqueue(allocator, .{ .action = .chat_send, .window = 24 }, 1, null);
+    try queue.enqueue(.{ .action = .chat_send, .window = 24 }, 1, null);
     try std.testing.expect(!queue.accepts(old.command, 23));
     try std.testing.expect(!old.isCurrent());
     // Stale ticket cannot pollute the cancelled/successor generation with old video/page proofs.
@@ -413,6 +436,23 @@ test "a window change discards old page proofs and preserves the waiting success
     try std.testing.expect(successor.bindPage(pageToken("abcdef0123456789abcdef0123456789").?));
     successor.finish(true);
     try std.testing.expect(!queue.busy());
+}
+
+test "stale generation finish cannot clear active flag of an already-running successor" {
+    var queue: Queue = .{};
+    defer queue.deinit();
+    try queue.enqueue(.{ .action = .chat_focus, .window = 10 }, 1, null);
+    const stale_cmd = queue.next().?;
+    queue.cancel();
+    // Manually settle gen-0 so gen-1 starts, then verify a late gen-0 finish leaves gen-1 active.
+    queue.finish(stale_cmd, false);
+    try queue.enqueue(.{ .action = .chat_send, .window = 11 }, 1, null);
+    var active_ticket = queue.nextTicket().?;
+    defer active_ticket.deinit();
+    try std.testing.expect(queue.active);
+    queue.finish(.{ .event = .{ .action = .chat_focus, .window = 10 }, .generation = stale_cmd.generation, .library = 1 }, false);
+    try std.testing.expect(queue.active);
+    try std.testing.expect(queue.accepts(active_ticket.command, 11));
 }
 
 pub const Reaction = struct {
@@ -497,11 +537,10 @@ pub const Reaction = struct {
 };
 
 test "the queue binds the video to one target and discards only the stale session" {
-    const allocator = std.testing.allocator;
     var queue: Queue = .{};
-    defer queue.deinit(allocator);
-    try queue.enqueue(allocator, .{ .action = .chat_focus, .window = 23 }, 7, null);
-    try queue.enqueue(allocator, .{ .action = .shared1, .window = 23 }, 7, null);
+    defer queue.deinit();
+    try queue.enqueue(.{ .action = .chat_focus, .window = 23 }, 7, null);
+    try queue.enqueue(.{ .action = .shared1, .window = 23 }, 7, null);
     var first = queue.nextTicket().?;
     try std.testing.expect(queue.accepts(first.command, 23) and !queue.accepts(first.command, 24));
     try std.testing.expect(first.bindVideo("ZigTest0001".*));
@@ -514,7 +553,7 @@ test "the queue binds the video to one target and discards only the stale sessio
     try std.testing.expectEqualStrings("a1b2c3", queue.focus.take(&token));
     try std.testing.expectEqualStrings("", queue.focus.take(&token));
     queue.cancel();
-    try queue.enqueue(allocator, .{ .action = .shared2, .window = 24 }, 8, null);
+    try queue.enqueue(.{ .action = .shared2, .window = 24 }, 8, null);
     try std.testing.expect(!queue.accepts(old.command, 24));
     try std.testing.expect(!old.bindVideo("ZigTest0001".*));
     old.finish(false);
@@ -522,16 +561,15 @@ test "the queue binds the video to one target and discards only the stale sessio
 }
 
 test "a quick reaction keeps its video and queue until it reaches a terminal result" {
-    const allocator = std.testing.allocator;
     const video = "ZigTest0001".*;
     var queue: Queue = .{};
-    defer queue.deinit(allocator);
+    defer queue.deinit();
 
-    try queue.enqueue(allocator, .{ .action = .reaction, .window = 23 }, 7, null);
+    try queue.enqueue(.{ .action = .reaction, .window = 23 }, 7, null);
     var ticket = queue.nextTicket().?;
     try std.testing.expect(ticket.bindVideo(video));
     var job: Reaction = .{ .target = 23, .video = video, .page = @splat(0), .kind = 1, .count = 2, .interval = 0 };
-    try queue.enqueue(allocator, .{ .action = .shared1, .window = 23 }, 7, video);
+    try queue.enqueue(.{ .action = .shared1, .window = 23 }, 7, video);
     try std.testing.expect(queue.next() == null);
     try std.testing.expect(job.begin(0) and job.acknowledge(true));
     try std.testing.expect(!job.succeeded());
@@ -546,20 +584,19 @@ test "a quick reaction keeps its video and queue until it reaches a terminal res
 }
 
 test "a failed quick reaction clears its own generation and preserves a replacement" {
-    const allocator = std.testing.allocator;
     const video = "ZigTest0001".*;
     var queue: Queue = .{};
-    defer queue.deinit(allocator);
+    defer queue.deinit();
 
-    try queue.enqueue(allocator, .{ .action = .reaction, .window = 23 }, 7, video);
+    try queue.enqueue(.{ .action = .reaction, .window = 23 }, 7, video);
     var failed = queue.nextTicket().?;
-    try queue.enqueue(allocator, .{ .action = .shared1, .window = 23 }, 7, video);
+    try queue.enqueue(.{ .action = .shared1, .window = 23 }, 7, video);
     failed.finish(false);
     try std.testing.expect(!queue.busy());
 
-    try queue.enqueue(allocator, .{ .action = .reaction, .window = 23 }, 7, video);
+    try queue.enqueue(.{ .action = .reaction, .window = 23 }, 7, video);
     var stale = queue.nextTicket().?;
-    try queue.enqueue(allocator, .{ .action = .shared2, .window = 24 }, 7, "ZigTest0002".*);
+    try queue.enqueue(.{ .action = .shared2, .window = 24 }, 7, "ZigTest0002".*);
     try std.testing.expect(!queue.accepts(stale.command, 23));
     stale.finish(false);
     var successor = queue.nextTicket().?;

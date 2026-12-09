@@ -6,21 +6,15 @@ const digest_len = std.crypto.hash.sha2.Sha256.digest_length;
 pub const Digest = [digest_len]u8;
 pub const HexDigest = [digest_len * 2]u8;
 
-const MoveFileExW = windows.kernel32.MoveFileExW;
-const QueryFullProcessImageNameW = abi.QueryFullProcessImageNameW;
+const MoveFileExW = abi.MoveFileExW;
 
 pub fn queryProcessImageW(allocator: std.mem.Allocator, process: windows.HANDLE) ![:0]u16 {
     var stack_buf: [1024]u16 = undefined;
-    var length: windows.DWORD = stack_buf.len;
-    if (QueryFullProcessImageNameW(process, 0, &stack_buf, &length) != 0) {
-        return allocator.dupeZ(u16, stack_buf[0..length]);
-    }
-    if (windows.GetLastError() != .INSUFFICIENT_BUFFER) return error.ProcessImagePathUnavailable;
-    const heap_buf = try allocator.alloc(u16, 32768);
-    defer allocator.free(heap_buf);
-    length = @intCast(heap_buf.len);
-    if (QueryFullProcessImageNameW(process, 0, heap_buf.ptr, &length) == 0) return error.ProcessImagePathUnavailable;
-    return allocator.dupeZ(u16, heap_buf[0..length]);
+    var heap_buf: ?[]u16 = null;
+    defer if (heap_buf) |buf| allocator.free(buf);
+    const wide = (try abi.queryProcessHandleImageNameW(allocator, @ptrCast(process), &stack_buf, &heap_buf)) orelse
+        return error.ProcessImagePathUnavailable;
+    return allocator.dupeZ(u16, wide);
 }
 
 pub fn digest(bytes: []const u8) Digest {
@@ -206,22 +200,22 @@ pub const toExtendedWinPathW = abi.toExtendedWinPathW;
 pub fn openImmutable(allocator: std.mem.Allocator, absolute_path: []const u8) !std.fs.File {
     const path = try toExtendedWinPathW(allocator, absolute_path);
     defer allocator.free(path);
-    const handle = windows.kernel32.CreateFileW(
+    const handle = abi.CreateFileW(
         path.ptr,
-        windows.GENERIC_READ,
-        windows.FILE_SHARE_READ,
+        abi.GENERIC_READ,
+        abi.FILE_SHARE_READ,
         null,
-        windows.OPEN_EXISTING,
-        windows.FILE_ATTRIBUTE_NORMAL,
+        abi.OPEN_EXISTING,
+        abi.FILE_ATTRIBUTE_NORMAL,
         null,
     );
-    if (handle == windows.INVALID_HANDLE_VALUE) return switch (windows.GetLastError()) {
-        .FILE_NOT_FOUND, .PATH_NOT_FOUND => error.FileNotFound,
-        .SHARING_VIOLATION => error.InputInUse,
-        .ACCESS_DENIED => error.AccessDenied,
+    if (handle == abi.INVALID_HANDLE_VALUE) return switch (abi.GetLastError()) {
+        abi.ERROR_FILE_NOT_FOUND, abi.ERROR_PATH_NOT_FOUND => error.FileNotFound,
+        abi.ERROR_SHARING_VIOLATION => error.InputInUse,
+        abi.ERROR_ACCESS_DENIED => error.AccessDenied,
         else => error.CouldNotReadImmutableInput,
     };
-    return .{ .handle = handle };
+    return .{ .handle = @ptrCast(handle.?) };
 }
 
 pub fn printStdout(comptime format: []const u8, args: anytype) !void {
@@ -257,9 +251,9 @@ pub const OutputPath = struct {
     parent: []const u8,
 };
 
-/// Resolves `output` relative to cwd, rejects an already-existing target with `error.OutputExists`,
-/// ensures its parent directory exists, and returns the owned `absolute` path and borrowed `parent` slice.
-pub fn prepareNewOutputPath(allocator: std.mem.Allocator, output: []const u8) !OutputPath {
+/// Resolves `output` relative to cwd and rejects an already-existing target with `error.OutputExists`
+/// WITHOUT creating any parent directories on disk.
+pub fn resolveNewOutputPath(allocator: std.mem.Allocator, output: []const u8) !OutputPath {
     const cwd_path = try std.process.getCwdAlloc(allocator);
     defer allocator.free(cwd_path);
     const absolute = try std.fs.path.resolve(allocator, &.{ cwd_path, output });
@@ -270,8 +264,16 @@ pub fn prepareNewOutputPath(allocator: std.mem.Allocator, output: []const u8) !O
         return err;
     }
     const parent = std.fs.path.dirname(absolute) orelse return error.InvalidOutputDirectory;
-    try std.fs.cwd().makePath(parent);
     return .{ .absolute = absolute, .parent = parent };
+}
+
+/// Resolves `output` relative to cwd, rejects an already-existing target with `error.OutputExists`,
+/// ensures its parent directory exists, and returns the owned `absolute` path and borrowed `parent` slice.
+pub fn prepareNewOutputPath(allocator: std.mem.Allocator, output: []const u8) !OutputPath {
+    const out = try resolveNewOutputPath(allocator, output);
+    errdefer allocator.free(out.absolute);
+    try std.fs.cwd().makePath(out.parent);
+    return out;
 }
 
 pub const RetryPolicy = struct {
@@ -310,11 +312,11 @@ pub fn publishWithPolicy(allocator: std.mem.Allocator, source: []const u8, desti
     defer allocator.free(destination_w);
     const attempts = @max(@as(usize, 1), policy.max_attempts);
     for (0..attempts) |attempt| {
-        if (MoveFileExW(source_w.ptr, destination_w.ptr, windows.MOVEFILE_WRITE_THROUGH) != 0) return;
-        const cause = windows.GetLastError();
+        if (MoveFileExW(source_w.ptr, destination_w.ptr, abi.MOVEFILE_WRITE_THROUGH) != 0) return;
+        const cause = abi.GetLastError();
         switch (cause) {
-            .ALREADY_EXISTS, .FILE_EXISTS => return error.OutputExists,
-            .SHARING_VIOLATION, .ACCESS_DENIED => {
+            abi.ERROR_ALREADY_EXISTS, abi.ERROR_FILE_EXISTS => return error.OutputExists,
+            abi.ERROR_SHARING_VIOLATION, abi.ERROR_ACCESS_DENIED => {
                 // Windows Defender can briefly hold a newly created executable for scanning (up to ~2s).
                 if (std.fs.cwd().access(destination, .{})) |_| {
                     return error.OutputExists;
@@ -326,7 +328,7 @@ pub fn publishWithPolicy(allocator: std.mem.Allocator, source: []const u8, desti
             },
             else => {},
         }
-        std.debug.print("MoveFileExW {d}\n", .{@intFromEnum(cause)});
+        std.debug.print("MoveFileExW {d}\n", .{cause});
         return error.PublishFailed;
     }
     unreachable;

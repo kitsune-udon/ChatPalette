@@ -259,7 +259,7 @@ test "P0-3 and P0-4: chat_focus_and_clear rejects same-video tab switch, reactio
         .fg_loss_state = .wrong_window,
         .obs = &obs,
     };
-    try t.expect(!try worker.validateResolvedPage(t.allocator, fg_ctx, video, .{ .fg_loss_state = .wrong_window, .reconfirm_new_video = false }, &fg_loss_reply));
+    try t.expect(!try worker.validateResolvedPage(fg_ctx, video, .{ .fg_loss_state = .wrong_window, .reconfirm_new_video = false }, &fg_loss_reply));
     try t.expectEqual(framing.State.wrong_window, fg_loss_reply.state);
 }
 
@@ -375,7 +375,7 @@ test "V27-11B regressions: resolve video guard, reaction foreground guard, store
     defer obs_tab.deinit();
     try t.expectEqual(
         uia_input.FocusedInputResult.document_changed,
-        try uia_input.focusedInputObserved(&worker.client, win_ref, null, null, &doc_a.element, &obs_tab, t.allocator, null),
+        try uia_input.focusedInputObserved(&worker.client, win_ref, null, null, &doc_a.element, &obs_tab, .{}, t.allocator, null),
     );
 
     // 7. PageSessionCache.cachedChat updates slot LRU tick on hit.
@@ -454,13 +454,12 @@ test "V29-13B regressions: react short-circuits background tab before DOM scan, 
     provider.setFocusObservations(&chat_a, &chat_a);
     var obs_chat: uia_chrome.RequestObservation = .{};
     defer obs_chat.deinit();
-    switch (try uia_input.focusedInputObserved(&worker.client, &window, null, .{ .element = &chat_a.element, .kind = .chat }, &doc_a.element, &obs_chat, t.allocator, null)) {
+    switch (try uia_input.focusedInputObserved(&worker.client, &window, null, .{ .element = &chat_a.element, .kind = .chat }, &doc_a.element, &obs_chat, .{}, t.allocator, null)) {
         .matched => |found| {
             var owned = found;
             defer owned.deinit();
             try t.expectEqual(domain.youtube.InputKind.chat, owned.kind);
             try t.expectEqual(&chat_a.element, owned.element.get().?);
-            try t.expectEqual(&doc_a.element, owned.document.get().?);
         },
         else => return error.ExpectedChatMatch,
     }
@@ -557,7 +556,7 @@ test "V38 22B regressions: findAddressInChrome BFS path, transient focus cache r
 
     var obs: uia_chrome.RequestObservation = .{ .prefer_full_focused = true };
     defer obs.deinit();
-    const resolved = try uia_doc.resolveForegroundDocument(&client, &window, &obs);
+    const resolved = try uia_doc.resolveForegroundDocument(&client, &window, &obs, .{});
     switch (resolved) {
         .document => |owned_doc| {
             var doc = owned_doc;
@@ -566,7 +565,7 @@ test "V38 22B regressions: findAddressInChrome BFS path, transient focus cache r
         else => return error.TestUnexpectedResult,
     }
     try t.expect(!obs.isFocusQueried());
-    var chat_obs = try uia_input.focusedInputObserved(&client, &window, null, null, &doc_node.element, &obs, t.allocator, null);
+    var chat_obs = try uia_input.focusedInputObserved(&client, &window, null, null, &doc_node.element, &obs, .{}, t.allocator, null);
     defer if (chat_obs == .matched) chat_obs.matched.deinit();
     try t.expect(chat_obs == .matched and chat_obs.matched.kind == .chat);
 
@@ -672,6 +671,7 @@ test "V40 24B regressions: matched_expected host check, switchWalkerOnce, addres
             .{ .element = &other_cached.element, .kind = .chat },
             &doc.element,
             &obs,
+            .{},
             t.allocator,
             null,
         );
@@ -685,7 +685,7 @@ test "V40 24B regressions: matched_expected host check, switchWalkerOnce, addres
         var client = provider.client();
         var window = provider.windowWithDocumentWalker();
         defer window.deinit();
-        var walk = uia_core.AncestorWalker.init(client.raw.get().?, try client.cacheFor(.ancestor), &leaf_span.element, 4);
+        var walk = uia_core.AncestorWalker.init(client.raw.get().?, try client.cacheFor(.ancestor), &leaf_span.element, 4, .{});
         defer walk.deinit();
         try walk.advance();
         try t.expectEqual(@as(usize, 1), walk.depth);
@@ -834,12 +834,14 @@ test "V40 24B regressions: matched_expected host check, switchWalkerOnce, addres
         provider.setFocusObservations(&doc, &doc);
         defer provider.setFocusObservations(null, null);
 
+        // Bind PageSession first, then cold `reaction_send(.token)` invokes button and populates reaction cache.
         const vid: uia_core.Video = "V40Test0001".*;
+        const page_tok = worker.sessions.insertPageSession(provider.hwnd, &doc.element, vid);
         var send_reply: Reply = .{};
         try worker.execute(t.allocator, .{
             .hwnd = provider.hwnd,
             .video = vid,
-            .page = .bind,
+            .page = .{ .token = page_tok },
             .op = .{ .reaction_send = .{ .reaction = 1 } },
         }, &send_reply);
         try t.expectEqual(framing.State.operated, send_reply.state);

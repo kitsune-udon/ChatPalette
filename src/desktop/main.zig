@@ -87,6 +87,7 @@ pub fn reportStartupError(mode: ?Startup, err: anyerror) void {
         error.InstanceNotResponding,
         error.InstallKeyboardHook,
         error.SettingsResetCancelled,
+        error.StartupHandled,
         => return,
         error.InvalidStartupArguments => {
             messages.messageBox(null, "起動引数が不正です。引数なし、--smoke、--quiet のいずれかで起動してください。", windows.wide("起動エラー"), win.MB_ICONWARNING);
@@ -112,6 +113,7 @@ fn runResident(mode: Startup, dir: []const u8, window_name: [:0]const u16) !bool
             } else |_| {
                 messages.messageBox(null, guidance, windows.wide("起動エラー"), win.MB_ICONWARNING);
             }
+            return error.StartupHandled;
         }
         return failure;
     };
@@ -164,9 +166,38 @@ fn runResident(mode: Startup, dir: []const u8, window_name: [:0]const u16) !bool
     return app.coordinator.isRestarting();
 }
 
+/// Unified post-operation / post-blocker reconciler owned by the host orchestrator:
+/// builds `interactionState` once on the common path, directly resumes paused reaction timers,
+/// finishes pending quit/drain, and syncs palette buttons.
+pub fn reconcileRuntimeState(app: *App, schedule_drain: bool) void {
+    if (app.isSessionEnded()) return;
+    // Clear any coalesced `.popup_closed` wake so synchronous reconciliation does not run twice.
+    app.events.clearReconcile();
+    if (app.ui.palette.window != null and !app.isModal()) {
+        _ = app.ui.palette.retryParentRestore();
+    }
+    var state = app.interactionState();
+    if (app.active_job == null and app.reactions.isRunning() and
+        !app.reactions.initializing_activity and
+        !app.reactions.timer.isArmed() and !app.reactions.advance_queued and
+        interaction.Policy.canAdvanceReactionTimer(state))
+    {
+        app_reaction.resumeReactionTimersAfterPopup(app);
+        state = app.interactionState();
+    }
+    if (app.active_job == null) {
+        if (app_state.finishQuitWith(app, state)) {
+            state = app.interactionState();
+        } else if (schedule_drain and !app.reactions.isSending()) {
+            app.scheduleDrain();
+        }
+    }
+    app_state.syncOperationButtonsWith(app, state);
+}
+
 /// Runs a due reaction timer (`matched` from `WM_TIMER`, or `null` to consume the high-resolution waitable
 /// timer) only when policy allows; otherwise cancels both the waitable handle and the backup `WM_TIMER`
-/// while blocked, and `reconcileRuntimeState` explicitly resumes reaction timers once unblocked.
+/// while blocked so `reconcileRuntimeState` resumes it once unblocked.
 fn dispatchReactionTimer(app: *App, matched: ?app_state.ReactionTimer.Kind) void {
     if (!interaction.Policy.canAdvanceReactionTimer(app.interactionState())) {
         app.reactions.timer.cancel(app.window);
@@ -174,7 +205,10 @@ fn dispatchReactionTimer(app: *App, matched: ?app_state.ReactionTimer.Kind) void
     }
     const kind = matched orelse app.reactions.timer.consumeWaitable(app.window) orelse return;
     switch (kind) {
-        .preparation => app_reaction.prepareNow(app),
+        .preparation => {
+            app_reaction.prepareNow(app);
+            if (app.active_job == null) reconcileRuntimeState(app, true);
+        },
         .send => app_reaction.advanceReaction(app),
     }
 }
@@ -199,11 +233,11 @@ pub fn openSettings(path: []const u8, mode: Startup) !Settings {
             const len = std.mem.indexOfScalar(u16, &wide, 0) orelse wide.len - 1;
             const choice = windows.messageBoxW(null, wide[0..len :0], windows.wide("設定の復旧"), win.MB_ABORTRETRYIGNORE | win.MB_ICONERROR | win.MB_DEFBUTTON1);
             if (choice == win.IDRETRY) continue;
-            if (choice != win.IDIGNORE) return failure;
+            if (choice != win.IDIGNORE) return error.StartupHandled;
             if (windows.messageBoxW(null, windows.wide("設定ファイルを退避し、空の設定で起動しますか？"), windows.wide("初期化の確認"), win.MB_YESNO | win.MB_ICONWARNING | win.MB_DEFBUTTON2) != win.IDYES) continue;
             const moved = storage.backupForReset(allocator, path) catch |cause| {
                 messages.reportBackupFailure(path, cause);
-                return cause;
+                return error.StartupHandled;
             };
             allocator.free(moved);
         }
@@ -223,8 +257,9 @@ pub fn drain(app: *App) void {
     const state = app.interactionState();
     if (!interaction.Policy.canDrain(state)) {
         if (interaction.Policy.shouldCancelQueueOnBlockedDrain(state)) {
-            if (!app.queue.active and app.queue.pending.items.len != 0) app.queue.cancel();
+            if (!app.queue.active and app.queue.pendingLen() != 0) app.queue.cancel();
         }
+        app_state.syncOperationButtons(app);
         return;
     }
     var ticket = app.queue.nextTicket() orelse return;
@@ -240,26 +275,26 @@ pub fn drain(app: *App) void {
     }
     const target = command.event.window;
     if (!app_reaction.checkCommandTarget(app, &ticket)) {
-        if (quick and app.reactions.activity == .starting) app.reactions.activity = .idle;
+        if (quick and app.reactions.activity == .starting) app.reactions.clearActivity();
         ticket.finish(false);
-        app_state.finishAndSchedule(app);
+        reconcileRuntimeState(app, true);
         return;
     }
     const action = command.event.action;
     if (action == .palette) {
         show(app, .{ .shortcut = ticket.take() });
         if (app.active_job != null) return;
-        app_state.finishAndSchedule(app);
+        reconcileRuntimeState(app, true);
         return;
     }
     if (input.browser(@ptrFromInt(target)) == null) {
         if (action == .reaction) _ = app_reaction.failReactionStart(app, &ticket, .wrong_window);
         ticket.finish(false);
-        app_state.finishAndSchedule(app);
+        reconcileRuntimeState(app, true);
         return;
     }
     app_input.startShortcut(app, &ticket);
-    if (app.active_job == null and !app.reactions.isSending()) app_state.finishAndSchedule(app);
+    if (app.active_job == null and !app.reactions.isSending()) reconcileRuntimeState(app, true);
 }
 
 pub fn finishShowAfterDetectWithStatus(
@@ -271,7 +306,7 @@ pub fn finishShowAfterDetectWithStatus(
     defer target_source.deinit();
     if (app.isQuitting()) {
         target_source.finishShortcut(false);
-        return app_state.reconcileRuntimeState(app, false);
+        return reconcileRuntimeState(app, false);
     }
     const existed = app.ui.palette.window != null;
     if (!app_ui.ensurePalette(app)) return;
@@ -316,21 +351,28 @@ pub fn show(app: *App, target_source_in: app_state.PaletteTarget) void {
         .allow => {},
     }
     const active_window = app.foregroundWindow();
+    const active_is_browser = input.browser(active_window) != null;
+    var target_is_browser = false;
     if (target_source == .tray) {
-        if (input.browser(active_window) != null) {
+        if (active_is_browser) {
             app.target = active_window;
-        } else if (app.target != null and input.browser(app.target) == null) {
-            app.target = null;
+            target_is_browser = true;
+        } else if (app.target != null) {
+            target_is_browser = input.browser(app.target) != null;
+            if (!target_is_browser) app.target = null;
         }
-    } else if (target_source != .previous_target) {
+    } else {
         if (target_source == .shortcut and windows.number(active_window) != target_source.shortcut.command.event.window) return;
-        if (input.browser(active_window) != null) {
+        if (active_is_browser) {
             app.target = active_window;
+            target_is_browser = true;
         } else {
             var owner: win.DWORD = 0;
             _ = win.GetWindowThreadProcessId(active_window, &owner);
             if (owner != windows.core.GetCurrentProcessId()) {
                 app.target = null;
+            } else if (app.target != null) {
+                target_is_browser = input.browser(app.target) != null;
             }
         }
     }
@@ -338,8 +380,8 @@ pub fn show(app: *App, target_source_in: app_state.PaletteTarget) void {
     var need_detect = false;
     if (app.snapshot.data.preferences.auto_mode) {
         if (app.target != null and (target_source == .tray or active_window != null)) {
-            if (input.browser(app.target) == null) {
-                if (target_source == .previous_target or target_source == .active_window) app.target = null;
+            if (!target_is_browser) {
+                if (target_source == .active_window) app.target = null;
                 initial_status = messages.stateNotice(.unavailable);
             } else {
                 initial_status = "配信者を確認しています…";
@@ -404,12 +446,10 @@ pub fn requestRestart(app: *App) void {
         .updating_views => return app.notify("一覧を更新しています。完了後にもう一度操作してください。"),
         .recall_editor => return reportBlockedExit(app, .manager, true),
         .recall_modal => return reportBlockedExit(app, .modal, true),
+        .recall_shortcuts => return reportBlockedExit(app, .shortcuts, true),
         .reactions_busy => return app.notify("リアクション処理中です。停止してから押してください。"),
         .busy => return app.notify("前の処理を確認中です。完了後にもう一度押してください。"),
-        .allow => {
-            if (app.ui.palette.hasUnsavedShortcuts()) return reportBlockedExit(app, .shortcuts, true);
-            quit(app, true);
-        },
+        .allow => quit(app, true),
     }
 }
 
@@ -418,15 +458,15 @@ pub fn quit(app: *App, restarting: bool) void {
         .reject, .busy_notice => return,
         .recall_editor => return reportBlockedExit(app, .manager, restarting),
         .recall_modal => return reportBlockedExit(app, .modal, restarting),
+        .recall_shortcuts => return reportBlockedExit(app, .shortcuts, restarting),
         .allow => {},
     }
-    if (app.ui.palette.hasUnsavedShortcuts()) return reportBlockedExit(app, .shortcuts, restarting);
     app.coordinator.setLifecycle(if (restarting) .restarting else .quitting);
     if (app.coordinator.hasPopupMenu()) _ = win.EndMenu();
     app_reaction.stop(app);
-    // Cancel read-only in-flight worker requests immediately so quit() does not stall up to 8s.
+    // Abort any in-flight worker request immediately on quit so shutdown respects `worker_quit_cancel_ms`.
     if (app.active_job) |*active| {
-        if (active.state.isReadOnlyForQuit()) {
+        if (active.state != .stopping) {
             app.keyboard.bumpCancelEpoch();
             app.async_worker.cancelActiveForQuit();
         }
@@ -466,22 +506,19 @@ pub fn completeJob(app: *App, done: *transport.AsyncClient.Completed) void {
     defer current_job.deinit();
     current_job.input_target = null;
     var run_post_finish = true;
-    defer if (!app.isSessionEnded()) {
-        if (run_post_finish) {
-            app_state.reconcileRuntimeState(app, true);
-        } else {
-            app_state.syncOperationButtons(app);
+    defer {
+        if (!app.isSessionEnded()) {
+            if (run_post_finish) {
+                reconcileRuntimeState(app, true);
+            } else {
+                app_state.syncOperationButtons(app);
+            }
         }
-    };
+    }
 
     if (current_job.state == .stopping) {
         run_post_finish = false;
-        switch (done.outcome) {
-            .stopped, .failed => {
-                if (!app.isSessionEnded()) win.PostQuitMessage(0);
-            },
-            .reply => {},
-        }
+        if (!app.isSessionEnded()) win.PostQuitMessage(0);
         return;
     }
     const validated = app_state.validateCompletedReply(app, &current_job, done);
@@ -509,11 +546,17 @@ fn onAsyncWorkerDone(ctx: *anyopaque, request_id: u64) void {
 fn dispatchHostCommand(ctx: *anyopaque, command: host_bridge.HostCommand) void {
     const app: *App = @ptrCast(@alignCast(ctx));
     switch (command) {
-        .palette_insert => |index| app_input.insertFromPalette(app, index),
+        .palette_insert => |index| {
+            app_input.insertFromPalette(app, index);
+            if (app.active_job == null) reconcileRuntimeState(app, true);
+        },
         .palette_stop => app_reaction.stop(app),
         .palette_support => |anchor| contextMenu(app, .palette, anchor),
         .palette_reaction_menu => |anchor| reactionMenu(app, anchor),
-        .palette_mode => |automatic| app_channel.changeMode(app, automatic),
+        .palette_mode => |automatic| {
+            app_channel.changeMode(app, automatic);
+            if (app.active_job == null) reconcileRuntimeState(app, false);
+        },
         .palette_profile => |index| app_ui.changeProfile(app, index),
         .palette_reaction => |rx| app_reaction.paletteReaction(app, rx.choice, rx.save_defaults),
         .palette_key_capture => |active| {
@@ -530,10 +573,10 @@ fn dispatchHostCommand(ctx: *anyopaque, command: host_bridge.HostCommand) void {
                 app.acquireLibraryEditorModal(st.owner);
             } else {
                 app.releaseLibraryEditorModal();
-                app.onBlockerReleased(.queued);
+                app.notifyBlockerReleased();
             }
         },
-        .post_event => |ev| app.postHostEvent(ev),
+        .request_stop_reaction => app.postHostEvent(.stop_reaction),
         .nested_loop => |entering| app.notifyWindowNestedLoop(entering),
     }
 }
@@ -554,7 +597,7 @@ fn dispatchHostQuery(ctx: *anyopaque, query: host_bridge.HostQuery) bool {
             verify.display_name,
         ),
         .library_confirm => |c| app.confirmLibraryDialog(c.parent, c.text, c.title, c.flags),
-        .shortcut_save => |draft| app_ui.saveShortcutDraft(app, draft.dialog, draft.keys),
+        .shortcut_save => |draft| app_ui.saveShortcutDraft(app, draft.keys),
         .shortcut_confirm => |c| app.confirmDialog(c.parent, c.text, c.title, c.flags),
     };
 }
@@ -572,7 +615,6 @@ pub fn attachHost(app: *App) !void {
         .query_fn = dispatchHostQuery,
     };
     app.host_port = port;
-    app.resume_reaction_fn = app_reaction.resumeReactionTimersAfterPopup;
     app.ui.palette.shell.host_port = port;
     app.ui.palette.attachStorage(app.db, &app.snapshot);
     app.keyboard.user_data = app;
@@ -589,7 +631,6 @@ pub fn openApp(app: *App, owner: [:0]const u16) !void {
     app.window = win.CreateWindowExW(0, instance.class_name, owner, 0, 0, 0, 0, 0, null, null, win.GetModuleHandleW(null), app) orelse return error.CreateDesktopWindow;
     app.events.attachWindow(app.window);
     app.ui.palette.deferHiddenRefreshSnapshot(&app.snapshot, app.effectiveProfileId());
-    app_state.updateReactionButtons(app);
     try app.keyboard.install(try shortcuts.validate(app.snapshot.data.preferences.shortcut_keys));
     app.keyboard.bindHotkeyWindow(app.window);
     app.session_notification.register(app.window);
@@ -604,12 +645,12 @@ pub fn drainHostEvents(app: *App) void {
     // and `.stop_reaction` without freezing.
     while (app.events.pop()) |event| {
         switch (event) {
-            .drain => {
-                app_state.syncOperationButtons(app);
-                drain(app);
+            .drain => drain(app),
+            .advance_reaction => |generation| if (generation == app.reactions.generation) {
+                app.reactions.advance_queued = false;
+                app_reaction.advanceReaction(app);
             },
-            .advance_reaction => |generation| if (generation == app.reactions.generation) app_reaction.advanceReaction(app),
-            .popup_closed => app_state.reconcileRuntimeState(app, true),
+            .popup_closed => reconcileRuntimeState(app, true),
             .stop_reaction => app_reaction.stop(app),
             .shortcut => |ev| processShortcutEvent(app, ev),
             .worker_done => |request_id| handleWorkerDone(app, request_id),
@@ -620,7 +661,7 @@ pub fn drainHostEvents(app: *App) void {
 
 fn finishPopupMenu(app: *App, command: u16) void {
     if (command != 0 and !app.isQuitting()) menuCommand(app, command);
-    app.onBlockerReleased(.immediate);
+    reconcileRuntimeState(app, true);
 }
 
 pub fn contextMenu(app: *App, source: MenuSource, anchor: win.HWND) void {
@@ -634,7 +675,7 @@ pub fn contextMenu(app: *App, source: MenuSource, anchor: win.HWND) void {
             app.recallActiveModal();
             return;
         },
-        .busy_notice, .reject => return,
+        .recall_shortcuts, .busy_notice, .reject => return,
     }
     const owner = if (source == .tray) app.window else app.dialogParent();
     const command = blk: {
@@ -672,10 +713,10 @@ pub fn menuCommand(app: *App, command: u16) void {
 pub fn dialogCommand(app: *App, command: u16) void {
     if (!app.canStartEdit()) return;
     const owner = app.dialogParent();
-    const guard = app.enterModal(.file_picker, owner);
+    const guard = app.enterModal(.confirm_box, owner);
     defer {
         guard.end();
-        app.onBlockerReleased(.immediate);
+        reconcileRuntimeState(app, true);
     }
     app_state.syncOperationButtons(app);
     app_ui.runFileDialog(app, command, owner) catch |failure| {
@@ -687,11 +728,8 @@ pub fn keyboardContext(user_data: ?*anyopaque, action: shortcuts.Action) input.S
     const ptr = user_data orelse return .{ .window = 0, .browser = false, .stoppable = false };
     const app: *App = @ptrCast(@alignCast(ptr));
     const target = app.foregroundWindow();
-    if (app.ui.palette.isKeyCaptureActive()) {
-        return .{ .window = windows.number(target), .browser = false, .stoppable = false, .suspended = true };
-    }
     const decision = interaction.Policy.shortcutHook(
-        app.interactionStateWithForeground(target),
+        app.interactionState(),
         action,
     );
     return .{
@@ -724,7 +762,7 @@ fn dispatchShortcutDecision(app: *App, decision: interaction.ShortcutDispatchDec
             return false;
         },
         .present_reaction => {
-            if (!app.isQuitting() and (app.reactions.isRunning() or app.reactions.hide_at != null))
+            if (!app.isQuitting() and app.reactions.isRunning())
                 app.ui.reaction_progress.show();
             return false;
         },
@@ -738,7 +776,6 @@ pub fn processShortcutEvent(app: *App, event: shortcuts.Event) void {
         return;
     }
     if (!app.foreground(event.window)) return;
-    if (app.ui.palette.isKeyCaptureActive()) return;
     const decision = interaction.Policy.shortcutDispatch(app.interactionState(), event.action);
     if (!dispatchShortcutDecision(app, decision)) return;
     const video = switch (app.reactions.activity) {
@@ -747,8 +784,9 @@ pub fn processShortcutEvent(app: *App, event: shortcuts.Event) void {
         .starting, .idle => null,
     };
     const generation = app.queue.generation;
-    app.queue.enqueueShortcut(allocator, &app.snapshot, app.library_revision, event, video) catch {
+    app.queue.enqueueShortcut(&app.snapshot, app.library_revision, event, video) catch {
         app.keyboard.bumpCancelEpoch();
+        app.async_worker.abortActiveHttp();
         app.queue.cancel();
         app_state.syncOperationButtons(app);
         return;
@@ -758,6 +796,7 @@ pub fn processShortcutEvent(app: *App, event: shortcuts.Event) void {
     if (app.active_job) |*job| {
         if (job.inputTargetChanged(gen_changed, event.window)) {
             app.keyboard.bumpCancelEpoch();
+            app.async_worker.abortActiveHttp();
         }
     }
     drain(app);
@@ -769,16 +808,17 @@ pub fn messageHandler(hwnd: win.HWND, message: win.UINT, wparam: win.WPARAM, lpa
 }
 
 fn handlePaletteHotkey(app: *App) void {
-    if (app.keyboard.palette_hotkey.suspended or app.ui.palette.isKeyCaptureActive()) return;
+    if (app.keyboard.palette_hotkey.suspended) return;
     const target = app.foregroundWindow();
     const target_num = windows.number(target);
     const snap = app.interactionState();
     if (interaction.Policy.shortcutHook(snap, .palette).suspended) return;
     if (!dispatchShortcutDecision(app, interaction.Policy.shortcutDispatch(snap, .palette))) return;
-    if (app.queue.busy() or app.isWorkerActive()) {
+    if (app.queue.busy()) {
         processShortcutEvent(app, .{ .action = .palette, .window = target_num });
         return;
     }
+    if (app.isWorkerActive()) return;
     // Present synchronously while Windows's `WM_HOTKEY` foreground activation token is active.
     show(app, .active_window);
 }
@@ -846,13 +886,17 @@ pub fn handleHostMessage(app: *App, hwnd: win.HWND, message: win.UINT, wparam: w
 }
 
 pub fn dispatch(app: *App, message: *win.MSG) void {
-    const idle_input = message.message == win.WM_MOUSEMOVE or message.message == win.WM_NCHITTEST or
-        message.message == win.WM_SETCURSOR or message.message == win.WM_PAINT;
-    const skip_dialog_filter = idle_input or message.message == win.WM_TIMER or message.message >= win.WM_APP;
-    if (!skip_dialog_filter and message.hwnd != null) {
-        const root = win.GetAncestor(message.hwnd, win.GA_ROOT);
-        if (root != null) {
-            if (app.ui.palette.activeEditorWindow() == root or app.ui.palette.window == root) {
+    const is_dialog_candidate = (message.message >= win.WM_KEYDOWN and message.message <= 0x0109) or
+        message.message == win.WM_MOUSEWHEEL;
+    if (is_dialog_candidate and message.hwnd != null and message.hwnd != app.window) {
+        const palette_hwnd = app.ui.palette.window;
+        const editor_hwnd = app.ui.palette.activeEditorWindow();
+        if (palette_hwnd != null or editor_hwnd != null) {
+            const root = if (message.hwnd == palette_hwnd or message.hwnd == editor_hwnd)
+                message.hwnd
+            else
+                win.GetAncestor(message.hwnd, win.GA_ROOT);
+            if (root != null and (editor_hwnd == root or palette_hwnd == root)) {
                 if (app.ui.palette.filterMessageForRoot(root, message)) return;
             }
         }

@@ -103,11 +103,11 @@ UI 基盤は 4 モジュールに責務分離します。
 |---|---|---|
 | ウィンドウ生成 API 封じ込め | `src/desktop/` 本番コード（`win.zig`・`window_shell.zig`・`main.zig` 除く） | `CreateWindowExWOutsideBoundary` |
 | 画面内での生 `ShowWindow` / `EnableWindow` 禁止 | `manifest.desktop_screen_files`（11 ファイル） | `DirectShowOrEnableInScreen` |
-| 配置 API 封じ込め | `MoveWindow` → `viewport.zig`、`SetWindowPos` → `win.zig` / `viewport.zig` | `MoveWindowOutsideViewport` / `SetWindowPosOutsideBoundary` |
+| 配置 API 封じ込め | `MoveWindow` → `viewport.zig`、`SetWindowPos` → `win.zig` | `MoveWindowOutsideViewport` / `SetWindowPosOutsideBoundary` |
 | App からの深層パレット内部参照禁止 | `src/desktop/{app_*,main}.zig` 本番コード | `DeepPaletteFieldAccess` |
 | UI 通知への生 `@errorName` 露出禁止 | `src/desktop/` 本番コード（`main.zig`・`messages.zig` 除く） | `RawErrorNameInDesktopUi` |
 | 生色リテラル禁止 | `src/desktop/` 本番コード（`win.zig` 除く） | `RawRgbOutsideTokens` |
-| パレットタブのスター型トポロジー | `manifest.palette_tab_files`（4 ファイル） | `PaletteCrossTabImport` |
+| パレットタブのスター型トポロジー | `manifest.palette_tab_files`（4 ファイル）および `manifest.palette_danmaku_helper_files`（2 ファイル） | `PaletteCrossTabImport` |
 | 画面からの上位依存禁止 | `manifest.desktop_screen_files`（11 ファイル） | `ForbiddenScreenImport` |
 | UI 設計契約の機械照合 | `ui_design.md` の `ui_screens`・`feedback_priority` 表 ↔ `manifest` / `FeedbackState` | `UiDesignDocDrift` |
 | UI 文言と利用者文書の一致 | `ui_contract.ui_labels` ↔ `docs/user/*.md` | `UiLabelDocDrift` |

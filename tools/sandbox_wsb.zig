@@ -101,6 +101,7 @@ pub const Layout = struct {
 
     pub fn create(alloc: std.mem.Allocator, output: []const u8) !Layout {
         try std.fs.cwd().makeDir(output);
+        errdefer std.fs.cwd().deleteTree(output) catch {};
         const absolute = try std.fs.cwd().realpathAlloc(alloc, output);
         const input_path = try std.fs.path.join(alloc, &.{ absolute, "input" });
         const evidence = try std.fs.path.join(alloc, &.{ absolute, "results" });
@@ -277,9 +278,24 @@ const SandboxCli = struct {
         try confirmStartedSession(alloc, id, json);
     }
 
+    fn writeListEvidence(self: SandboxCli, alloc: std.mem.Allocator, step: []const u8, stdout_bytes: []const u8) !void {
+        var logs = try self.evidence(alloc, step);
+        defer logs.close();
+        try files.writeNew(logs, "stdout.txt", stdout_bytes);
+        try files.writeNew(logs, "stderr.txt", "");
+    }
+
     /// Probes whether this specific session `id` is still active via bounded `wsb list --raw`,
-    /// falling back to Toolhelp32 only when `wsb list` fails.
-    fn probeSessionLiveness(self: SandboxCli, base_alloc: std.mem.Allocator, id: []const u8, timeout_ms: u32) LivenessState {
+    /// optionally returning the captured raw stdout in `captured_stdout` so callers can reuse it
+    /// as evidence without spawning a redundant `wsb list`.
+    fn probeSessionLivenessWithStdout(
+        self: SandboxCli,
+        base_alloc: std.mem.Allocator,
+        id: []const u8,
+        timeout_ms: u32,
+        out_alloc: ?std.mem.Allocator,
+        captured_stdout: ?*?[]const u8,
+    ) LivenessState {
         var scratch = std.heap.ArenaAllocator.init(base_alloc);
         defer scratch.deinit();
         const alloc = scratch.allocator();
@@ -294,7 +310,19 @@ const SandboxCli = struct {
             return if (pid == null) .gone else .unknown;
         };
         const sessions = readSessionList(alloc, stdout) catch return .unknown;
-        return if (sessionPresent(sessions, id)) .alive else .gone;
+        if (!sessionPresent(sessions, id)) {
+            if (out_alloc) |oa| {
+                if (captured_stdout) |dst| {
+                    dst.* = oa.dupe(u8, stdout) catch null;
+                }
+            }
+            return .gone;
+        }
+        return .alive;
+    }
+
+    fn probeSessionLiveness(self: SandboxCli, base_alloc: std.mem.Allocator, id: []const u8, timeout_ms: u32) LivenessState {
+        return self.probeSessionLivenessWithStdout(base_alloc, id, timeout_ms, null, null);
     }
 
     /// Unified bounded cleanup enforcing a strict 45 s wall-clock hard cap across EVERY
@@ -367,15 +395,21 @@ const SandboxCli = struct {
             waitForSandboxExit(&budget) catch {};
             return err;
         }
+        var gone_stdout: ?[]const u8 = null;
         const disappear_deadline = @min(cleanup_hard_cap_ns, @max(cleanup_budget_ns, budget.read() + 10 * std.time.ns_per_s));
         while (budget.read() < disappear_deadline) {
             const probe_ms = remainingCleanupBudgetMs(&budget, liveness_probe_timeout_ms) orelse break;
-            if (self.probeSessionLiveness(base_alloc, id, probe_ms) == .gone) break;
+            if (self.probeSessionLivenessWithStdout(base_alloc, id, probe_ms, alloc, &gone_stdout) == .gone) break;
             const sleep_ms = remainingCleanupBudgetMs(&budget, 250) orelse break;
             std.Thread.sleep(@as(u64, sleep_ms) * std.time.ns_per_ms);
         }
-        const post_list_ms = remainingCleanupBudgetMs(&budget, 5_000) orelse return connector_err orelse error.SandboxSessionStillPresent;
-        const remaining = try self.listWithTimeout(alloc, "session-after-cleanup", post_list_ms);
+        const remaining = if (gone_stdout) |captured| blk: {
+            try self.writeListEvidence(alloc, "session-after-cleanup", captured);
+            break :blk try readSessionList(alloc, captured);
+        } else blk: {
+            const post_list_ms = remainingCleanupBudgetMs(&budget, 5_000) orelse return connector_err orelse error.SandboxSessionStillPresent;
+            break :blk try self.listWithTimeout(alloc, "session-after-cleanup", post_list_ms);
+        };
         if (sessionPresent(remaining, id)) return connector_err orelse error.SandboxSessionStillPresent;
         if (remaining.len == 0) try waitForSandboxExit(&budget);
         if (connector_err) |err| return err;
@@ -413,8 +447,8 @@ fn finishSession(
         if (host_failure == null and guest_passed) return cleanup_failure orelse err;
     };
     if (cleanup_failure) |err| {
-        if (!guest_passed) {
-            std.debug.print("警告: ゲスト失敗に加えて Windows Sandbox セッションの自動終了にも失敗しました ({s})。`wsb list` で孤立セッションを確認してください。\n", .{@errorName(err)});
+        if (!guest_passed or host_failure != null) {
+            std.debug.print("警告: 実行失敗に加えて Windows Sandbox セッションの自動終了にも失敗しました ({s})。`wsb list` で孤立セッションを確認してください。\n", .{@errorName(err)});
         }
         if (host_failure == null) return err;
     }
@@ -436,6 +470,7 @@ pub const Host = struct {
     prepare_only: bool = true,
     mutex: ?win.HANDLE = null,
     cli_alias: ?[]const u8 = null,
+    preflight_stdout: ?[]const u8 = null,
 
     pub fn open(alloc: std.mem.Allocator, prepare_only: bool) !Host {
         if (prepare_only) return .{};
@@ -458,6 +493,7 @@ pub const Host = struct {
             64 * 1024,
         ) catch return error.SandboxSessionListFailed;
         try requireEmptySessionList(try readSessionList(alloc, preflight_stdout));
+        self.preflight_stdout = preflight_stdout;
         return self;
     }
 
@@ -481,7 +517,11 @@ pub const Host = struct {
             .alias = self.cli_alias orelse return error.SandboxSessionControllerRequired,
             .layout = layout,
         };
-        try requireEmptySessionList(try cli.list(alloc, "session-preflight"));
+        if (self.preflight_stdout) |captured| {
+            try cli.writeListEvidence(alloc, "session-preflight", captured);
+        } else {
+            try requireEmptySessionList(try cli.list(alloc, "session-preflight"));
+        }
         try canStartSandbox();
         const session_id = try newSessionId(alloc);
         const argv: []const []const u8 = &.{ cli.alias, "connect", "--id", session_id, "--raw" };

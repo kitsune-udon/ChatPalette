@@ -9,6 +9,7 @@ pub const http = @import("http.zig");
 pub const ui = @import("ui.zig");
 pub const uia = @import("uia.zig");
 pub const tools = @import("tools.zig");
+pub const sync = @import("sync.zig");
 
 // ── Primitive Win32 scalar & type-safe opaque handle types ───────────────────
 pub const BOOL = c_int;
@@ -72,6 +73,9 @@ pub const GENERIC_READ: DWORD = 0x8000_0000;
 pub const GENERIC_WRITE: DWORD = 0x4000_0000;
 pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
 pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
+pub const FILE_SHARE_DELETE: DWORD = 0x0000_0004;
+pub const CREATE_NEW: DWORD = 1;
+pub const CREATE_ALWAYS: DWORD = 2;
 pub const OPEN_EXISTING: DWORD = 3;
 pub const OPEN_ALWAYS: DWORD = 4;
 pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
@@ -307,6 +311,7 @@ pub extern "kernel32" fn CreateFileW(lpFileName: LPCWSTR, dwDesiredAccess: DWORD
 pub extern "kernel32" fn LockFileEx(hFile: HANDLE, dwFlags: DWORD, dwReserved: DWORD, nNumberOfBytesToLockLow: DWORD, nNumberOfBytesToLockHigh: DWORD, lpOverlapped: *OVERLAPPED) callconv(.winapi) BOOL;
 pub extern "kernel32" fn UnlockFileEx(hFile: HANDLE, dwReserved: DWORD, nNumberOfBytesToUnlockLow: DWORD, nNumberOfBytesToUnlockHigh: DWORD, lpOverlapped: *OVERLAPPED) callconv(.winapi) BOOL;
 pub extern "kernel32" fn MoveFileExW(lpExistingFileName: LPCWSTR, lpNewFileName: LPCWSTR, dwFlags: DWORD) callconv(.winapi) BOOL;
+pub extern "kernel32" fn DeleteFileW(lpFileName: LPCWSTR) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CreateProcessW(lpApplicationName: LPCWSTR, lpCommandLine: LPWSTR, lpProcessAttributes: ?*SECURITY_ATTRIBUTES, lpThreadAttributes: ?*SECURITY_ATTRIBUTES, bInheritHandles: BOOL, dwCreationFlags: DWORD, lpEnvironment: LPVOID, lpCurrentDirectory: LPCWSTR, lpStartupInfo: *STARTUPINFOW, lpProcessInformation: *PROCESS_INFORMATION) callconv(.winapi) BOOL;
 pub extern "kernel32" fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) callconv(.winapi) HANDLE;
 pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: UINT) callconv(.winapi) BOOL;
@@ -341,6 +346,29 @@ pub extern "ole32" fn CoInitializeEx(pvReserved: LPVOID, dwCoInit: DWORD) callco
 pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
 pub extern "ole32" fn CoCreateInstance(rclsid: *const CLSID, pUnkOuter: ?*anyopaque, dwClsContext: DWORD, riid: *const IID, ppv: *?*anyopaque) callconv(.winapi) HRESULT;
 
+/// Queries the full executable path (UTF-16LE) for an open `process` handle into `stack_buf`,
+/// falling back to a 32768-unit heap buffer (`heap_out`) on `ERROR_INSUFFICIENT_BUFFER`.
+pub fn queryProcessHandleImageNameW(
+    allocator: std.mem.Allocator,
+    process: HANDLE,
+    stack_buf: *[1024]u16,
+    heap_out: *?[]u16,
+) !?[]const u16 {
+    var len: DWORD = stack_buf.len;
+    if (QueryFullProcessImageNameW(process, 0, stack_buf, &len) != FALSE) {
+        return stack_buf[0..len];
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return null;
+    const wide = try allocator.alloc(u16, 32768);
+    len = @intCast(wide.len);
+    if (QueryFullProcessImageNameW(process, 0, wide.ptr, &len) == FALSE) {
+        allocator.free(wide);
+        return null;
+    }
+    heap_out.* = wide;
+    return wide[0..len];
+}
+
 /// Queries the full executable path (UTF-16LE) for `pid` into `stack_buf`, falling back to a 32768-unit
 /// heap buffer (`heap_out`) on `ERROR_INSUFFICIENT_BUFFER`. Caller frees `heap_out.*` if non-null.
 pub fn queryProcessImageNameW(
@@ -352,16 +380,7 @@ pub fn queryProcessImageNameW(
     if (pid == 0) return null;
     const process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) orelse return null;
     defer _ = CloseHandle(process);
-    var len: DWORD = stack_buf.len;
-    if (QueryFullProcessImageNameW(process, 0, stack_buf, &len) != FALSE) {
-        return stack_buf[0..len];
-    }
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return null;
-    const wide = try allocator.alloc(u16, 32768);
-    heap_out.* = wide;
-    len = @intCast(wide.len);
-    if (QueryFullProcessImageNameW(process, 0, wide.ptr, &len) == FALSE) return null;
-    return wide[0..len];
+    return queryProcessHandleImageNameW(allocator, process, stack_buf, heap_out);
 }
 
 /// Names the calling Win32 thread for debugger and crash-dump diagnostics (Windows 10 1607+; no-op if unavailable).
@@ -408,4 +427,8 @@ pub fn toExtendedWinPathW(allocator: std.mem.Allocator, path: []const u8) ![:0]u
     @memcpy(prefixed[0..prefix.len], prefix);
     @memcpy(prefixed[prefix.len..], rest);
     return std.unicode.utf8ToUtf16LeAllocZ(allocator, prefixed);
+}
+
+test {
+    _ = sync;
 }

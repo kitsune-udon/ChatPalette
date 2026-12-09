@@ -1,5 +1,6 @@
 //! Desktop application state, worker job types, submission/reply validation, and runtime reconciliation.
 const std = @import("std");
+const spec_constants = @import("spec_constants");
 const windows = @import("desktop_win");
 const win = windows.api;
 const input = @import("input.zig");
@@ -108,11 +109,6 @@ pub const ReactionTimer = struct {
         const timer = self.armed orelse return;
         self.armed = null;
         if (window != null) _ = win.KillTimer(window, timer.id);
-    }
-
-    pub fn matches(self: ReactionTimer, id: win.UINT_PTR) ?Kind {
-        const timer = self.armed orelse return null;
-        return if (timer.id == id) timer.kind else null;
     }
 
     /// One-shot consume for `WM_TIMER`: immediately disarms BOTH the periodic `WM_TIMER` and
@@ -247,7 +243,6 @@ pub const Tray = struct {
 
 pub const PaletteTarget = union(enum) {
     active_window,
-    previous_target,
     tray,
     shortcut: operations.QueueTicket,
 
@@ -271,13 +266,29 @@ pub const DetectJob = struct {
     origin: ?win.HWND = null,
 };
 
+pub const FixedId = struct {
+    len: u16 = 0,
+    buf: [spec_constants.max_id_bytes]u8 = undefined,
+
+    pub fn fromSlice(value: []const u8) ?FixedId {
+        if (value.len > spec_constants.max_id_bytes) return null;
+        var out: FixedId = .{ .len = @intCast(value.len) };
+        @memcpy(out.buf[0..value.len], value);
+        return out;
+    }
+
+    pub fn slice(self: *const FixedId) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 pub const ResolveChannelPurpose = union(enum) {
     open_dialog: struct {
-        origin_scope: []u8,
+        origin_scope: FixedId,
     },
     verify_for_save: struct {
         editor_window: win.HWND,
-        target_id: []u8,
+        target_id: FixedId,
         display_name: []u8,
     },
 };
@@ -290,10 +301,12 @@ pub const ResolveChannelJob = struct {
 
     pub fn deinit(self: *ResolveChannelJob) void {
         switch (self.purpose) {
-            .open_dialog => |open| allocator.free(open.origin_scope),
-            .verify_for_save => |save| {
-                allocator.free(save.target_id);
-                allocator.free(save.display_name);
+            .open_dialog => {},
+            .verify_for_save => |*save| {
+                if (save.display_name.len != 0) {
+                    allocator.free(save.display_name);
+                    save.display_name = &.{};
+                }
             },
         }
     }
@@ -405,13 +418,6 @@ pub const JobState = union(enum) {
     reaction_prepare: ReactionPrepareJob,
     reaction_send: ReactionSendJob,
 
-    pub fn isReadOnlyForQuit(self: JobState) bool {
-        return switch (self) {
-            .detect_profile, .resolve_channel, .reaction_context => true,
-            else => false,
-        };
-    }
-
     pub fn deinit(self: *JobState) void {
         switch (self.*) {
             .resolve_channel => |*job| job.deinit(),
@@ -489,12 +495,22 @@ pub const ReactionState = struct {
     // New attempts and results can take ownership without changing the timer generation.
     revision: u64 = 0,
     timer: ReactionTimer = .init(first_reaction_timer_id),
+    advance_queued: bool = false,
     initializing_activity: bool = false,
-    pending_progress: ?ProgressUpdate = null,
+    has_pending_progress: bool = false,
+    pending_progress_slot: ProgressUpdate = .{ .len = 0, .phase = .running, .revision = 0 },
     rendering_progress: bool = false,
     last_outcome: ?feedback.Result = null,
     hide_at: ?u64 = null,
     render_at: u64 = 0,
+    rng: ?std.Random.DefaultPrng = null,
+
+    pub fn nextRandomReactionKind(self: *ReactionState) u8 {
+        if (self.rng == null) {
+            self.rng = std.Random.DefaultPrng.init(win.GetTickCount64() ^ (@as(u64, @intFromPtr(self)) *% 0x9e3779b97f4a7c15));
+        }
+        return self.rng.?.random().intRangeAtMost(u8, 1, 5);
+    }
 
     pub fn isRunning(self: *const ReactionState) bool {
         return self.activity == .sending or self.activity == .preparing;
@@ -521,6 +537,7 @@ pub const ReactionState = struct {
             if (self.activity.sending.shortcut_ticket) |*ticket| ticket.deinit();
         }
         self.activity = .idle;
+        self.advance_queued = false;
     }
 
     pub fn setActivity(self: *ReactionState, next: Activity) void {
@@ -528,14 +545,27 @@ pub const ReactionState = struct {
         self.activity = next;
     }
 
-    pub fn setPendingProgress(self: *ReactionState, update: ProgressUpdate) void {
-        self.pending_progress = update;
+    pub fn setPendingProgress(self: *ReactionState, message: []const u8, phase: feedback.Phase) void {
+        var len = @min(message.len, summary_capacity);
+        if (len < message.len) {
+            while (len > 0 and (message[len] & 0xc0) == 0x80) len -= 1;
+        }
+        @memcpy(self.pending_progress_slot.text[0..len], message[0..len]);
+        self.pending_progress_slot.len = len;
+        self.pending_progress_slot.phase = phase;
+        self.pending_progress_slot.revision = self.revision;
+        self.has_pending_progress = true;
     }
 
-    pub fn takePendingProgress(self: *ReactionState) ?ProgressUpdate {
-        const out = self.pending_progress orelse return null;
-        self.pending_progress = null;
-        return out;
+    pub fn takePendingProgressInto(self: *ReactionState, out: *ProgressUpdate) bool {
+        if (!self.has_pending_progress) return false;
+        const len = self.pending_progress_slot.len;
+        @memcpy(out.text[0..len], self.pending_progress_slot.text[0..len]);
+        out.len = len;
+        out.phase = self.pending_progress_slot.phase;
+        out.revision = self.pending_progress_slot.revision;
+        self.has_pending_progress = false;
+        return true;
     }
 
     pub fn takeStarting(self: *ReactionState) ?StartingMeta {
@@ -554,6 +584,7 @@ pub const ReactionState = struct {
         if (self.activity != .preparing) return null;
         const out = self.activity.preparing;
         self.activity = .idle;
+        self.advance_queued = false;
         return out;
     }
 
@@ -561,12 +592,13 @@ pub const ReactionState = struct {
         if (self.activity != .sending) return null;
         const out = self.activity.sending;
         self.activity = .idle;
+        self.advance_queued = false;
         return out;
     }
 
     pub fn deinit(self: *ReactionState, host_window: win.HWND) void {
         self.clearActivity();
-        self.pending_progress = null;
+        self.has_pending_progress = false;
         self.last_outcome = null;
         self.timer.deinit(host_window);
     }
@@ -631,7 +663,6 @@ pub const App = struct {
     startup_ready: bool = false,
     coordinator: interaction.InteractionCoordinator = .{},
     library_editor_guard: ?ModalGuard = null,
-    resume_reaction_fn: ?*const fn (*App) void = null,
     db: *storage.Store,
     snapshot: storage.Snapshot,
     foreground_reader: *const fn () callconv(.winapi) win.HWND = win.GetForegroundWindow,
@@ -650,7 +681,7 @@ pub const App = struct {
     reactions: ReactionState = .{},
     target: win.HWND = null,
     detected_profile_active: bool = false,
-    detected_profile_id: std.ArrayListUnmanaged(u8) = .empty,
+    detected_profile: FixedId = .{},
     library_revision: u64 = 0,
     input_settings_revision: u64 = 0,
     synced_reg_revision: ?u64 = null,
@@ -703,31 +734,32 @@ pub const App = struct {
             _ = win.DestroyWindow(self.window);
             self.window = null;
         }
-        self.queue.deinit(allocator);
+        self.queue.deinit();
         self.detected_profile_active = false;
-        self.detected_profile_id.deinit(allocator);
+        self.detected_profile.len = 0;
         self.snapshot.deinit();
     }
 
     pub fn effectiveProfileId(self: *const App) []const u8 {
         const prefs = self.snapshot.data.preferences;
         if (prefs.auto_mode) {
-            return if (self.detected_profile_active) self.detected_profile_id.items else "";
+            return if (self.detected_profile_active) self.detected_profile.slice() else "";
         }
         return prefs.input_profile_id;
     }
 
     pub fn setDetectedProfileActive(self: *App, active: bool) void {
         self.detected_profile_active = active;
-        if (!active) self.detected_profile_id.clearRetainingCapacity();
+        if (!active) self.detected_profile.len = 0;
     }
 
     pub fn setDetectedProfileId(self: *App, id: []const u8) bool {
-        self.detected_profile_id.clearRetainingCapacity();
-        self.detected_profile_id.appendSlice(allocator, id) catch {
+        const stored = FixedId.fromSlice(id) orelse {
             self.detected_profile_active = false;
+            self.detected_profile.len = 0;
             return false;
         };
+        self.detected_profile = stored;
         self.detected_profile_active = true;
         return true;
     }
@@ -736,15 +768,17 @@ pub const App = struct {
         return self.active_job != null or self.async_worker.isActive();
     }
 
-    /// Hands foreground from Palette (and `also_hide`, if any) to `target` under the `handoff_active`
-    /// guard so reentrant policy checks during the bounded wait observe the in-flight handoff.
-    pub fn handoffForeground(self: *App, target: win.HWND, also_hide: win.HWND) bool {
+    /// Hands foreground from Palette to `target` under the `handoff_active` guard so
+    /// reentrant policy checks during the bounded wait observe the in-flight handoff.
+    pub fn handoffForeground(self: *App, target: win.HWND) bool {
         const guard = self.coordinator.enterHandoff();
         defer {
             guard.end();
-            self.onBlockerReleased(.queued);
+            if (self.isQuitting() or self.queue.busy() or self.reactions.isRunning()) {
+                self.notifyBlockerReleased();
+            }
         }
-        return windows.handoffForegroundFromPair(self.ui.palette.window, also_hide, target, windows.foreground_handoff_wait_ms, self.foreground_reader);
+        return windows.handoffForeground(self.ui.palette.window, target, windows.foreground_handoff_wait_ms, self.foreground_reader);
     }
 
     pub fn isSendingInput(self: *const App) bool {
@@ -752,7 +786,7 @@ pub const App = struct {
         return false;
     }
 
-    pub fn postHostEvent(self: *App, event: host_bridge.HostEvent) void {
+    pub fn postHostEvent(self: *App, event: host_bridge.QueuedEvent) void {
         if (self.isSessionEnded()) return;
         _ = self.events.push(self.window, event);
     }
@@ -769,10 +803,6 @@ pub const App = struct {
 
     pub fn scheduleDrain(self: *App) void {
         if (!self.isQuitting() and self.queue.busy()) self.postHostEvent(.drain);
-    }
-
-    pub fn postDrain(self: *App) void {
-        if (!self.isQuitting()) self.postHostEvent(.drain);
     }
 
     pub fn trayProfileName(self: *const App) ?[]const u8 {
@@ -803,18 +833,9 @@ pub const App = struct {
     }
 
     pub fn interactionState(self: *const App) interaction.Snapshot {
-        return self.interactionStateWithForeground(null);
-    }
-
-    pub fn interactionStateWithForeground(self: *const App, known_foreground: ?win.HWND) interaction.Snapshot {
-        // Short-circuit on cheap in-memory job tag BEFORE any Win32 syscall (`IsWindowVisible` / `GetForegroundWindow`).
-        const detecting_on_palette = self.active_job != null and
-            self.active_job.?.state == .detect_profile and
-            self.ui.palette.window != null and
-            win.IsWindowVisible(self.ui.palette.window) != 0 and
-            (known_foreground orelse self.foregroundWindow()) == self.ui.palette.window;
         return .{
             .lifecycle = self.coordinator.lifecycle,
+            .popup_menu_open = self.coordinator.hasPopupMenu(),
             .app_scope = self.coordinator.app_scope,
             .editor_scope = self.coordinator.editor_scope,
             .worker_active = self.isWorkerActive(),
@@ -825,8 +846,9 @@ pub const App = struct {
             .reaction_pending_start = self.reactions.initializing_activity,
             .updating_buttons = self.updating_buttons,
             .updating_views = self.updatingViews(),
-            .detecting_profile_on_visible_palette = detecting_on_palette,
             .handoff_active = self.coordinator.handoff_active,
+            .key_capture_active = self.ui.palette.isKeyCaptureActive(),
+            .has_unsaved_shortcuts = self.ui.palette.hasUnsavedShortcuts(),
         };
     }
 
@@ -855,21 +877,17 @@ pub const App = struct {
         }
     }
 
-    pub fn onBlockerReleased(self: *App, comptime mode: enum { immediate, queued }) void {
+    pub fn notifyBlockerReleased(self: *App) void {
         if (self.isSessionEnded()) return;
-        switch (mode) {
-            .immediate => reconcileRuntimeState(self, true),
-            .queued => self.postHostEvent(.popup_closed),
-        }
+        self.postHostEvent(.popup_closed);
     }
 
     pub fn notifyWindowNestedLoop(self: *App, entering: bool) void {
-        const app_menu_cleared = self.coordinator.notifyWindowNestedLoop(entering);
-        if (app_menu_cleared and !self.coordinator.hasPopupMenu()) self.onBlockerReleased(.queued);
+        if (self.coordinator.notifyPopup(entering)) self.notifyBlockerReleased();
     }
 
     pub fn notifyLibraryPopup(self: *App, entering: bool) void {
-        if (self.coordinator.notifyEditorPopup(entering)) self.onBlockerReleased(.queued);
+        if (self.coordinator.notifyPopup(entering)) self.notifyBlockerReleased();
     }
 
     pub fn recallActiveModal(self: *App) void {
@@ -885,16 +903,14 @@ pub const App = struct {
         }
     }
 
-    pub fn registrationLabel(self: *const App, browser: ?[]const u8, buffer: []u8) []const u8 {
-        _ = buffer;
+    pub fn registrationLabel(self: *const App, browser: ?[]const u8) []const u8 {
         const kind = browser orelse return "対象ブラウザー：未選択";
         if (!self.db.isUsable()) return "設定状態：未確認（設定ファイルを利用できません）";
         return if (self.snapshot.data.hasRegistration(kind)) "設定済み（メニューの認識は未確認）" else "未設定（「ボタン設定…」から設定）";
     }
 
     pub fn refreshRegistrationStatus(self: *App) void {
-        var buffer: [192]u8 = undefined;
-        self.ui.palette.registrationStatus(self.registrationLabel(input.browser(self.target), &buffer));
+        self.ui.palette.registrationStatus(self.registrationLabel(input.browser(self.target)));
     }
 
     pub fn canEdit(self: *const App) bool {
@@ -969,7 +985,7 @@ pub const App = struct {
         const guard = self.enterModal(.confirm_box, parent);
         defer {
             guard.end();
-            self.onBlockerReleased(.queued);
+            self.notifyBlockerReleased();
         }
         var stack = std.heap.stackFallback(1024, allocator);
         const alloc = stack.get();
@@ -982,7 +998,7 @@ pub const App = struct {
         const guard = self.enterModal(.confirm_box, parent);
         defer {
             guard.end();
-            self.onBlockerReleased(.queued);
+            self.notifyBlockerReleased();
         }
         return windows.messageBoxW(parent, text, title, flags) == win.IDYES;
     }
@@ -991,7 +1007,7 @@ pub const App = struct {
         const guard = self.enterEditorModal(.confirm_box, parent);
         defer {
             guard.end();
-            self.onBlockerReleased(.queued);
+            self.notifyBlockerReleased();
         }
         return windows.messageBoxW(parent, text, title, flags) == win.IDYES;
     }
@@ -1071,6 +1087,17 @@ pub const WorkerErrorInfo = struct {
             .mode = mode,
             .state = if (cause == error.PageProofMissing) .changed else .unknown,
             .may_have_arrived = false,
+        };
+    }
+
+    /// Post-delivery outcome ambiguity (e.g. reply reported input committed but lacked required
+    /// context proof): marks `may_have_arrived = true` so callers report `.unknown` rather than `.unavailable`.
+    pub fn inputOutcomeUnknown(mode: transport.Mode) WorkerErrorInfo {
+        return .{
+            .cause = error.InputOutcomeUnknown,
+            .mode = mode,
+            .state = .unknown,
+            .may_have_arrived = true,
         };
     }
 
@@ -1168,7 +1195,7 @@ pub const ValidatedOutcome = union(enum) {
 };
 
 pub fn shortcutSuperseded(app: *const App, generation: QueueGen) bool {
-    return app.queue.generation != generation and app.queue.pending.items.len != 0;
+    return app.queue.generation != generation and app.queue.pendingLen() != 0;
 }
 
 pub fn pageCommandCurrent(app: *App, command: operations.Command) bool {
@@ -1198,11 +1225,7 @@ pub fn rejectPage(app: *App, state: frame.State) bool {
     return false;
 }
 
-pub fn updateReactionButtons(app: *App) void {
-    updateReactionButtonsWith(app, app.interactionState());
-}
-
-pub fn updateReactionButtonsWith(app: *App, initial_snap: interaction.Snapshot) void {
+fn updateReactionButtonsWith(app: *App, initial_snap: interaction.Snapshot) void {
     if (app.updating_buttons) {
         app.buttons_dirty = true;
         return;
@@ -1229,36 +1252,6 @@ pub fn syncOperationButtonsWith(app: *App, snap: interaction.Snapshot) void {
     const active = app.reactionButtonsActive();
     if (app.ui.palette.operationsAllowed() != allowed or app.ui.palette.stopActive() != active)
         updateReactionButtonsWith(app, snap);
-}
-
-/// Unified post-operation / post-blocker reconciler: builds `interactionState` once on the common path,
-/// resumes any paused reaction timer, finishes pending quit/drain, and syncs buttons.
-pub fn reconcileRuntimeState(app: *App, schedule_drain: bool) void {
-    if (app.isSessionEnded()) return;
-    if (app.ui.palette.window != null and !app.isModal()) {
-        _ = app.ui.palette.retryParentRestore();
-    }
-    var state = app.interactionState();
-    if (app.active_job == null and !app.reactions.timer.isArmed() and
-        interaction.Policy.canAdvanceReactionTimer(state))
-    {
-        if (app.resume_reaction_fn) |resume_fn| {
-            resume_fn(app);
-            state = app.interactionState();
-        }
-    }
-    if (app.active_job == null) {
-        if (finishQuitWith(app, state)) {
-            state = app.interactionState();
-        } else if (schedule_drain and !app.reactions.isSending()) {
-            app.scheduleDrain();
-        }
-    }
-    syncOperationButtonsWith(app, state);
-}
-
-pub fn finishAndSchedule(app: *App) void {
-    reconcileRuntimeState(app, true);
 }
 
 pub fn submitTyped(app: *App, req: frame.TypedRequest, state: JobState) !void {

@@ -46,9 +46,8 @@ test "registration display reads only the selected browser and reports unreadabl
     h.app.async_worker.setTestState(.active);
     defer h.app.async_worker.setTestState(null);
 
-    var buffer: [192]u8 = undefined;
-    try t.expectEqualStrings("対象ブラウザー：未選択", h.app.registrationLabel(null, &buffer));
-    try t.expectEqualStrings("未設定（「ボタン設定…」から設定）", h.app.registrationLabel("brave", &buffer));
+    try t.expectEqualStrings("対象ブラウザー：未選択", h.app.registrationLabel(null));
+    try t.expectEqualStrings("未設定（「ボタン設定…」から設定）", h.app.registrationLabel("brave"));
     try h.store.db.saveStructuredRegistration(&h.app.snapshot, .{
         .browser = "brave",
         .tokens = .{
@@ -59,18 +58,18 @@ test "registration display reads only the selected browser and reports unreadabl
             .{ .name = "five", .id = "", .class = "", .type = 50000 },
         },
     });
-    try t.expectEqualStrings("未設定（「ボタン設定…」から設定）", h.app.registrationLabel("firefox", &buffer));
-    try t.expectEqualStrings("設定済み（メニューの認識は未確認）", h.app.registrationLabel("brave", &buffer));
+    try t.expectEqualStrings("未設定（「ボタン設定…」から設定）", h.app.registrationLabel("firefox"));
+    try t.expectEqualStrings("設定済み（メニューの認識は未確認）", h.app.registrationLabel("brave"));
 
     h.store.db.usable = false;
-    try t.expect(std.mem.startsWith(u8, h.app.registrationLabel("brave", &buffer), "設定状態：未確認"));
+    try t.expect(std.mem.startsWith(u8, h.app.registrationLabel("brave"), "設定状態：未確認"));
     h.store.db.usable = true;
-    try t.expectEqualStrings("設定済み（メニューの認識は未確認）", h.app.registrationLabel("brave", &buffer));
+    try t.expectEqualStrings("設定済み（メニューの認識は未確認）", h.app.registrationLabel("brave"));
     try t.expect(h.app.isWorkerActive());
 
     h.store.db.close();
     try t.expect(!h.store.db.isUsable());
-    try t.expect(std.mem.startsWith(u8, h.app.registrationLabel("brave", &buffer), "設定状態：未確認"));
+    try t.expect(std.mem.startsWith(u8, h.app.registrationLabel("brave"), "設定状態：未確認"));
 }
 
 test "committed reaction preparation finishes after stop and worker stopping rejects new requests" {
@@ -114,7 +113,8 @@ test "updateReactionProgress clamps messages exceeding summary_capacity on a val
     h.app.reactions.rendering_progress = true;
     _ = app_reactions.updateReactionProgress(&h.app, long_msg, .running);
     h.app.reactions.rendering_progress = false;
-    const captured = h.app.reactions.pending_progress orelse return error.ExpectedClampedProgress;
+    if (!h.app.reactions.has_pending_progress) return error.ExpectedClampedProgress;
+    const captured = &h.app.reactions.pending_progress_slot;
     try t.expect(captured.len <= app_state.summary_capacity);
     try t.expectEqual(@as(usize, 1 + 199 * 3), captured.len);
     try t.expect(std.unicode.utf8ValidateSlice(captured.text[0..captured.len]));
@@ -132,7 +132,7 @@ test "V41 25A regressions: lock-free hook ring -> drainHostEvents -> single .sto
     //    (proving the V40 split-brain `.stop` bug is eliminated!).
     try h.app.keyboard.initSharedState();
     const epoch_before = h.app.keyboard.cancelEpoch().?;
-    try h.app.queue.enqueue(allocator, .{ .action = .reaction, .window = 0x555 }, 0, null);
+    try h.app.queue.enqueue(.{ .action = .reaction, .window = 0x555 }, 0, null);
     try t.expect(h.app.queue.hasQueuedReaction());
     main.shortcut(&h.app, .{ .action = .stop, .window = 0x555 });
     // Hook bumped atomic cancel_epoch without touching queue or acquiring EventQueue.mutex.
@@ -166,9 +166,9 @@ test "validateCompletedReply enforces page_proof for non-shortcut jobs even when
         .db = undefined,
         .snapshot = undefined,
     };
-    defer app.queue.deinit(allocator);
-    try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 100 }, 0, null);
-    try app.queue.enqueue(allocator, .{ .action = .chat_focus, .window = 200 }, 0, null);
+    defer app.queue.deinit();
+    try app.queue.enqueue(.{ .action = .chat_focus, .window = 100 }, 0, null);
+    try app.queue.enqueue(.{ .action = .chat_focus, .window = 200 }, 0, null);
     try t.expect(app_state.shortcutSuperseded(&app, .initial));
 
     const expected_token: operations.PageToken = @splat('a');
@@ -213,11 +213,11 @@ test "reaction browser_context reply with invalid pageToken fails reaction start
         .db = undefined,
         .snapshot = snap,
     };
-    defer app.queue.deinit(allocator);
+    defer app.queue.deinit();
     const fg = FakeForeground.bindApp(&app, @ptrFromInt(0x200));
     defer fg.end();
 
-    try app.queue.enqueue(allocator, .{ .action = .reaction, .window = 0x200 }, 0, null);
+    try app.queue.enqueue(.{ .action = .reaction, .window = 0x200 }, 0, null);
     const ticket = app.queue.nextTicket() orelse return error.TestUnexpectedResult;
     app.reactions.activity = .{ .starting = .{
         .window = ticket.command.event.window,
@@ -383,4 +383,39 @@ test "V55 M1: ReactionTimer.consumeMessage disarms one-shot and EventQueue drain
     try t.expect(q.pushShortcutLockFree(null, .{ .action = .stop, .window = 1 }));
     try t.expectEqual(@as(?host_bridge.HostEvent, .stop_reaction), q.pop());
     try t.expectEqual(@as(?host_bridge.HostEvent, null), q.pop());
+}
+
+test "reconcileRuntimeState does not preempt wait_ns==0 advance_reaction ahead of stop_reaction and saveShortcutDraft enforces Policy" {
+    var h: AppTestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const browser: win.HWND = @ptrFromInt(0x1100);
+    const fg = FakeForeground.bindApp(&h.app, browser);
+    defer fg.end();
+
+    const gen = h.app.reactions.generation.next();
+    h.app.reactions.generation = gen;
+    h.app.reactions.setActivity(.{ .sending = .{
+        .job = .{
+            .target = @intFromPtr(browser),
+            .video = "dQw4w9WgXcQ".*,
+            .page = "0123456789abcdef0123456789abcdef".*,
+            .kind = 1,
+            .count = 10,
+            .interval = 0,
+        },
+        .clock = try std.time.Timer.start(),
+    } });
+    // Queue a zero-delay advance and a stop_reaction; reconcileRuntimeState must NOT synchronously
+    // start a worker job ahead of `.stop_reaction` when `timer_paused_by_blocker` is false.
+    try t.expect(app_reactions.scheduleReactionAdvanceNs(&h.app, gen, 0));
+    try t.expect(h.app.events.push(null, .stop_reaction));
+    main.reconcileRuntimeState(&h.app, true);
+    try t.expect(h.app.active_job == null);
+    try t.expectEqual(@as(?host_bridge.HostEvent, .stop_reaction), h.app.events.pop());
+
+    // saveShortcutDraft must enforce Policy.canStartEdit (rejecting while reactions are running).
+    const app_ui = @import("app_ui.zig");
+    try t.expect(!app_ui.saveShortcutDraft(&h.app, h.app.snapshot.data.preferences.shortcut_keys));
 }

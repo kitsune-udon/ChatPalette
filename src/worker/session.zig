@@ -2,6 +2,7 @@
 //! + reaction button group), focus proof, reply payload, and shared context validation.
 const std = @import("std");
 const builtin = @import("builtin");
+const spec_constants = @import("spec_constants");
 const domain = @import("domain");
 const protocol = @import("protocol.zig");
 const uia_core = @import("uia_core.zig");
@@ -11,7 +12,7 @@ const win = @import("windows.zig");
 
 const eq = std.mem.eql;
 
-pub const page_session_slots: usize = 4;
+pub const page_session_slots: usize = spec_constants.page_session_slots;
 pub const ReactionGroup = [domain.reaction.token_count]win.ComPtr(win.Element);
 
 pub fn cloneReactionGroup(group: *const ReactionGroup) ReactionGroup {
@@ -41,11 +42,13 @@ pub const FocusProof = struct {
 
 pub const ReactionGroupSlot = struct {
     browser_len: u8 = 0,
-    browser_buf: [64]u8 = undefined,
+    browser_buf: [spec_constants.max_browser_name_bytes]u8 = undefined,
     group: ReactionGroup = @splat(.{}),
 
     pub fn isSet(self: *const ReactionGroupSlot) bool {
-        return self.browser_len != 0 and self.group[0].get() != null;
+        if (self.browser_len == 0) return false;
+        for (self.group) |el| if (el.get() == null) return false;
+        return true;
     }
 
     pub fn browser(self: *const ReactionGroupSlot) []const u8 {
@@ -127,33 +130,30 @@ pub const RequestContext = struct {
         fg_loss_state: ?protocol.State = null,
     };
 
-    fn checkExec(self: RequestContext, reply: *Reply) bool {
+    fn checkExec(self: RequestContext, reply: *Reply) !bool {
         if (self.exec.isCancelled()) {
             reply.state = .cancelled;
             reply.clearPayload();
             return false;
         }
-        if (self.exec.isTimedOut()) {
-            reply.state = .changed;
-            return false;
-        }
+        if (self.exec.isTimedOut()) return error.ResolveDeadlineExceeded;
         return true;
     }
 
     pub fn recheck(self: RequestContext, core: *uia_core.UiaCore, opts: RecheckOptions, reply: *Reply) !bool {
-        if (!self.checkExec(reply)) return false;
-        const page_obs: ?*uia_chrome.RequestObservation = if (opts.fresh) null else self.obs;
+        if (!try self.checkExec(reply)) return false;
         const fg_loss = opts.fg_loss_state orelse self.fg_loss_state;
         if (opts.video) {
             if (opts.fresh) self.obs.clearVideo();
-            if (!try sameVideoObserved(core, self.window, self.video, self.obs, self.scratch)) {
+            if (!try sameVideoObserved(core, self.window, self.video, self.obs, self.exec, self.scratch)) {
                 reply.state = .changed;
                 return false;
             }
         }
         if (opts.page) {
             if (self.page.document) |doc| {
-                switch (try uia_chrome.documentActiveStateObserved(core, self.window, doc, page_obs)) {
+                if (opts.fresh) self.obs.resetFocusSample();
+                switch (try uia_chrome.documentActiveStateObserved(core, self.window, doc, self.obs, self.exec)) {
                     .active => {},
                     .wrong_window => {
                         reply.state = fg_loss;
@@ -163,11 +163,6 @@ pub const RequestContext = struct {
                         reply.state = .changed;
                         return false;
                     },
-                }
-            } else if (opts.video) {
-                if (!try uia_chrome.foregroundObserved(core, self.window, page_obs)) {
-                    reply.state = fg_loss;
-                    return false;
                 }
             }
         }
@@ -240,12 +235,6 @@ pub const PageSessionCache = struct {
             if (saved.hwnd == hwnd and saved.page_token == null) {
                 saved.page_token = tok;
             }
-        }
-    }
-
-    pub fn clearFocusIfUnbound(self: *PageSessionCache, hwnd: usize) void {
-        if (self.focus) |saved| {
-            if (saved.hwnd == hwnd and saved.page_token == null) self.clearFocus();
         }
     }
 
@@ -360,9 +349,7 @@ pub const PageSessionCache = struct {
         hwnd: usize,
         doc: *win.Element,
         video: uia_core.Video,
-        deadline: ?u64,
-    ) ![32]u8 {
-        if (deadline) |value| try protocol.checkDeadline(value);
+    ) [32]u8 {
         var bytes: [16]u8 = undefined;
         std.crypto.random.bytes(&bytes);
         const token = std.fmt.bytesToHex(bytes, .lower);
@@ -471,8 +458,8 @@ pub const PageSessionCache = struct {
     }
 };
 
-pub fn sameVideoObserved(core: *uia_core.UiaCore, window: *uia_core.Window, video: uia_core.Video, obs: ?*uia_chrome.RequestObservation, allocator: std.mem.Allocator) !bool {
-    const latest = try uia_chrome.readVideoObserved(core, window, obs, allocator);
+pub fn sameVideoObserved(core: *uia_core.UiaCore, window: *uia_core.Window, video: uia_core.Video, obs: ?*uia_chrome.RequestObservation, exec: protocol.ExecutionToken, allocator: std.mem.Allocator) !bool {
+    const latest = try uia_chrome.readVideoObservedWithToken(core, window, obs, exec, allocator);
     const id = latest orelse return false;
     return eq(u8, &id, &video);
 }

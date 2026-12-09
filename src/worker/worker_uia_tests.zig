@@ -128,7 +128,7 @@ test "V33 17B: hover stale-obs fix, acquireChatFocus cache purity, uniqueVisible
         var obs: uia_chrome.RequestObservation = .{};
         defer obs.deinit();
         provider.setFocusObservations(null, null);
-        var res = try uia_doc.resolveForegroundDocument(&worker.client, win_ref, &obs);
+        var res = try uia_doc.resolveForegroundDocument(&worker.client, win_ref, &obs, .{});
         defer if (res == .document) res.document.deinit();
         try t.expect(res == .document);
         try t.expectEqual(&doc_a.element, res.document.get().?);
@@ -136,7 +136,7 @@ test "V33 17B: hover stale-obs fix, acquireChatFocus cache purity, uniqueVisible
         provider.setCandidates(&root, &.{ &addr, &doc_a, &doc_b });
         var obs2: uia_chrome.RequestObservation = .{};
         defer obs2.deinit();
-        var res2 = try uia_doc.resolveForegroundDocument(&worker.client, win_ref, &obs2);
+        var res2 = try uia_doc.resolveForegroundDocument(&worker.client, win_ref, &obs2, .{});
         defer if (res2 == .document) res2.document.deinit();
         try t.expect(res2 == .changed);
         provider.setCandidates(&root, &.{ &addr, &doc_a });
@@ -158,7 +158,7 @@ test "V33 17B: hover stale-obs fix, acquireChatFocus cache purity, uniqueVisible
 
     // 3. `acquireChatFocus` does NOT pollute `chat_input` when focus does not settle (`focus_failed`).
     {
-        const tok = try worker.sessions.insertPageSession(win_ref.hwnd, &doc_a.element, vid, null);
+        const tok = worker.sessions.insertPageSession(win_ref.hwnd, &doc_a.element, vid);
         provider.setCandidates(&root, &.{&fail_focus_chat});
         provider.setFocusObservations(null, null);
         var reply: Reply = .{};
@@ -173,14 +173,14 @@ test "V33 17B: hover stale-obs fix, acquireChatFocus cache purity, uniqueVisible
     // 4. `resolveDocToken` evicts closed-tab `PageSession` returning `ElementNotAvailable` and propagates `AutomationDisconnected`.
     {
         var dead_doc: Node = .{ .kind = sdk.UIA_DocumentControlTypeId, .parent = &root };
-        const dead_tok = try worker.sessions.insertPageSession(win_ref.hwnd, &dead_doc.element, vid, null);
+        const dead_tok = worker.sessions.insertPageSession(win_ref.hwnd, &dead_doc.element, vid);
         worker.sessions.storeInput(provider.hwnd, dead_tok, vid, &chat_input.element, .chat);
         provider.state.compare_hr = sdk.UIA_E_ELEMENTNOTAVAILABLE;
         try t.expect((try worker.sessions.resolveDocToken(&worker.client, provider.hwnd, &doc_b.element, vid)) == null);
         try t.expectEqual(@as(usize, 0), worker.sessions.len());
         try t.expect(worker.sessions.cachedChat(provider.hwnd, dead_tok, vid) == null);
 
-        _ = try worker.sessions.insertPageSession(win_ref.hwnd, &doc_a.element, vid, null);
+        _ = worker.sessions.insertPageSession(win_ref.hwnd, &doc_a.element, vid);
         provider.state.compare_hr = sdk.RPC_E_DISCONNECTED;
         try t.expectError(error.AutomationDisconnected, worker.sessions.resolveDocToken(&worker.client, provider.hwnd, &doc_b.element, vid));
         provider.state.compare_hr = sdk.S_OK;
@@ -227,7 +227,7 @@ test "V39 23B regressions: stale input_cache eviction, transient focus retry, Wa
         win_val.address = .{ .element = win.ComPtr(win.Element).initRetained(&addr.element), .check_descendant_focus = false };
         defer win_val.deinit();
 
-        const page_tok = try worker.sessions.insertPageSession(win_val.hwnd, &doc.element, vid, null);
+        const page_tok = worker.sessions.insertPageSession(win_val.hwnd, &doc.element, vid);
         worker.sessions.storeInput(provider.hwnd, page_tok, vid, &stale_chat.element, .chat);
         provider.state.compare_stale_element = &stale_chat.element;
         provider.setFocusObservations(&fresh_chat, &fresh_chat);
@@ -242,11 +242,12 @@ test "V39 23B regressions: stale input_cache eviction, transient focus retry, Wa
             .page = .{ .document = &doc.element, .token = page_tok, .token_resolved = true, .saved_video = vid },
             .fg_loss_state = .wrong_input,
             .obs = &obs,
+            .scratch = t.allocator,
         };
         const kind = try input_ops.verifyContext(.{
             .client = &worker.client,
             .sessions = &worker.sessions,
-        }, t.allocator, ctx, null, true, null, &reply);
+        }, ctx, null, true, null, &reply);
         try t.expectEqual(@as(?domain.youtube.InputKind, .chat), kind);
         try t.expectEqual(framing.State.ok, reply.state);
         try t.expectEqual(&fresh_chat.element, worker.sessions.cachedChat(provider.hwnd, page_tok, vid).?);
@@ -259,7 +260,7 @@ test "V39 23B regressions: stale input_cache eviction, transient focus retry, Wa
         var child_obs: uia_chrome.RequestObservation = .{ .prefer_full_focused = true };
         defer child_obs.deinit();
         const cached = worker.sessions.cachedInput(provider.hwnd, page_tok, vid, .chat);
-        var child_res = try uia_input.focusedInputObserved(&worker.client, &win_val, null, cached, &doc.element, &child_obs, t.allocator, null);
+        var child_res = try uia_input.focusedInputObserved(&worker.client, &win_val, null, cached, &doc.element, &child_obs, .{}, t.allocator, null);
         switch (child_res) {
             .matched => |*found| {
                 defer found.deinit();
@@ -401,7 +402,7 @@ test "documentOfDetailed uses document_walker to skip intermediate nodes and dis
     var client = provider.client();
     var window = provider.windowWithDocumentWalker();
 
-    const nested = try uia_chrome.documentOfDetailed(&client, &window, &leaf_button.element);
+    const nested = try uia_chrome.documentOfDetailed(&client, &window, &leaf_button.element, .{});
     switch (nested) {
         .document => |doc| {
             var owned = doc;
@@ -413,11 +414,11 @@ test "documentOfDetailed uses document_walker to skip intermediate nodes and dis
     try std.testing.expectEqual(@as(usize, 3), provider.state.document_walker_steps);
 
     provider.state.document_walker_steps = 0;
-    try std.testing.expectEqual(uia_chrome.DocumentLookupResult.in_window_no_document, try uia_chrome.documentOfDetailed(&client, &window, &toolbar_button.element));
+    try std.testing.expectEqual(uia_chrome.DocumentLookupResult.in_window_no_document, try uia_chrome.documentOfDetailed(&client, &window, &toolbar_button.element, .{}));
     try std.testing.expectEqual(@as(usize, 1), provider.state.document_walker_steps);
 
     provider.state.document_walker_steps = 0;
-    try std.testing.expectEqual(uia_chrome.DocumentLookupResult.outside_window, try uia_chrome.documentOfDetailed(&client, &window, &foreign_leaf.element));
+    try std.testing.expectEqual(uia_chrome.DocumentLookupResult.outside_window, try uia_chrome.documentOfDetailed(&client, &window, &foreign_leaf.element, .{}));
 
     for ([_]*Node{
         &root,          &outer_doc,     &dom_a,         &dom_b,
@@ -427,7 +428,7 @@ test "documentOfDetailed uses document_walker to skip intermediate nodes and dis
     }) |node| try node.expectReleased();
 }
 
-test "inspectInput uses document_walker for direct and ancestor-classified inputs" {
+test "focusedInputObserved uses document_walker for direct and ancestor-classified inputs" {
     const provider = @import("uia_test_provider.zig");
     const sdk = win.sdk;
     const Node = provider.Node;
@@ -456,18 +457,60 @@ test "inspectInput uses document_walker for direct and ancestor-classified input
     var window = provider.windowWithDocumentWalker();
 
     {
-        var direct = try uia_input.inspectInput(&client, &direct_input.element, &window, true, false, std.testing.allocator);
-        defer direct.deinit();
-        try std.testing.expectEqual(@as(?domain.youtube.InputKind, .chat), direct.kind);
-        try std.testing.expectEqual(&outer_doc.element, direct.document.get().?);
+        provider.setFocusObservations(&direct_input, &direct_input);
+        provider.state.document_walker_steps = 0;
+        var direct = try uia_input.focusedInputObserved(&client, &window, null, null, &outer_doc.element, null, .{}, std.testing.allocator, null);
+        defer switch (direct) {
+            .matched => |*m| m.deinit(),
+            else => {},
+        };
+        try std.testing.expect(direct == .matched);
+        try std.testing.expectEqual(domain.youtube.InputKind.chat, direct.matched.kind);
         try std.testing.expectEqual(@as(usize, 3), provider.state.document_walker_steps);
 
+        provider.setFocusObservations(&ancestor_input, &ancestor_input);
         provider.state.document_walker_steps = 0;
-        var ancestor = try uia_input.inspectInput(&client, &ancestor_input.element, &window, true, false, std.testing.allocator);
-        defer ancestor.deinit();
-        try std.testing.expectEqual(@as(?domain.youtube.InputKind, .chat), ancestor.kind);
-        try std.testing.expectEqual(&outer_doc.element, ancestor.document.get().?);
+        var ancestor = try uia_input.focusedInputObserved(&client, &window, null, null, &outer_doc.element, null, .{}, std.testing.allocator, null);
+        defer switch (ancestor) {
+            .matched => |*m| m.deinit(),
+            else => {},
+        };
+        try std.testing.expect(ancestor == .matched);
+        try std.testing.expectEqual(domain.youtube.InputKind.chat, ancestor.matched.kind);
         try std.testing.expectEqual(@as(usize, 3), provider.state.document_walker_steps);
+
+        // Document focused at depth 0 stops immediately without ascending into browser chrome.
+        var doc_walk = try uia_core.AncestorWalker.initHostBounded(&client, &window, .input, &outer_doc.element, 4, .{});
+        defer doc_walk.deinit();
+        try std.testing.expectEqual(&outer_doc.element, doc_walk.node().?);
+        try doc_walk.advance();
+        try std.testing.expectEqual(@as(?*win.Element, null), doc_walk.node());
+
+        // Rejected search field nested under a cached chat host fails closed immediately.
+        var nested_search: Node = .{
+            .kind = sdk.UIA_EditControlTypeId,
+            .parent = &direct_input,
+            .id = provider.text("search"),
+            .editable = true,
+        };
+        provider.setFocusObservations(&nested_search, &nested_search);
+        var rejected_res = try uia_input.focusedInputObserved(
+            &client,
+            &window,
+            null,
+            .{ .element = &direct_input.element, .kind = .chat },
+            &outer_doc.element,
+            null,
+            .{},
+            std.testing.allocator,
+            null,
+        );
+        defer switch (rejected_res) {
+            .matched => |*m| m.deinit(),
+            else => {},
+        };
+        try std.testing.expectEqual(uia_input.FocusedInputResult.wrong_input, rejected_res);
+        try nested_search.expectReleased();
     }
     for ([_]*Node{ &root, &outer_doc, &dom_a, &dom_b, &inner_doc, &chat_wrap_a, &chat_wrap_b, &chat_group, &direct_input, &ancestor_input }) |node|
         try node.expectReleased();

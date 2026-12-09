@@ -8,6 +8,10 @@ pub fn enumKeys(comptime E: type) [@typeInfo(E).@"enum".fields.len][]const u8 {
     return out;
 }
 
+pub fn keyLit(comptime KeyEnum: type, comptime key: KeyEnum) *const [3 + @tagName(key).len :0]u8 {
+    return "\"" ++ @tagName(key) ++ "\":";
+}
+
 pub const RootKey = enum { format, version, profiles, sharedItems, preferences, reactionRegistrations };
 pub const PrefKey = enum { inputProfileId, autoMode, reactionKind, reactionCount, reactionIntervalMs, shortcutKeys };
 pub const ProfileKey = enum { id, name, channel, items };

@@ -54,7 +54,6 @@ pub fn changeMode(app: *App, automatic: bool) void {
             if (startDetectProfile(app, &detect_job) == .started) return;
         }
     }
-    app_state.reconcileRuntimeState(app, false);
 }
 
 pub fn startDetectProfile(app: *App, job: *DetectJob) DetectStartResult {
@@ -95,7 +94,8 @@ pub fn handleDetectDone(app: *App, job: *DetectJob, outcome: app_state.Validated
     }
     if (app.isQuitting()) return;
     if (!context_ok) {
-        if (app.detected_profile_active) {
+        // Do not clobber `detected_profile_active` owned by a newer target/generation.
+        if (job.context.matchesTarget(app) and app.detected_profile_active) {
             app.setDetectedProfileActive(false);
             app.refreshSavedPalette();
         }
@@ -104,10 +104,8 @@ pub fn handleDetectDone(app: *App, job: *DetectJob, outcome: app_state.Validated
         }
         return;
     }
-    const created = (job.source == .show and app.ui.palette.window == null);
-    if (created) {
-        _ = app_ui.ensurePalette(app);
-    }
+    const created = job.source == .show and app.ui.palette.window == null;
+    if (created) _ = app_ui.ensurePalette(app);
     if (app.ui.palette.window != null) {
         if (!created) {
             if (win.IsWindowVisible(app.ui.palette.window) != 0) {
@@ -145,7 +143,8 @@ fn reportChannelStartFailure(app: *App, is_lookup: bool, err: anyerror) void {
 fn startChannelResolve(app: *App, req: ChannelResolveRequest) bool {
     const is_lookup = req == .lookup;
     const target = app.target;
-    if (!app.canEdit()) {
+    const allowed = if (is_lookup) app.canStartEdit() else app.canEdit();
+    if (!allowed) {
         reportChannelStartFailure(app, is_lookup, error.ChannelLookupStale);
         return false;
     }
@@ -162,24 +161,23 @@ fn startChannelResolve(app: *App, req: ChannelResolveRequest) bool {
     var job: ResolveChannelJob = .{
         .purpose = switch (req) {
             .lookup => |origin_scope| .{ .open_dialog = .{
-                .origin_scope = allocator.dupe(u8, origin_scope) catch {
-                    reportChannelStartFailure(app, is_lookup, error.OutOfMemory);
+                .origin_scope = app_state.FixedId.fromSlice(origin_scope) orelse {
+                    reportChannelStartFailure(app, is_lookup, error.ChannelLookupStale);
                     return false;
                 },
             } },
             .verify => |v| blk: {
-                const owned_target = allocator.dupe(u8, v.target_id) catch {
-                    reportChannelStartFailure(app, is_lookup, error.OutOfMemory);
+                const target_id = app_state.FixedId.fromSlice(v.target_id) orelse {
+                    reportChannelStartFailure(app, is_lookup, error.ChannelLookupStale);
                     return false;
                 };
                 const owned_name = allocator.dupe(u8, v.display_name) catch {
-                    allocator.free(owned_target);
                     reportChannelStartFailure(app, is_lookup, error.OutOfMemory);
                     return false;
                 };
                 break :blk .{ .verify_for_save = .{
                     .editor_window = v.editor_window,
-                    .target_id = owned_target,
+                    .target_id = target_id,
                     .display_name = owned_name,
                 } };
             },
@@ -235,10 +233,10 @@ fn deliverChannelOutcome(app: *App, job: *const ResolveChannelJob, outcome: anye
                 }
                 return;
             };
-            app.ui.palette.openResolvedLink(open.origin_scope, req);
+            app.ui.palette.openResolvedLink(open.origin_scope.slice(), req);
         },
         .verify_for_save => |save| {
-            app.ui.palette.finishAsyncLinkSave(save.editor_window, job.editor_generation, save.target_id, save.display_name, outcome);
+            app.ui.palette.finishAsyncLinkSave(save.editor_window, job.editor_generation, save.target_id.slice(), save.display_name, outcome);
         },
     }
 }
